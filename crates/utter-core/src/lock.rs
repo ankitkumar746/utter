@@ -1,0 +1,147 @@
+//! One daemon at a time: an exclusive lock on `utter.lock` in utter's home folder.
+//!
+//! The lock is held for the daemon's whole life and released by the operating system
+//! when the process ends, even if it is killed, so a leftover lock file never blocks a
+//! new daemon. The socket file is only removed while holding the lock, so a second
+//! daemon can never delete the socket of one that is running.
+
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
+
+use crate::paths::UtterHome;
+
+/// Proof that this process is the only utter daemon for a home folder.
+#[derive(Debug)]
+pub struct DaemonLock {
+    _file: File,
+}
+
+/// Why the lock could not be taken.
+#[derive(Debug, thiserror::Error)]
+pub enum LockError {
+    /// Another daemon holds the lock.
+    #[error("utter is already running{}", pid.map(|p| format!(" (process {p})")).unwrap_or_default())]
+    AlreadyRunning {
+        /// The other daemon's process ID, if it could be read.
+        pid: Option<u32>,
+    },
+    /// A file system error.
+    #[error("cannot use the lock file: {0}")]
+    Io(#[from] io::Error),
+}
+
+impl DaemonLock {
+    /// Takes the exclusive lock and records this process's ID in the lock file.
+    pub fn acquire(home: &UtterHome) -> Result<DaemonLock, LockError> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(home.lock_file())?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(LockError::AlreadyRunning {
+                    pid: read_lock_pid(home),
+                });
+            }
+            Err(TryLockError::Error(e)) => return Err(LockError::Io(e)),
+        }
+        file.set_len(0)?;
+        file.seek(SeekFrom::Start(0))?;
+        writeln!(file, "{}", std::process::id())?;
+        file.sync_data()?;
+        Ok(DaemonLock { _file: file })
+    }
+
+    /// Removes a socket file left behind by a daemon that did not shut down cleanly.
+    pub fn remove_stale_socket(&self, home: &UtterHome) -> io::Result<()> {
+        match std::fs::remove_file(home.socket()) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The process ID recorded in the lock file, if any. It names the running daemon only
+/// while the lock is held; after a crash it is the ID of the dead process.
+pub fn read_lock_pid(home: &UtterHome) -> Option<u32> {
+    let mut text = String::new();
+    File::open(home.lock_file())
+        .ok()?
+        .read_to_string(&mut text)
+        .ok()?;
+    text.trim().parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::UtterHome;
+
+    fn fresh() -> (tempfile::TempDir, UtterHome) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = UtterHome::at(dir.path().join(".utter"));
+        home.ensure().expect("ensure");
+        (dir, home)
+    }
+
+    #[test]
+    fn second_lock_fails_with_first_pid() {
+        let (_d, home) = fresh();
+        let _first = DaemonLock::acquire(&home).expect("first");
+        match DaemonLock::acquire(&home) {
+            Err(LockError::AlreadyRunning { pid }) => assert_eq!(pid, Some(std::process::id())),
+            other => panic!("expected AlreadyRunning, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn lock_released_on_drop() {
+        let (_d, home) = fresh();
+        drop(DaemonLock::acquire(&home).expect("first"));
+        DaemonLock::acquire(&home).expect("again");
+    }
+
+    #[test]
+    fn pid_is_readable_while_held() {
+        let (_d, home) = fresh();
+        let _lock = DaemonLock::acquire(&home).expect("lock");
+        assert_eq!(read_lock_pid(&home), Some(std::process::id()));
+    }
+
+    #[test]
+    fn stale_socket_removed_only_with_lock() {
+        let (_d, home) = fresh();
+        std::fs::write(home.socket(), b"").expect("fake socket");
+        let lock = DaemonLock::acquire(&home).expect("lock");
+        lock.remove_stale_socket(&home).expect("remove");
+        assert!(!home.socket().exists());
+        lock.remove_stale_socket(&home)
+            .expect("removing nothing is fine");
+    }
+
+    #[test]
+    fn stale_lock_file_from_killed_daemon_is_not_a_block() {
+        let (_d, home) = fresh();
+        std::fs::write(home.lock_file(), b"999999\n").expect("leftover");
+        let _lock = DaemonLock::acquire(&home).expect("acquire over leftover file");
+        assert_eq!(read_lock_pid(&home), Some(std::process::id()));
+    }
+
+    #[test]
+    fn lock_file_is_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, home) = fresh();
+        let _lock = DaemonLock::acquire(&home).expect("lock");
+        let mode = std::fs::metadata(home.lock_file())
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+}
