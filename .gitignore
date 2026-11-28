@@ -1,0 +1,5 @@
+/target/
+*.wav
+!tests/golden/**/*.wav
+.DS_Store
+/spikes/**/target/
