@@ -1,0 +1,11 @@
+[package]
+name = "utter-core"
+description = "Shared rules and types for utter: settings, paths, clients, audio checks, limits."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

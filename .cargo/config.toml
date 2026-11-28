@@ -1,0 +1,7 @@
+# The development machine has 8 GB of memory. Cap parallel work so builds do not
+# push macOS into heavy swapping or make it close other apps.
+[build]
+jobs = 3
+
+[env]
+CMAKE_BUILD_PARALLEL_LEVEL = "3"
