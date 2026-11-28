@@ -1,0 +1,33 @@
+# Local checks for utter. There is no CI service: `just check` is the gate, and the
+# pre-push hook runs it. Build jobs are capped in .cargo/config.toml (8 GB machine).
+
+# List the recipes.
+default:
+    @just --list
+
+# Everything that must pass before a push.
+check: fmt-check lint test deny
+
+# Formatting, without changing files.
+fmt-check:
+    cargo fmt --all --check
+
+# Format the code.
+fmt:
+    cargo fmt --all
+
+# Lints, with warnings treated as errors.
+lint:
+    cargo clippy --workspace --all-targets -- -D warnings
+
+# Unit and integration tests (no real model needed).
+test:
+    cargo test --workspace
+
+# Dependency licences, security advisories and sources.
+deny:
+    cargo deny check
+
+# Use the repo's git hooks (run once after cloning).
+hooks:
+    git config core.hooksPath .githooks
