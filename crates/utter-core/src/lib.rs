@@ -3,6 +3,10 @@
 //! This crate has no async runtime and no speech engine, so everything in it can be
 //! tested quickly and in isolation.
 
+pub mod ids;
+pub mod limits;
+pub mod types;
+
 /// The version of utter, as set in the workspace manifest.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
