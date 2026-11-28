@@ -10,6 +10,7 @@ pub mod limits;
 pub mod lock;
 pub mod paths;
 pub mod types;
+pub mod wav;
 
 /// The version of utter, as set in the workspace manifest.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
