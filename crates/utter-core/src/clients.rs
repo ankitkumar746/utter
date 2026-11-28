@@ -1,0 +1,508 @@
+//! Client names and their tokens. Each client has one token file,
+//! `clients/<name>.token` (mode 0600), holding 64 hex characters.
+//!
+//! Token files are written under a temporary name and moved into place, so a crash never
+//! leaves a half-written token. The daemon checks a presented token against every stored
+//! token in constant time.
+
+use std::fmt;
+use std::fs::OpenOptions;
+use std::io::{self, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use serde::{Serialize, Serializer};
+use subtle::ConstantTimeEq;
+
+use crate::paths::UtterHome;
+
+const TOKEN_BYTES: usize = 32;
+const TOKEN_SUFFIX: &str = ".token";
+
+/// A client's name: 1 to 32 characters of lower-case letters, digits and `-`, not
+/// starting with `-`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ClientName(String);
+
+/// Why a string is not a valid client name.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("client names are 1 to 32 characters of a-z, 0-9 and '-', not starting with '-'")]
+pub struct BadClientName;
+
+impl FromStr for ClientName {
+    type Err = BadClientName;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let ok_char = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+        let valid = (1..=32).contains(&s.len()) && !s.starts_with('-') && s.bytes().all(ok_char);
+        if valid {
+            Ok(ClientName(s.to_owned()))
+        } else {
+            Err(BadClientName)
+        }
+    }
+}
+
+impl ClientName {
+    /// The name as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ClientName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Serialize for ClientName {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+/// A client's secret token. Its `Debug` output never shows the value.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Token(String);
+
+impl Token {
+    /// The token's value, to hand to the client once.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    fn generate() -> Result<Token, ClientError> {
+        let mut bytes = [0u8; TOKEN_BYTES];
+        getrandom::fill(&mut bytes).map_err(|e| ClientError::Random(e.to_string()))?;
+        Ok(Token(bytes.iter().map(|b| format!("{b:02x}")).collect()))
+    }
+}
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Token(…)")
+    }
+}
+
+/// A problem managing clients.
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    /// The client already has a token.
+    #[error("client '{0}' already exists; use `utter clients rotate {0}` for a new token")]
+    Exists(ClientName),
+    /// No such client.
+    #[error("no client named '{0}'")]
+    NotFound(ClientName),
+    /// The system's random source failed; no token was made.
+    #[error("cannot make a random token: {0}")]
+    Random(String),
+    /// A file system error.
+    #[error("{}: {source}", path.display())]
+    Io {
+        /// Where it happened.
+        path: PathBuf,
+        /// The underlying error.
+        source: io::Error,
+    },
+}
+
+/// Why a file in the clients folder was not loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    /// The file name is not `<valid-name>.token`.
+    BadName,
+    /// Other users can read or write it.
+    TooOpen,
+    /// Not a regular file (for example a link).
+    NotAFile,
+    /// The content is not 64 hex characters.
+    Malformed,
+}
+
+/// The token files in utter's clients folder.
+#[derive(Debug, Clone)]
+pub struct ClientStore {
+    dir: PathBuf,
+}
+
+impl ClientStore {
+    /// The store for a home folder.
+    pub fn new(home: &UtterHome) -> ClientStore {
+        ClientStore {
+            dir: home.clients_dir(),
+        }
+    }
+
+    /// Creates a client and returns its new token.
+    pub fn add(&self, name: &ClientName) -> Result<Token, ClientError> {
+        let token = Token::generate()?;
+        let tmp = self.write_temp(name, &token)?;
+        let path = self.path_of(name);
+        // A hard link fails if the target exists, so two `add`s can never overwrite.
+        let linked = std::fs::hard_link(&tmp, &path);
+        let _ = std::fs::remove_file(&tmp);
+        match linked {
+            Ok(()) => Ok(token),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                Err(ClientError::Exists(name.clone()))
+            }
+            Err(source) => Err(ClientError::Io { path, source }),
+        }
+    }
+
+    /// Replaces a client's token and returns the new one. The old token stops working
+    /// once the daemon reloads its clients.
+    pub fn rotate(&self, name: &ClientName) -> Result<Token, ClientError> {
+        let path = self.path_of(name);
+        if !path.exists() {
+            return Err(ClientError::NotFound(name.clone()));
+        }
+        let token = Token::generate()?;
+        let tmp = self.write_temp(name, &token)?;
+        std::fs::rename(&tmp, &path).map_err(|source| {
+            let _ = std::fs::remove_file(&tmp);
+            ClientError::Io {
+                path: path.clone(),
+                source,
+            }
+        })?;
+        Ok(token)
+    }
+
+    /// Deletes a client's token.
+    pub fn revoke(&self, name: &ClientName) -> Result<(), ClientError> {
+        let path = self.path_of(name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Err(ClientError::NotFound(name.clone()))
+            }
+            Err(source) => Err(ClientError::Io { path, source }),
+        }
+    }
+
+    /// The names of all clients with a token file, sorted.
+    pub fn list(&self) -> Result<Vec<ClientName>, ClientError> {
+        let mut names: Vec<ClientName> =
+            self.entries()?.into_iter().filter_map(|(_, n)| n).collect();
+        names.sort();
+        Ok(names)
+    }
+
+    /// Loads every valid token for the daemon. Files that are not valid are skipped
+    /// and listed in [`TokenTable::skipped`].
+    pub fn load_all(&self) -> Result<TokenTable, ClientError> {
+        let mut table = TokenTable::default();
+        for (path, name) in self.entries()? {
+            let Some(name) = name else {
+                table.skipped.push((path, SkipReason::BadName));
+                continue;
+            };
+            match read_token_file(&path) {
+                Ok(token) => table.tokens.push((name, token.into_bytes())),
+                Err(reason) => table.skipped.push((path, reason)),
+            }
+        }
+        Ok(table)
+    }
+
+    fn path_of(&self, name: &ClientName) -> PathBuf {
+        self.dir.join(format!("{name}{TOKEN_SUFFIX}"))
+    }
+
+    fn write_temp(&self, name: &ClientName, token: &Token) -> Result<PathBuf, ClientError> {
+        let mut suffix = [0u8; 6];
+        getrandom::fill(&mut suffix).map_err(|e| ClientError::Random(e.to_string()))?;
+        let suffix: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+        let tmp = self.dir.join(format!(".{name}.tmp-{suffix}"));
+        let io_err = |source| ClientError::Io {
+            path: tmp.clone(),
+            source,
+        };
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(io_err)?;
+        file.write_all(token.as_str().as_bytes()).map_err(io_err)?;
+        file.sync_all().map_err(io_err)?;
+        Ok(tmp)
+    }
+
+    /// Every non-hidden file in the folder, with its client name when the file name is
+    /// `<valid-name>.token`.
+    fn entries(&self) -> Result<Vec<(PathBuf, Option<ClientName>)>, ClientError> {
+        let io_err = |source| ClientError::Io {
+            path: self.dir.clone(),
+            source,
+        };
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(&self.dir).map_err(io_err)? {
+            let entry = entry.map_err(io_err)?;
+            let file_name = entry.file_name();
+            let Some(file_name) = file_name.to_str() else {
+                out.push((entry.path(), None));
+                continue;
+            };
+            if file_name.starts_with('.') {
+                continue;
+            }
+            let name = file_name
+                .strip_suffix(TOKEN_SUFFIX)
+                .and_then(|n| n.parse().ok());
+            out.push((entry.path(), name));
+        }
+        Ok(out)
+    }
+}
+
+fn read_token_file(path: &Path) -> Result<String, SkipReason> {
+    let meta = std::fs::symlink_metadata(path).map_err(|_| SkipReason::NotAFile)?;
+    if !meta.is_file() {
+        return Err(SkipReason::NotAFile);
+    }
+    if meta.mode() & 0o077 != 0 {
+        return Err(SkipReason::TooOpen);
+    }
+    let text = std::fs::read_to_string(path).map_err(|_| SkipReason::Malformed)?;
+    let valid = text.len() == TOKEN_BYTES * 2
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if valid {
+        Ok(text)
+    } else {
+        Err(SkipReason::Malformed)
+    }
+}
+
+/// Client tokens held by the daemon.
+#[derive(Default, Clone)]
+pub struct TokenTable {
+    tokens: Vec<(ClientName, Vec<u8>)>,
+    skipped: Vec<(PathBuf, SkipReason)>,
+}
+
+impl fmt::Debug for TokenTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenTable")
+            .field(
+                "clients",
+                &self
+                    .tokens
+                    .iter()
+                    .map(|(n, _)| n.as_str())
+                    .collect::<Vec<_>>(),
+            )
+            .field("skipped", &self.skipped)
+            .finish()
+    }
+}
+
+impl TokenTable {
+    /// The client that owns `presented`, if any. Every stored token is compared, in
+    /// constant time, whatever the outcome.
+    pub fn verify(&self, presented: &str) -> Option<ClientName> {
+        let presented = presented.as_bytes();
+        let mut found = None;
+        for (name, token) in &self.tokens {
+            if bool::from(token.as_slice().ct_eq(presented)) {
+                found = Some(name.clone());
+            }
+        }
+        found
+    }
+
+    /// Files that were not loaded, and why.
+    pub fn skipped(&self) -> &[(PathBuf, SkipReason)] {
+        &self.skipped
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::UtterHome;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn store() -> (tempfile::TempDir, UtterHome, ClientStore) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = UtterHome::at(dir.path().join(".utter"));
+        home.ensure().expect("ensure");
+        let store = ClientStore::new(&home);
+        (dir, home, store)
+    }
+
+    fn name(s: &str) -> ClientName {
+        s.parse().expect("valid name")
+    }
+
+    #[test]
+    fn name_rules() {
+        for ok in ["switchboard", "cli", "a", "my-app-2", "0x", &"a".repeat(32)] {
+            assert!(ok.parse::<ClientName>().is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "-x",
+            "Switchboard",
+            "a_b",
+            "a.b",
+            "../x",
+            "a b",
+            &"a".repeat(33),
+        ] {
+            assert!(bad.parse::<ClientName>().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn add_writes_0600_file_with_64_hex_chars() {
+        let (_d, home, store) = store();
+        let token = store.add(&name("switchboard")).expect("add");
+        let path = home.clients_dir().join("switchboard.token");
+        let content = std::fs::read_to_string(&path).expect("read");
+        assert_eq!(content, token.as_str());
+        assert_eq!(content.len(), 64);
+        assert!(
+            content
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "{content}"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn add_leaves_no_temporary_files() {
+        let (_d, home, store) = store();
+        store.add(&name("a")).expect("add");
+        store.rotate(&name("a")).expect("rotate");
+        let names: Vec<_> = std::fs::read_dir(home.clients_dir())
+            .expect("dir")
+            .map(|e| e.expect("entry").file_name().into_string().expect("utf8"))
+            .collect();
+        assert_eq!(names, vec!["a.token".to_owned()]);
+    }
+
+    #[test]
+    fn add_twice_is_exists() {
+        let (_d, _h, store) = store();
+        store.add(&name("cli")).expect("first");
+        assert!(matches!(
+            store.add(&name("cli")),
+            Err(ClientError::Exists(_))
+        ));
+    }
+
+    #[test]
+    fn rotate_changes_token_and_old_one_fails_verify() {
+        let (_d, _h, store) = store();
+        let old = store.add(&name("cli")).expect("add");
+        let new = store.rotate(&name("cli")).expect("rotate");
+        assert_ne!(old.as_str(), new.as_str());
+        let table = store.load_all().expect("load");
+        assert_eq!(table.verify(old.as_str()), None);
+        assert_eq!(table.verify(new.as_str()), Some(name("cli")));
+    }
+
+    #[test]
+    fn rotate_or_revoke_unknown_is_not_found() {
+        let (_d, _h, store) = store();
+        assert!(matches!(
+            store.rotate(&name("nope")),
+            Err(ClientError::NotFound(_))
+        ));
+        assert!(matches!(
+            store.revoke(&name("nope")),
+            Err(ClientError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn revoke_then_verify_fails() {
+        let (_d, _h, store) = store();
+        let token = store.add(&name("cli")).expect("add");
+        store.revoke(&name("cli")).expect("revoke");
+        assert_eq!(store.load_all().expect("load").verify(token.as_str()), None);
+    }
+
+    #[test]
+    fn list_is_sorted() {
+        let (_d, _h, store) = store();
+        for n in ["zeta", "alpha", "mid"] {
+            store.add(&name(n)).expect("add");
+        }
+        assert_eq!(
+            store.list().expect("list"),
+            vec![name("alpha"), name("mid"), name("zeta")]
+        );
+    }
+
+    #[test]
+    fn verify_matches_right_client_among_three() {
+        let (_d, _h, store) = store();
+        store.add(&name("a")).expect("a");
+        let b = store.add(&name("b")).expect("b");
+        store.add(&name("c")).expect("c");
+        assert_eq!(
+            store.load_all().expect("load").verify(b.as_str()),
+            Some(name("b"))
+        );
+    }
+
+    #[test]
+    fn verify_rejects_prefix_and_empty() {
+        let (_d, _h, store) = store();
+        let t = store.add(&name("a")).expect("a");
+        let table = store.load_all().expect("load");
+        assert_eq!(table.verify(""), None);
+        assert_eq!(table.verify(&t.as_str()[..63]), None);
+        assert_eq!(table.verify(&format!("{}0", t.as_str())), None);
+        assert_eq!(table.verify(&t.as_str().to_uppercase()), None);
+    }
+
+    #[test]
+    fn token_debug_does_not_show_value() {
+        let (_d, _h, store) = store();
+        let t = store.add(&name("a")).expect("a");
+        let shown = format!("{t:?}");
+        assert!(!shown.contains(t.as_str()), "{shown}");
+        assert_eq!(shown, "Token(…)");
+    }
+
+    #[test]
+    fn load_all_skips_world_readable_token_file() {
+        let (_d, home, store) = store();
+        store.add(&name("good")).expect("good");
+        let t = store.add(&name("open")).expect("open");
+        let path = home.clients_dir().join("open.token");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        let table = store.load_all().expect("load");
+        assert_eq!(table.verify(t.as_str()), None);
+        assert_eq!(table.skipped().len(), 1);
+        assert_eq!(table.skipped()[0].0, path);
+    }
+
+    #[test]
+    fn load_all_skips_stray_and_malformed_files() {
+        let (_d, home, store) = store();
+        let dir = home.clients_dir();
+        std::fs::write(dir.join("notes.txt"), b"x").expect("stray");
+        std::fs::write(dir.join("Bad_Name.token"), "0".repeat(64)).expect("bad name");
+        std::fs::write(dir.join("short.token"), "abc").expect("short");
+        for f in ["notes.txt", "Bad_Name.token", "short.token"] {
+            std::fs::set_permissions(dir.join(f), std::fs::Permissions::from_mode(0o600))
+                .expect("chmod");
+        }
+        let table = store.load_all().expect("load");
+        assert_eq!(table.verify("abc"), None);
+        assert_eq!(table.skipped().len(), 3);
+    }
+}

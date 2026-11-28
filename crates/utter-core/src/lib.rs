@@ -3,6 +3,7 @@
 //! This crate has no async runtime and no speech engine, so everything in it can be
 //! tested quickly and in isolation.
 
+pub mod clients;
 pub mod config;
 pub mod ids;
 pub mod limits;
