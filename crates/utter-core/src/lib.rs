@@ -5,6 +5,8 @@
 
 pub mod ids;
 pub mod limits;
+pub mod lock;
+pub mod paths;
 pub mod types;
 
 /// The version of utter, as set in the workspace manifest.
