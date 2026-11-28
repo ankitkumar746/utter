@@ -41,4 +41,6 @@ comfortable on an 8 GB Mac.
 
 ## Licence
 
-utter is licensed under the GNU General Public License v3.0 or later. See `LICENSE`.
+utter is licensed under the GNU Affero General Public License v3.0 or later. See `LICENSE`.
+If you run a modified version of utter for others over a network, you must offer them
+its source code.
