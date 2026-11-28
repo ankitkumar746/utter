@@ -8,6 +8,7 @@ pub mod config;
 pub mod ids;
 pub mod limits;
 pub mod lock;
+pub mod logfile;
 pub mod paths;
 pub mod proto;
 pub mod types;
