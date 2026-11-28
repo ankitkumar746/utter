@@ -15,51 +15,10 @@ use time::OffsetDateTime;
 use crate::clients::ClientName;
 pub use crate::config::LogLevel;
 use crate::ids::TranscriptionId;
+pub use crate::types::ErrorCode;
+use crate::types::ModelId;
 
 const FILE_NAME: &str = "utter.log";
-
-/// Error codes, as in the contract's error responses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ErrorCode {
-    /// 400 `bad_audio`.
-    BadAudio,
-    /// 400 `bad_options`.
-    BadOptions,
-    /// 413 `too_large`.
-    TooLarge,
-    /// 415 `bad_format`.
-    BadFormat,
-    /// 429 `busy`.
-    Busy,
-    /// 503 `not_ready`.
-    NotReady,
-    /// 504 `timeout`.
-    Timeout,
-    /// The client hung up.
-    Cancelled,
-    /// 401, wrong or missing token.
-    Unauthorized,
-    /// An unexpected failure.
-    Internal,
-}
-
-impl ErrorCode {
-    /// The code as written in responses and logs.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ErrorCode::BadAudio => "bad_audio",
-            ErrorCode::BadOptions => "bad_options",
-            ErrorCode::TooLarge => "too_large",
-            ErrorCode::BadFormat => "bad_format",
-            ErrorCode::Busy => "busy",
-            ErrorCode::NotReady => "not_ready",
-            ErrorCode::Timeout => "timeout",
-            ErrorCode::Cancelled => "cancelled",
-            ErrorCode::Unauthorized => "unauthorized",
-            ErrorCode::Internal => "internal",
-        }
-    }
-}
 
 /// Everything utter can write to its log. See the module rule before adding a variant.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,7 +48,7 @@ pub enum LogEvent {
         /// Time taken.
         ms: u64,
         /// Model ID.
-        model: String,
+        model: ModelId,
     },
     /// A transcription failed.
     TranscribeFailed {
@@ -146,7 +105,7 @@ impl LogEvent {
                 ("id", Value::Str(id.as_str())),
                 ("audio_ms", Value::Num(*audio_ms)),
                 ("ms", Value::Num(*ms)),
-                ("model", Value::Str(model)),
+                ("model", Value::Str(model.as_str())),
             ],
             LogEvent::TranscribeFailed { client, id, code } => vec![
                 ("client", Value::Str(client.as_str())),
@@ -220,6 +179,7 @@ pub struct LogWriter {
     max_files: u32,
     max_size_bytes: u64,
     level: LogLevel,
+    rotation_error: Option<io::Error>,
 }
 
 impl LogWriter {
@@ -239,6 +199,7 @@ impl LogWriter {
             max_files: max_files.max(1),
             max_size_bytes,
             level,
+            rotation_error: None,
         })
     }
 
@@ -251,13 +212,30 @@ impl LogWriter {
         line.push('\n');
         let len = line.len() as u64;
         if self.size > 0 && self.size + len > self.max_size_bytes {
-            self.rotate()?;
+            match self.rotate() {
+                Ok(()) => self.rotation_error = None,
+                Err(e) => {
+                    // Keep writing to the current file. Counting from zero again means
+                    // the next attempt comes only after another full file's worth, so a
+                    // full disk cannot cause a storm of rotations.
+                    self.rotation_error = Some(e);
+                    self.size = 0;
+                }
+            }
         }
         self.file.write_all(line.as_bytes())?;
         self.size += len;
         Ok(())
     }
 
+    /// The error from the last rotation attempt, if it failed (for `utter status` and
+    /// `utter doctor`). Cleared by the next successful rotation.
+    pub fn rotation_error(&self) -> Option<&io::Error> {
+        self.rotation_error.as_ref()
+    }
+
+    /// Rotates the files. The new file is created first, so nothing is moved or deleted
+    /// unless the new file can exist.
     fn rotate(&mut self) -> io::Result<()> {
         let path = |n: u32| {
             if n == 0 {
@@ -266,15 +244,29 @@ impl LogWriter {
                 self.dir.join(format!("{FILE_NAME}.{n}"))
             }
         };
-        let oldest = self.max_files - 1;
-        remove_if_present(&path(oldest))?;
-        for n in (0..oldest).rev() {
-            match std::fs::rename(path(n), path(n + 1)) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                _ => {}
+        let fresh_path = self.dir.join(format!("{FILE_NAME}.new"));
+        let fresh = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&fresh_path)?;
+        let shifted = (|| {
+            let oldest = self.max_files - 1;
+            remove_if_present(&path(oldest))?;
+            for n in (0..oldest).rev() {
+                match std::fs::rename(path(n), path(n + 1)) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                }
             }
+            std::fs::rename(&fresh_path, path(0))
+        })();
+        if let Err(e) = shifted {
+            let _ = std::fs::remove_file(&fresh_path);
+            return Err(e);
         }
-        self.file = open_log(&path(0))?;
+        self.file = fresh;
         self.size = 0;
         Ok(())
     }
@@ -316,7 +308,7 @@ mod tests {
             id: id_from_parts(0, [0; 10]),
             audio_ms: 14230,
             ms: 812,
-            model: "parakeet-unified-en-0.6b".into(),
+            model: "parakeet-unified-en-0.6b".parse().expect("model"),
         }
     }
 
@@ -385,21 +377,6 @@ mod tests {
     }
 
     #[test]
-    fn hostile_model_name_is_filtered() {
-        let event = LogEvent::TranscribeDone {
-            client: "cli".parse().expect("name"),
-            id: id_from_parts(0, [0; 10]),
-            audio_ms: 1,
-            ms: 1,
-            model: "x\",\"text\":\"secret words\n".into(),
-        };
-        let line = format_line(fixed_time(), LogLevel::Info, &event);
-        let v: serde_json::Value = serde_json::from_str(&line).expect("still one valid object");
-        assert!(v.get("text").is_none(), "{line}");
-        assert!(!line.contains(' '), "{line}");
-    }
-
-    #[test]
     fn rotation_keeps_max_files() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut w = LogWriter::open(dir.path(), 3, 200, LogLevel::Info).expect("open");
@@ -429,6 +406,46 @@ mod tests {
                 .len()
                 < 400
         );
+    }
+
+    #[test]
+    fn failed_rotation_keeps_logging_and_deletes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let logs = dir.path().join("logs");
+        std::fs::create_dir(&logs).expect("mkdir");
+        let mut w = LogWriter::open(&logs, 3, 200, LogLevel::Info).expect("open");
+        for _ in 0..10 {
+            w.write(LogLevel::Info, &done()).expect("write");
+        }
+        let before: Vec<_> = std::fs::read_dir(&logs)
+            .expect("dir")
+            .map(|e| e.expect("e").file_name())
+            .collect();
+        let lines_before = std::fs::read_to_string(logs.join("utter.log"))
+            .expect("read")
+            .lines()
+            .count();
+        std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o500)).expect("read-only");
+        for _ in 0..10 {
+            w.write(LogLevel::Info, &done())
+                .expect("logging keeps working");
+        }
+        let after: Vec<_> = std::fs::read_dir(&logs)
+            .expect("dir")
+            .map(|e| e.expect("e").file_name())
+            .collect();
+        let lines_after = std::fs::read_to_string(logs.join("utter.log"))
+            .expect("read")
+            .lines()
+            .count();
+        std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o700)).expect("restore");
+        assert_eq!(before, after, "no file deleted or renamed");
+        assert_eq!(
+            lines_after,
+            lines_before + 10,
+            "lines still written to the current file"
+        );
+        assert!(w.rotation_error().is_some());
     }
 
     #[test]

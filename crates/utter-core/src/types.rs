@@ -1,23 +1,76 @@
 //! Data types shared by the daemon, the worker and the engine.
 //!
 //! They live here, not in the engine crate, because the daemon-worker pipe carries them
-//! and this crate must not depend on the engine.
+//! and this crate must not depend on the engine. Types that hold transcript text or
+//! vocabulary hints print a redacted `Debug`, so a stray `{:?}` cannot leak them.
 
-use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::str::FromStr;
 
-/// Options a client may send with a transcription request.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TranscribeOptions {
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+/// The `options` part of a transcription request, as the contract defines it. Every
+/// field is optional; unknown fields are ignored, so clients can use options that a
+/// later utter adds (the contract's compatibility rule).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RequestOptions {
     /// Requested language (ISO code), or `None` to let the model decide.
     pub lang: Option<String>,
     /// Vocabulary hints. Checked with [`crate::limits::check_hints`].
+    pub hints: Vec<String>,
+    /// Post-correction (not offered yet; accepted and ignored).
+    pub correct: bool,
+    /// Whether this recording may be kept under the "keep the last N" setting.
+    pub keep: bool,
+}
+
+impl Default for RequestOptions {
+    fn default() -> Self {
+        RequestOptions {
+            lang: None,
+            hints: Vec::new(),
+            correct: false,
+            keep: true,
+        }
+    }
+}
+
+impl fmt::Debug for RequestOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RequestOptions")
+            .field("lang", &self.lang)
+            .field("hints", &format_args!("[{} hints]", self.hints.len()))
+            .field("correct", &self.correct)
+            .field("keep", &self.keep)
+            .finish()
+    }
+}
+
+/// What the worker needs to run one job: the client's language and hints plus utter's
+/// own settings.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobOptions {
+    /// Requested language (ISO code), or `None` to let the model decide.
+    pub lang: Option<String>,
+    /// Vocabulary hints.
     pub hints: Vec<String>,
     /// Whether silence is trimmed before transcribing.
     pub trim_silence: bool,
 }
 
+impl fmt::Debug for JobOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JobOptions")
+            .field("lang", &self.lang)
+            .field("hints", &format_args!("[{} hints]", self.hints.len()))
+            .field("trim_silence", &self.trim_silence)
+            .finish()
+    }
+}
+
 /// The engine's output for one recording.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transcript {
     /// The text as the model produced it.
     pub raw: String,
@@ -27,15 +80,221 @@ pub struct Transcript {
     pub hints_used: bool,
 }
 
+impl fmt::Debug for Transcript {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Transcript")
+            .field("raw", &format_args!("[{} chars]", self.raw.chars().count()))
+            .field("lang", &self.lang)
+            .field("hints_used", &self.hints_used)
+            .finish()
+    }
+}
+
 /// What a loaded model can do.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineInfo {
     /// The model's ID in utter's model list.
-    pub model_id: String,
+    pub model_id: ModelId,
     /// Languages the model supports (ISO codes).
     pub languages: Vec<String>,
     /// Whether the model accepts vocabulary hints.
     pub supports_hints: bool,
     /// Whether the model can stream (live text, later).
     pub supports_streaming: bool,
+}
+
+/// A model's ID: 1 to 64 characters of letters, digits, `.`, `_` and `-`, starting with
+/// a letter or digit. It can never contain a path separator or a sentence.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ModelId(String);
+
+/// Why a string is not a valid model ID.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "model IDs are 1 to 64 characters of letters, digits, '.', '_' and '-', starting with a letter or digit"
+)]
+pub struct BadModelId;
+
+impl FromStr for ModelId {
+    type Err = BadModelId;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let ok_char = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
+        let valid = (1..=64).contains(&s.len())
+            && s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            && s.bytes().all(ok_char);
+        if valid {
+            Ok(ModelId(s.to_owned()))
+        } else {
+            Err(BadModelId)
+        }
+    }
+}
+
+impl ModelId {
+    /// The ID as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ModelId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Serialize for ModelId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for ModelId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        s.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// Error codes, as in the contract's error responses, the worker's failures and the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    /// 400 `bad_audio`.
+    BadAudio,
+    /// 400 `bad_options`.
+    BadOptions,
+    /// 413 `too_large`.
+    TooLarge,
+    /// 415 `bad_format`.
+    BadFormat,
+    /// 429 `busy`.
+    Busy,
+    /// 503 `not_ready`.
+    NotReady,
+    /// 504 `timeout`.
+    Timeout,
+    /// The client hung up.
+    Cancelled,
+    /// 401, wrong or missing token.
+    Unauthorized,
+    /// An unexpected failure.
+    Internal,
+}
+
+impl ErrorCode {
+    /// The code as written in responses and logs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ErrorCode::BadAudio => "bad_audio",
+            ErrorCode::BadOptions => "bad_options",
+            ErrorCode::TooLarge => "too_large",
+            ErrorCode::BadFormat => "bad_format",
+            ErrorCode::Busy => "busy",
+            ErrorCode::NotReady => "not_ready",
+            ErrorCode::Timeout => "timeout",
+            ErrorCode::Cancelled => "cancelled",
+            ErrorCode::Unauthorized => "unauthorized",
+            ErrorCode::Internal => "internal",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contract_options_example_parses() {
+        let o: RequestOptions = serde_json::from_str(
+            r#"{"lang": "en", "hints": ["switchboard", "htmx"], "correct": false, "keep": true}"#,
+        )
+        .expect("contract example");
+        assert_eq!(o.lang.as_deref(), Some("en"));
+        assert_eq!(o.hints, vec!["switchboard".to_owned(), "htmx".to_owned()]);
+        assert!(!o.correct);
+        assert!(o.keep);
+    }
+
+    #[test]
+    fn options_default_keep_true_and_ignore_unknown() {
+        let o: RequestOptions = serde_json::from_str(r#"{"future_option": 1}"#).expect("parses");
+        assert!(o.keep);
+        assert!(o.hints.is_empty());
+        assert_eq!(o.lang, None);
+    }
+
+    #[test]
+    fn debug_never_shows_text_or_hints() {
+        let t = Transcript {
+            raw: "my secret dictation".into(),
+            lang: "en".into(),
+            hints_used: true,
+        };
+        let j = JobOptions {
+            lang: None,
+            hints: vec!["privateword".into()],
+            trim_silence: true,
+        };
+        let r = RequestOptions {
+            hints: vec!["privateword".into()],
+            ..RequestOptions::default()
+        };
+        for shown in [format!("{t:?}"), format!("{j:?}"), format!("{r:?}")] {
+            assert!(
+                !shown.contains("secret") && !shown.contains("privateword"),
+                "{shown}"
+            );
+        }
+        assert!(format!("{t:?}").contains("19 chars"));
+    }
+
+    #[test]
+    fn model_id_rules() {
+        for ok in [
+            "parakeet-unified-en-0.6b",
+            "parakeet-unified-en-0.6b-Q8_0",
+            "a",
+            "whisper.base",
+        ] {
+            assert!(ok.parse::<ModelId>().is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "../x",
+            "a/b",
+            ".hidden",
+            "-x",
+            "my secret dictation",
+            "a\nb",
+            &"a".repeat(65),
+        ] {
+            assert!(bad.parse::<ModelId>().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn model_id_deserialize_validates() {
+        assert!(serde_json::from_str::<ModelId>("\"../x\"").is_err());
+        assert_eq!(
+            serde_json::from_str::<ModelId>("\"m-1\"")
+                .expect("ok")
+                .as_str(),
+            "m-1"
+        );
+    }
+
+    #[test]
+    fn error_codes_serialize_snake_case() {
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::BadAudio).expect("json"),
+            "\"bad_audio\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::NotReady).expect("json"),
+            "\"not_ready\""
+        );
+        assert_eq!(ErrorCode::TooLarge.as_str(), "too_large");
+    }
 }

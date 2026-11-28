@@ -12,7 +12,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::TranscriptionId;
-pub use crate::types::{EngineInfo, TranscribeOptions, Transcript};
+pub use crate::types::{EngineInfo, ErrorCode, JobOptions, Transcript};
 
 /// Largest JSON header accepted, in bytes.
 pub const MAX_HEADER_BYTES: u32 = 65_536;
@@ -33,7 +33,7 @@ pub enum ToWorker {
         /// The job's ID.
         job_id: TranscriptionId,
         /// The client's options.
-        opts: TranscribeOptions,
+        opts: JobOptions,
         /// Payload length in bytes.
         payload_len: u64,
     },
@@ -41,13 +41,24 @@ pub enum ToWorker {
     Shutdown,
 }
 
-impl ToWorker {
-    /// How many payload bytes follow this header.
-    pub fn payload_len(&self) -> u64 {
+/// A message header that announces how many payload bytes follow it.
+pub trait Frame {
+    /// Payload length in bytes.
+    fn payload_len(&self) -> u64;
+}
+
+impl Frame for ToWorker {
+    fn payload_len(&self) -> u64 {
         match self {
             ToWorker::Transcribe { payload_len, .. } => *payload_len,
             ToWorker::Load { .. } | ToWorker::Shutdown => 0,
         }
+    }
+}
+
+impl Frame for FromWorker {
+    fn payload_len(&self) -> u64 {
+        0
     }
 }
 
@@ -75,8 +86,8 @@ pub enum FromWorker {
     Failed {
         /// The job's ID, or `None` for a failed load.
         job_id: Option<TranscriptionId>,
-        /// A short machine-readable code.
-        code: String,
+        /// What kind of failure.
+        code: ErrorCode,
         /// A description for logs and errors. Never contains audio or transcript text.
         message: String,
     },
@@ -91,7 +102,8 @@ pub enum FrameError {
     /// The header or payload is larger than allowed.
     #[error("frame too large")]
     TooLarge,
-    /// The header is not valid JSON for the expected message.
+    /// The header is not valid JSON for the expected message. Only the kind of error
+    /// and its position are kept, never the header's text.
     #[error("bad frame header: {0}")]
     BadHeader(String),
     /// A read error, including a stream that ended inside a frame.
@@ -99,12 +111,20 @@ pub enum FrameError {
     Io(#[from] io::Error),
 }
 
-/// Writes one frame and flushes.
-pub fn write_frame<W: Write, H: Serialize>(
+/// Writes one frame and flushes. Refuses, writing nothing, if the payload's length is
+/// not what the header announces or is over the limit.
+pub fn write_frame<W: Write, H: Serialize + Frame>(
     w: &mut W,
     header: &H,
     payload: &[u8],
 ) -> io::Result<()> {
+    let announced = header.payload_len();
+    if payload.len() as u64 != announced || announced > MAX_PAYLOAD_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "payload length does not match the frame header",
+        ));
+    }
     let json = serde_json::to_vec(header).map_err(io::Error::other)?;
     let len = u32::try_from(json.len())
         .ok()
@@ -116,10 +136,9 @@ pub fn write_frame<W: Write, H: Serialize>(
     w.flush()
 }
 
-/// Reads one frame. `payload_len_of` says how many payload bytes the header announces.
-pub fn read_frame<R: Read, H: DeserializeOwned>(
+/// Reads one frame.
+pub fn read_frame<R: Read, H: DeserializeOwned + Frame>(
     r: &mut R,
-    payload_len_of: impl Fn(&H) -> u64,
 ) -> Result<(H, Vec<u8>), FrameError> {
     let mut len_bytes = [0u8; 4];
     if !read_exact_or_eof(r, &mut len_bytes)? {
@@ -131,9 +150,15 @@ pub fn read_frame<R: Read, H: DeserializeOwned>(
     }
     let mut json = vec![0u8; header_len as usize];
     r.read_exact(&mut json)?;
-    let header: H =
-        serde_json::from_slice(&json).map_err(|e| FrameError::BadHeader(e.to_string()))?;
-    let payload_len = payload_len_of(&header);
+    let header: H = serde_json::from_slice(&json).map_err(|e| {
+        FrameError::BadHeader(format!(
+            "{:?} error at line {} column {}",
+            e.classify(),
+            e.line(),
+            e.column()
+        ))
+    })?;
+    let payload_len = header.payload_len();
     if payload_len > MAX_PAYLOAD_BYTES {
         return Err(FrameError::TooLarge);
     }
@@ -182,8 +207,17 @@ mod tests {
     use proptest::prelude::*;
     use std::io::Cursor;
 
-    fn opts() -> TranscribeOptions {
-        TranscribeOptions {
+    /// A frame assembled by hand, bypassing write_frame's checks, to test the reader.
+    fn raw_frame(header: &impl Serialize, payload: &[u8]) -> Vec<u8> {
+        let json = serde_json::to_vec(header).expect("json");
+        let mut buf = (json.len() as u32).to_le_bytes().to_vec();
+        buf.extend_from_slice(&json);
+        buf.extend_from_slice(payload);
+        buf
+    }
+
+    fn opts() -> JobOptions {
+        JobOptions {
             lang: Some("en".into()),
             hints: vec!["htmx".into()],
             trim_silence: true,
@@ -201,8 +235,7 @@ mod tests {
         };
         let mut buf = Vec::new();
         write_frame(&mut buf, &msg, &payload).expect("write");
-        let (back, got): (ToWorker, Vec<u8>) =
-            read_frame(&mut Cursor::new(buf), ToWorker::payload_len).expect("read");
+        let (back, got): (ToWorker, Vec<u8>) = read_frame(&mut Cursor::new(buf)).expect("read");
         assert_eq!(back, msg);
         assert_eq!(bytes_to_samples(&got), Some(samples));
     }
@@ -221,7 +254,7 @@ mod tests {
         let mut buf = Vec::new();
         write_frame(&mut buf, &msg, &[]).expect("write");
         let (back, payload): (FromWorker, Vec<u8>) =
-            read_frame(&mut Cursor::new(buf), |_| 0).expect("read");
+            read_frame(&mut Cursor::new(buf)).expect("read");
         assert_eq!(back, msg);
         assert!(payload.is_empty());
     }
@@ -239,8 +272,8 @@ mod tests {
         )
         .expect("two");
         let mut r = Cursor::new(buf);
-        let (a, _): (ToWorker, _) = read_frame(&mut r, ToWorker::payload_len).expect("a");
-        let (b, _): (ToWorker, _) = read_frame(&mut r, ToWorker::payload_len).expect("b");
+        let (a, _): (ToWorker, _) = read_frame(&mut r).expect("a");
+        let (b, _): (ToWorker, _) = read_frame(&mut r).expect("b");
         assert_eq!(a, ToWorker::Shutdown);
         assert_eq!(
             b,
@@ -249,15 +282,14 @@ mod tests {
             }
         );
         assert!(matches!(
-            read_frame::<_, ToWorker>(&mut r, ToWorker::payload_len),
+            read_frame::<_, ToWorker>(&mut r),
             Err(FrameError::Eof)
         ));
     }
 
     #[test]
     fn clean_eof_before_a_frame_is_eof() {
-        let r: Result<(ToWorker, Vec<u8>), _> =
-            read_frame(&mut Cursor::new(Vec::new()), ToWorker::payload_len);
+        let r: Result<(ToWorker, Vec<u8>), _> = read_frame(&mut Cursor::new(Vec::new()));
         assert!(matches!(r, Err(FrameError::Eof)));
     }
 
@@ -267,7 +299,7 @@ mod tests {
         write_frame(&mut buf, &ToWorker::Shutdown, &[]).expect("write");
         for cut in [2, 6] {
             let r: Result<(ToWorker, Vec<u8>), _> =
-                read_frame(&mut Cursor::new(buf[..cut].to_vec()), ToWorker::payload_len);
+                read_frame(&mut Cursor::new(buf[..cut].to_vec()));
             assert!(matches!(r, Err(FrameError::Io(_))), "cut at {cut}");
         }
     }
@@ -279,10 +311,8 @@ mod tests {
             opts: opts(),
             payload_len: 100,
         };
-        let mut buf = Vec::new();
-        write_frame(&mut buf, &msg, &[0; 10]).expect("write");
         let r: Result<(ToWorker, Vec<u8>), _> =
-            read_frame(&mut Cursor::new(buf), ToWorker::payload_len);
+            read_frame(&mut Cursor::new(raw_frame(&msg, &[0; 10])));
         assert!(matches!(r, Err(FrameError::Io(_))));
     }
 
@@ -290,8 +320,7 @@ mod tests {
     fn header_over_limit_rejected_without_allocating() {
         let mut buf = 70_000u32.to_le_bytes().to_vec();
         buf.extend_from_slice(b"{}");
-        let r: Result<(ToWorker, Vec<u8>), _> =
-            read_frame(&mut Cursor::new(buf), ToWorker::payload_len);
+        let r: Result<(ToWorker, Vec<u8>), _> = read_frame(&mut Cursor::new(buf));
         assert!(matches!(r, Err(FrameError::TooLarge)));
     }
 
@@ -302,10 +331,7 @@ mod tests {
             opts: opts(),
             payload_len: MAX_PAYLOAD_BYTES + 1,
         };
-        let mut buf = Vec::new();
-        write_frame(&mut buf, &msg, &[]).expect("write");
-        let r: Result<(ToWorker, Vec<u8>), _> =
-            read_frame(&mut Cursor::new(buf), ToWorker::payload_len);
+        let r: Result<(ToWorker, Vec<u8>), _> = read_frame(&mut Cursor::new(raw_frame(&msg, &[])));
         assert!(matches!(r, Err(FrameError::TooLarge)));
     }
 
@@ -313,9 +339,31 @@ mod tests {
     fn garbage_header_is_bad_header() {
         let mut buf = 3u32.to_le_bytes().to_vec();
         buf.extend_from_slice(b"xyz");
-        let r: Result<(ToWorker, Vec<u8>), _> =
-            read_frame(&mut Cursor::new(buf), ToWorker::payload_len);
+        let r: Result<(ToWorker, Vec<u8>), _> = read_frame(&mut Cursor::new(buf));
         assert!(matches!(r, Err(FrameError::BadHeader(_))));
+    }
+
+    #[test]
+    fn bad_header_error_never_contains_header_text() {
+        let json = br#"{"type":"done","job_id":"00000000000000000000000000","transcript":{"raw":"x","lang":"en","hints_used":false},"compute_ms":"my secret dictation"}"#;
+        let mut buf = (json.len() as u32).to_le_bytes().to_vec();
+        buf.extend_from_slice(json);
+        let err = read_frame::<_, FromWorker>(&mut Cursor::new(buf)).expect_err("bad header");
+        let shown = format!("{err} {err:?}");
+        assert!(!shown.contains("secret"), "{shown}");
+    }
+
+    #[test]
+    fn write_refuses_payload_that_does_not_match_header() {
+        let msg = ToWorker::Transcribe {
+            job_id: id_from_parts(1, [0; 10]),
+            opts: opts(),
+            payload_len: 4,
+        };
+        let mut buf = Vec::new();
+        assert!(write_frame(&mut buf, &msg, &[0; 8]).is_err());
+        assert!(buf.is_empty(), "nothing written on refusal");
+        assert!(write_frame(&mut buf, &ToWorker::Shutdown, &[1]).is_err());
     }
 
     #[test]
@@ -329,8 +377,8 @@ mod tests {
         #[test]
         fn random_bytes_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..2048)) {
             let mut r = Cursor::new(bytes);
-            let _: Result<(ToWorker, Vec<u8>), _> = read_frame(&mut r, ToWorker::payload_len);
-            let _: Result<(FromWorker, Vec<u8>), _> = read_frame(&mut r, |_| 0);
+            let _: Result<(ToWorker, Vec<u8>), _> = read_frame(&mut r);
+            let _: Result<(FromWorker, Vec<u8>), _> = read_frame(&mut r);
         }
     }
 }

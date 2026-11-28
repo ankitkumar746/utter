@@ -7,7 +7,7 @@
 
 use std::fmt;
 use std::fs::OpenOptions;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -259,21 +259,33 @@ impl ClientStore {
     }
 }
 
+/// Reads one token file safely: the file is opened without following links and
+/// without blocking (so a link or a FIFO swapped in cannot redirect or hang the read),
+/// checked through the open handle, and read up to just past a token's length. One
+/// trailing newline from a hand edit is allowed.
 fn read_token_file(path: &Path) -> Result<String, SkipReason> {
-    let meta = std::fs::symlink_metadata(path).map_err(|_| SkipReason::NotAFile)?;
+    use rustix::fs::{Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = rustix::fs::open(path, flags, Mode::empty()).map_err(|_| SkipReason::NotAFile)?;
+    let file = std::fs::File::from(fd);
+    let meta = file.metadata().map_err(|_| SkipReason::NotAFile)?;
     if !meta.is_file() {
         return Err(SkipReason::NotAFile);
     }
     if meta.mode() & 0o077 != 0 {
         return Err(SkipReason::TooOpen);
     }
-    let text = std::fs::read_to_string(path).map_err(|_| SkipReason::Malformed)?;
-    let valid = text.len() == TOKEN_BYTES * 2
-        && text
+    let mut text = String::new();
+    file.take(TOKEN_BYTES as u64 * 2 + 2)
+        .read_to_string(&mut text)
+        .map_err(|_| SkipReason::Malformed)?;
+    let token = text.strip_suffix('\n').unwrap_or(&text);
+    let valid = token.len() == TOKEN_BYTES * 2
+        && token
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
     if valid {
-        Ok(text)
+        Ok(token.to_owned())
     } else {
         Err(SkipReason::Malformed)
     }
@@ -488,6 +500,57 @@ mod tests {
         assert_eq!(table.verify(t.as_str()), None);
         assert_eq!(table.skipped().len(), 1);
         assert_eq!(table.skipped()[0].0, path);
+    }
+
+    #[test]
+    fn hand_edited_token_with_one_trailing_newline_is_accepted() {
+        let (_d, home, store) = store();
+        let path = home.clients_dir().join("edited.token");
+        let token = "ab".repeat(32);
+        std::fs::write(&path, format!("{token}\n")).expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        assert_eq!(
+            store.load_all().expect("load").verify(&token),
+            Some(name("edited"))
+        );
+    }
+
+    #[test]
+    fn fifo_symlink_and_huge_token_files_are_skipped() {
+        let (_d, home, store) = store();
+        let dir = home.clients_dir();
+        let status = std::process::Command::new("mkfifo")
+            .arg(dir.join("pipe.token"))
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+        let good = store.add(&name("real")).expect("real");
+        std::os::unix::fs::symlink(dir.join("real.token"), dir.join("link.token"))
+            .expect("symlink");
+        std::fs::write(dir.join("huge.token"), "a".repeat(1_000_000)).expect("huge");
+        std::fs::set_permissions(
+            dir.join("huge.token"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .expect("chmod");
+        let table = store
+            .load_all()
+            .expect("load returns, does not hang on the FIFO");
+        assert_eq!(table.verify(good.as_str()), Some(name("real")));
+        let mut reasons: Vec<_> = table
+            .skipped()
+            .iter()
+            .map(|(p, r)| (p.file_name().expect("name").to_owned(), *r))
+            .collect();
+        reasons.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            reasons,
+            vec![
+                ("huge.token".into(), SkipReason::Malformed),
+                ("link.token".into(), SkipReason::NotAFile),
+                ("pipe.token".into(), SkipReason::NotAFile),
+            ]
+        );
     }
 
     #[test]

@@ -7,12 +7,14 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::types::ModelId;
+
 /// All settings. A missing setting takes its default.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// Active model ID; none until one is chosen.
-    pub model: Option<String>,
+    pub model: Option<ModelId>,
     /// Minutes of idleness before the model is unloaded; 0 = never.
     pub idle_unload_minutes: u32,
     /// How many recent recordings to keep, 0 to 10.
@@ -146,9 +148,6 @@ fn validate(text: &str, c: &Config) -> Result<(), ConfigError> {
         key: Some(key.to_owned()),
         message: format!("'{key}' {message}"),
     };
-    if c.model.as_deref() == Some("") {
-        return Err(err("model", "must not be empty".into()));
-    }
     if c.keep_recordings > 10 {
         return Err(err(
             "keep_recordings",
@@ -247,7 +246,7 @@ mod tests {
     fn values_are_read() {
         let c = parse_config("model = \"parakeet\"\nkeep_recordings = 0\nlog_level = \"debug\"\n")
             .expect("parse");
-        assert_eq!(c.model.as_deref(), Some("parakeet"));
+        assert_eq!(c.model.as_ref().map(ModelId::as_str), Some("parakeet"));
         assert_eq!(c.keep_recordings, 0);
         assert_eq!(c.log_level, LogLevel::Debug);
     }
@@ -350,7 +349,11 @@ mod tests {
     }
 
     #[test]
-    fn empty_model_name_rejected() {
-        assert!(parse_config("model = \"\"").is_err());
+    fn bad_model_names_rejected_with_line() {
+        for bad in ["\"\"", "\"../../x\"", "\"a/b\""] {
+            let e = parse_config(&format!("trim_silence = true\nmodel = {bad}\n")).expect_err(bad);
+            assert_eq!(e.line, Some(2), "{bad}");
+            assert_eq!(e.key.as_deref(), Some("model"), "{bad}");
+        }
     }
 }
