@@ -9,7 +9,7 @@ all-features = true
 ignore = []
 
 [licenses]
-# utter is GPL-3.0-or-later. Every dependency must use one of these licences,
+# utter is AGPL-3.0-or-later. Every dependency must use one of these licences,
 # all of which can be combined with it.
 allow = [
     "MIT",
@@ -21,6 +21,7 @@ allow = [
     "Zlib",
     "Unicode-3.0",
     "GPL-3.0-or-later",
+    "AGPL-3.0-or-later",
 ]
 confidence-threshold = 0.9
 # The allow list is a policy, not an inventory: a licence no dependency uses yet is fine.
