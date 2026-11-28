@@ -9,6 +9,7 @@ pub mod ids;
 pub mod limits;
 pub mod lock;
 pub mod paths;
+pub mod proto;
 pub mod types;
 pub mod wav;
 
