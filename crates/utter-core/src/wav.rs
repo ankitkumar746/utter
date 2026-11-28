@@ -120,7 +120,7 @@ fn check_format(fmt: &[u8]) -> Result<(), WavError> {
 }
 
 fn decode(data: &[u8]) -> Result<Audio, WavError> {
-    if data.len() % 2 != 0 {
+    if !data.len().is_multiple_of(2) {
         return Err(WavError::BadAudio(
             "data length is not a whole number of samples",
         ));
@@ -129,8 +129,10 @@ fn decode(data: &[u8]) -> Result<Audio, WavError> {
         return Err(WavError::BadAudio("no samples"));
     }
     let samples: Vec<i16> = data
-        .chunks_exact(2)
-        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| i16::from_le_bytes(*c))
         .collect();
     let duration_ms = samples.len() as u64 * 1000 / u64::from(SAMPLE_RATE);
     Ok(Audio {
