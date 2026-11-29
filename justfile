@@ -24,6 +24,10 @@ lint:
 test:
     cargo test --workspace
 
+# Install the `utter` program into ~/.cargo/bin (what the login service runs).
+install:
+    cargo install --path crates/utter --locked
+
 # Dependency licences, security advisories and sources.
 deny:
     cargo deny check
