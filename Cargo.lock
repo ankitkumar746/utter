@@ -550,6 +550,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "utter-daemon"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "thiserror",
+ "utter-core",
+ "utter-engine",
+]
+
+[[package]]
 name = "utter-engine"
 version = "0.1.0"
 dependencies = [

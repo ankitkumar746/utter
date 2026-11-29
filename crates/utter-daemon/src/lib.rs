@@ -1,0 +1,4 @@
+//! The utter daemon: the worker loop that runs in the child process, and (later) the
+//! supervisor and API server that run in the daemon.
+
+pub mod worker;
