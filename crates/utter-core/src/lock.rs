@@ -1,12 +1,14 @@
-//! One daemon at a time: an exclusive lock on `utter.lock` in utter's home folder.
+//! One daemon at a time: an exclusive lock on utter's home folder itself.
 //!
 //! The lock is held for the daemon's whole life and released by the operating system
-//! when the process ends, even if it is killed, so a leftover lock file never blocks a
-//! new daemon. The socket file is only removed while holding the lock, so a second
-//! daemon can never delete the socket of one that is running.
+//! when the process ends, even if it is killed, so nothing left behind ever blocks a new
+//! daemon. Locking the folder rather than a file means deleting a file cannot defeat it.
+//! `utter.lock` only records the running daemon's process ID. The socket file is only
+//! removed while holding the lock, so a second daemon can never delete the socket of one
+//! that is running.
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 
 use crate::paths::UtterHome;
@@ -14,7 +16,7 @@ use crate::paths::UtterHome;
 /// Proof that this process is the only utter daemon for a home folder.
 #[derive(Debug)]
 pub struct DaemonLock {
-    _file: File,
+    _home: File,
 }
 
 /// Why the lock could not be taken.
@@ -34,14 +36,8 @@ pub enum LockError {
 impl DaemonLock {
     /// Takes the exclusive lock and records this process's ID in the lock file.
     pub fn acquire(home: &UtterHome) -> Result<DaemonLock, LockError> {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(home.lock_file())?;
-        match file.try_lock() {
+        let dir = File::open(home.root())?;
+        match dir.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
                 return Err(LockError::AlreadyRunning {
@@ -50,11 +46,15 @@ impl DaemonLock {
             }
             Err(TryLockError::Error(e)) => return Err(LockError::Io(e)),
         }
-        file.set_len(0)?;
-        file.seek(SeekFrom::Start(0))?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(home.lock_file())?;
         writeln!(file, "{}", std::process::id())?;
         file.sync_data()?;
-        Ok(DaemonLock { _file: file })
+        Ok(DaemonLock { _home: dir })
     }
 
     /// Removes a socket file left behind by a daemon that did not shut down cleanly.
@@ -97,6 +97,17 @@ mod tests {
             Err(LockError::AlreadyRunning { pid }) => assert_eq!(pid, Some(std::process::id())),
             other => panic!("expected AlreadyRunning, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn deleting_the_lock_file_does_not_let_a_second_daemon_in() {
+        let (_d, home) = fresh();
+        let _first = DaemonLock::acquire(&home).expect("first");
+        std::fs::remove_file(home.lock_file()).expect("someone deletes the lock file");
+        assert!(matches!(
+            DaemonLock::acquire(&home),
+            Err(LockError::AlreadyRunning { .. })
+        ));
     }
 
     #[test]
