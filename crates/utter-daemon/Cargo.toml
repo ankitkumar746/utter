@@ -1,0 +1,19 @@
+[package]
+name = "utter-daemon"
+description = "The utter daemon: worker supervision, API server and housekeeping"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+arc-swap = "1"
+rustix = { version = "1", features = ["stdio", "process"] }
+thiserror = "2"
+utter-core = { path = "../utter-core" }
+utter-engine = { path = "../utter-engine" }
+tokio = { version = "1", features = ["rt-multi-thread", "process", "io-util", "time", "sync", "macros"] }
+
+[lints]
+workspace = true

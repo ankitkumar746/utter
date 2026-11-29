@@ -39,7 +39,13 @@ impl Default for RequestOptions {
 impl fmt::Debug for RequestOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RequestOptions")
-            .field("lang", &self.lang)
+            .field(
+                "lang",
+                &self
+                    .lang
+                    .as_ref()
+                    .map(|l| format!("[{} chars]", l.chars().count())),
+            )
             .field("hints", &format_args!("[{} hints]", self.hints.len()))
             .field("correct", &self.correct)
             .field("keep", &self.keep)
@@ -62,7 +68,13 @@ pub struct JobOptions {
 impl fmt::Debug for JobOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("JobOptions")
-            .field("lang", &self.lang)
+            .field(
+                "lang",
+                &self
+                    .lang
+                    .as_ref()
+                    .map(|l| format!("[{} chars]", l.chars().count())),
+            )
             .field("hints", &format_args!("[{} hints]", self.hints.len()))
             .field("trim_silence", &self.trim_silence)
             .finish()
@@ -84,14 +96,18 @@ impl fmt::Debug for Transcript {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Transcript")
             .field("raw", &format_args!("[{} chars]", self.raw.chars().count()))
-            .field("lang", &self.lang)
+            .field(
+                "lang",
+                &format_args!("[{} chars]", self.lang.chars().count()),
+            )
             .field("hints_used", &self.hints_used)
             .finish()
     }
 }
 
-/// What a loaded model can do.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// What a loaded model can do. Its strings come from the worker, so `Debug` shows
+/// only how many languages there are.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineInfo {
     /// The model's ID in utter's model list.
     pub model_id: ModelId,
@@ -101,6 +117,20 @@ pub struct EngineInfo {
     pub supports_hints: bool,
     /// Whether the model can stream (live text, later).
     pub supports_streaming: bool,
+}
+
+impl fmt::Debug for EngineInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EngineInfo")
+            .field("model_id", &self.model_id)
+            .field(
+                "languages",
+                &format_args!("[{} languages]", self.languages.len()),
+            )
+            .field("supports_hints", &self.supports_hints)
+            .field("supports_streaming", &self.supports_streaming)
+            .finish()
+    }
 }
 
 /// A model's ID: 1 to 64 characters of letters, digits, `.`, `_` and `-`, starting with
@@ -248,6 +278,40 @@ mod tests {
             );
         }
         assert!(format!("{t:?}").contains("19 chars"));
+    }
+
+    #[test]
+    fn transcript_lang_and_languages_redacted() {
+        let t = Transcript {
+            raw: String::new(),
+            lang: "secretlang".into(),
+            hints_used: false,
+        };
+        let e = EngineInfo {
+            model_id: "m".parse().expect("m"),
+            languages: vec!["secretlang".into()],
+            supports_hints: false,
+            supports_streaming: false,
+        };
+        for shown in [format!("{t:?}"), format!("{e:?}")] {
+            assert!(!shown.contains("secretlang"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn option_lang_redacted_in_debug() {
+        let j = JobOptions {
+            lang: Some("secretlang".into()),
+            hints: vec![],
+            trim_silence: true,
+        };
+        let r = RequestOptions {
+            lang: Some("secretlang".into()),
+            ..RequestOptions::default()
+        };
+        for shown in [format!("{j:?}"), format!("{r:?}")] {
+            assert!(!shown.contains("secretlang"), "{shown}");
+        }
     }
 
     #[test]

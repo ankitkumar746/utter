@@ -1,0 +1,192 @@
+//! A worker with a fake engine, for tests only. It is never installed: `just install`
+//! installs the `utter` binary alone, which contains no fake code.
+//!
+//! Behaviour is chosen by the test:
+//! - the model file name: `fail-load`, `crash-load`, `hang-load`, `slow-load-<ms>`;
+//! - the audio: when the first sample is `0x7FAE`, the second picks a command
+//!   (1 exit, 2 hang, 3 sleep `arg * 10` ms, 4 bad audio, 5 print to stdout,
+//!   6 allocate and keep `arg` MB), where `arg` is the third sample;
+//! - `--hello-proto N` announces another protocol version;
+//! - `--print-on-start` prints to stdout while the engine is constructed;
+//! - `--garbage-hello` sends bytes that are not a frame before anything else.
+
+use std::process::ExitCode;
+use std::time::Duration;
+
+use utter_daemon::worker::{PROTO_VERSION, worker_main_as};
+use utter_engine::{Engine, EngineError, EngineInfo, JobOptions, LoadSpec, Transcript, WorkerText};
+
+/// First sample of an audio command.
+const MAGIC: i16 = 0x7FAE;
+/// How long "hang" lasts, so a failed test leaves no process behind for long.
+const HANG: Duration = Duration::from_secs(600);
+/// The exit code of a simulated crash.
+const CRASH_EXIT: i32 = 70;
+
+#[derive(Debug, Default)]
+struct FakeEngine {
+    model: Option<utter_engine::ModelId>,
+    held: Vec<Vec<u8>>,
+}
+
+impl FakeEngine {
+    fn new(print_on_start: bool) -> FakeEngine {
+        if print_on_start {
+            println!("engine banner printed while starting");
+        }
+        FakeEngine::default()
+    }
+}
+
+impl Engine for FakeEngine {
+    fn load(&mut self, spec: &LoadSpec) -> Result<EngineInfo, EngineError> {
+        let name = spec
+            .model_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if name.contains("fail-load") {
+            return Err(EngineError::Load(WorkerText::new("fake load failure")));
+        }
+        if name.contains("crash-load") {
+            std::process::exit(CRASH_EXIT);
+        }
+        if name.contains("hang-load") {
+            std::thread::sleep(HANG);
+        }
+        if let Some(ms) = name
+            .split("slow-load-")
+            .nth(1)
+            .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|digits| digits.parse::<u64>().ok())
+        {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+        self.model = Some(spec.model_id.clone());
+        Ok(EngineInfo {
+            model_id: spec.model_id.clone(),
+            languages: vec!["en".into()],
+            supports_hints: false,
+            supports_streaming: false,
+        })
+    }
+
+    fn transcribe(&mut self, samples: &[i16], _: &JobOptions) -> Result<Transcript, EngineError> {
+        if let [MAGIC, command, rest @ ..] = samples {
+            let arg = u64::try_from(rest.first().copied().unwrap_or(0)).unwrap_or(0);
+            match command {
+                1 => std::process::exit(CRASH_EXIT),
+                2 => std::thread::sleep(HANG),
+                3 => std::thread::sleep(Duration::from_millis(arg * 10)),
+                4 => return Err(EngineError::BadAudio(WorkerText::new("fake bad audio"))),
+                5 => println!("noise the engine prints on stdout"),
+                6 => {
+                    let mut block = vec![0u8; usize::try_from(arg).unwrap_or(0) * 1_048_576];
+                    for byte in block.iter_mut().step_by(4096) {
+                        *byte = 1;
+                    }
+                    self.held.push(block);
+                }
+                _ => {}
+            }
+        }
+        let ms = samples.len() as u64 * 1000 / 16_000;
+        Ok(Transcript {
+            raw: format!("fake transcript of {ms} ms"),
+            lang: "en".into(),
+            hints_used: false,
+        })
+    }
+
+    fn unload(&mut self) {
+        self.model = None;
+        self.held.clear();
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    let proto = args
+        .iter()
+        .position(|a| a == "--hello-proto")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(PROTO_VERSION);
+    if args.iter().any(|a| a == "--garbage-hello") {
+        use std::io::Write;
+        let mut out = std::io::stdout();
+        let _ = out.write_all(&[3, 0, 0, 0, b'x', b'y', b'z']);
+        let _ = out.flush();
+    }
+    let print_on_start = args.iter().any(|a| a == "--print-on-start");
+    worker_main_as(|| FakeEngine::new(print_on_start), proto)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn spec(file: &str) -> LoadSpec {
+        LoadSpec {
+            model_id: "m".parse().expect("m"),
+            model_path: format!("/models/{file}").into(),
+            vad_path: None,
+        }
+    }
+
+    fn run(engine: &mut FakeEngine, samples: &[i16]) -> Result<Transcript, EngineError> {
+        engine.transcribe(samples, &JobOptions::default())
+    }
+
+    #[test]
+    fn plain_audio_text() {
+        let mut e = FakeEngine::default();
+        e.load(&spec("ok.gguf")).expect("load");
+        assert_eq!(
+            run(&mut e, &[0; 16_000]).expect("ok").raw,
+            "fake transcript of 1000 ms"
+        );
+    }
+
+    #[test]
+    fn slow_command_sleeps() {
+        let mut e = FakeEngine::default();
+        let start = Instant::now();
+        run(&mut e, &[MAGIC, 3, 5]).expect("ok");
+        assert!(start.elapsed() >= Duration::from_millis(50));
+    }
+
+    #[test]
+    fn bad_audio_command() {
+        let mut e = FakeEngine::default();
+        assert!(matches!(
+            run(&mut e, &[MAGIC, 4]),
+            Err(EngineError::BadAudio(_))
+        ));
+    }
+
+    #[test]
+    fn leak_command_allocates() {
+        let mut e = FakeEngine::default();
+        run(&mut e, &[MAGIC, 6, 2]).expect("ok");
+        assert_eq!(e.held.iter().map(Vec::len).sum::<usize>(), 2 * 1_048_576);
+    }
+
+    #[test]
+    fn fail_load_by_name() {
+        let mut e = FakeEngine::default();
+        assert!(matches!(
+            e.load(&spec("x-fail-load.gguf")),
+            Err(EngineError::Load(_))
+        ));
+    }
+
+    #[test]
+    fn slow_load_by_name() {
+        let mut e = FakeEngine::default();
+        let start = Instant::now();
+        e.load(&spec("slow-load-60.gguf")).expect("load");
+        assert!(start.elapsed() >= Duration::from_millis(60));
+    }
+}

@@ -1,0 +1,78 @@
+//! The supervisor's state as health reports it (spec section 8).
+//!
+//! A [`HealthSnapshot`] is replaced as a whole whenever something changes and read
+//! without waiting, so `/v1/health` answers fast in every state.
+
+use std::time::Instant;
+
+use utter_core::types::ModelId;
+
+/// Why utter cannot transcribe. Each has a fixed text for health's `detail` and for
+/// notifications; no text from the worker is ever shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorReason {
+    /// No model has been chosen.
+    NoModel,
+    /// The model file is missing, damaged or not supported by this engine.
+    ModelLoadFailed,
+    /// The worker crashed repeatedly; utter tries again by itself shortly.
+    CrashLoop,
+    /// The worker crashed repeatedly again; it stays stopped until `utter restart`.
+    CrashLoopStuck,
+    /// The worker is from a different build of utter.
+    Updated,
+    /// The worker went over the hard memory limit.
+    MemoryLimit,
+}
+
+impl ErrorReason {
+    /// The fixed text shown to a person.
+    pub fn detail(self) -> &'static str {
+        match self {
+            ErrorReason::NoModel => {
+                "no model installed; run `utter models download` and `utter models use`"
+            }
+            ErrorReason::ModelLoadFailed => {
+                "the model file could not be loaded; run `utter doctor`"
+            }
+            ErrorReason::CrashLoop => {
+                "the speech worker keeps crashing; utter will try again in a minute"
+            }
+            ErrorReason::CrashLoopStuck => {
+                "the speech worker keeps crashing; run `utter doctor`, then `utter restart`"
+            }
+            ErrorReason::Updated => "utter was updated; run `utter restart`",
+            ErrorReason::MemoryLimit => {
+                "the speech worker went over its memory limit; utter will try again in a minute"
+            }
+        }
+    }
+}
+
+/// The health state, within the contract's values (`starting` belongs to the daemon).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    /// Loading the model ahead of any request (unload off, or the self-test).
+    Loading,
+    /// Ready to transcribe; the model may or may not be in memory.
+    Ready,
+    /// Cannot transcribe, for the given reason.
+    Error(ErrorReason),
+}
+
+/// Everything health reports about transcription.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HealthSnapshot {
+    /// The state.
+    pub state: State,
+    /// Whether a model is in memory.
+    pub loaded: bool,
+    /// Whether a job (or a load for one) is running.
+    pub busy: bool,
+    /// The active model.
+    pub model: Option<ModelId>,
+    /// The worker's process ID, while one runs.
+    pub worker_pid: Option<u32>,
+    /// When the running job is expected to finish, if known.
+    pub busy_until: Option<Instant>,
+}
