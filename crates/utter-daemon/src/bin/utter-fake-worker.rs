@@ -6,7 +6,9 @@
 //! - the audio: when the first sample is `0x7FAE`, the second picks a command
 //!   (1 exit, 2 hang, 3 sleep `arg * 10` ms, 4 bad audio, 5 print to stdout,
 //!   6 allocate and keep `arg` MB), where `arg` is the third sample;
-//! - `--hello-proto N` announces another protocol version.
+//! - `--hello-proto N` announces another protocol version;
+//! - `--print-on-start` prints to stdout while the engine is constructed;
+//! - `--garbage-hello` sends bytes that are not a frame before anything else.
 
 use std::process::ExitCode;
 use std::time::Duration;
@@ -25,6 +27,15 @@ const CRASH_EXIT: i32 = 70;
 struct FakeEngine {
     model: Option<utter_engine::ModelId>,
     held: Vec<Vec<u8>>,
+}
+
+impl FakeEngine {
+    fn new(print_on_start: bool) -> FakeEngine {
+        if print_on_start {
+            println!("engine banner printed while starting");
+        }
+        FakeEngine::default()
+    }
 }
 
 impl Engine for FakeEngine {
@@ -101,7 +112,14 @@ fn main() -> ExitCode {
         .and_then(|i| args.get(i + 1))
         .and_then(|v| v.parse().ok())
         .unwrap_or(PROTO_VERSION);
-    worker_main_as(FakeEngine::default(), proto)
+    if args.iter().any(|a| a == "--garbage-hello") {
+        use std::io::Write;
+        let mut out = std::io::stdout();
+        let _ = out.write_all(&[3, 0, 0, 0, b'x', b'y', b'z']);
+        let _ = out.flush();
+    }
+    let print_on_start = args.iter().any(|a| a == "--print-on-start");
+    worker_main_as(|| FakeEngine::new(print_on_start), proto)
 }
 
 #[cfg(test)]

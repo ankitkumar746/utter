@@ -9,6 +9,8 @@
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
+use std::fmt;
+use std::future::Future;
 use std::io;
 use std::ops::Range;
 use std::os::unix::process::ExitStatusExt;
@@ -21,10 +23,11 @@ use arc_swap::ArcSwap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
-use tokio::time::{Instant, sleep_until, timeout, timeout_at};
+use tokio::time::{Instant, sleep_until, timeout};
 use utter_core::ids::TranscriptionId;
 use utter_core::proto::{
-    FromWorker, LoadSpec, PROTO_VERSION, ToWorker, check_header_len, encode_header, parse_header,
+    FromWorker, LoadSpec, MAX_PAYLOAD_BYTES, PROTO_VERSION, ToWorker, check_header_len,
+    encode_header, parse_header,
 };
 use utter_core::types::{ErrorCode, JobOptions, ModelId, Transcript};
 
@@ -58,8 +61,8 @@ pub struct SupervisorConfig {
     pub events: Option<mpsc::UnboundedSender<Event>>,
 }
 
-/// One transcription.
-#[derive(Debug, Clone)]
+/// One transcription. Its `Debug` shows the audio's size, never the audio.
+#[derive(Clone)]
 pub struct Job {
     /// The transcription's ID.
     pub id: TranscriptionId,
@@ -73,6 +76,19 @@ pub struct Job {
     pub limit: Duration,
     /// How long it is expected to take, for `Retry-After`.
     pub estimate: Option<Duration>,
+}
+
+impl fmt::Debug for Job {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Job")
+            .field("id", &self.id)
+            .field("audio", &format_args!("[{} bytes]", self.audio.len()))
+            .field("pcm", &self.pcm)
+            .field("opts", &self.opts)
+            .field("limit", &self.limit)
+            .field("estimate", &self.estimate)
+            .finish()
+    }
 }
 
 /// A finished transcription.
@@ -199,18 +215,31 @@ pub enum Event {
     EnteredError(ErrorReason),
     /// The supervisor left `error`.
     LeftError,
+    /// The worker program could not be started.
+    SpawnFailed {
+        /// What the system said, as a kind.
+        kind: io::ErrorKind,
+    },
 }
 
 /// Runs jobs in a worker process. Create it inside a tokio runtime.
 #[derive(Debug)]
 pub struct Supervisor {
     requests: mpsc::UnboundedSender<Request>,
-    urgent: mpsc::UnboundedSender<ErrorReason>,
+    urgent: mpsc::UnboundedSender<Urgent>,
     gate: Arc<Semaphore>,
     snapshot: Arc<ArcSwap<HealthSnapshot>>,
 }
 
 type Reply<T> = oneshot::Sender<Result<T, JobError>>;
+
+/// Messages acted on at once, even during a job or a load.
+enum Urgent {
+    /// End this worker (the hard memory limit), if it is still the running one.
+    EndWorker(u32),
+    /// End the worker and stop the supervisor now.
+    Abort(oneshot::Sender<()>),
+}
 
 enum Request {
     Job {
@@ -254,6 +283,7 @@ impl Supervisor {
             urgent: urgent_rx,
             snapshot: snapshot.clone(),
             worker: None,
+            abort_ack: None,
             error,
             crashes: VecDeque::new(),
             looped_once: false,
@@ -276,8 +306,21 @@ impl Supervisor {
     /// unless the model is still loading, in which case the load is kept.
     pub async fn transcribe(&self, job: Job) -> Result<JobResult, JobError> {
         let pcm = &job.pcm;
-        if pcm.start > pcm.end || pcm.end > job.audio.len() || !pcm.len().is_multiple_of(2) {
+        if pcm.start > pcm.end
+            || pcm.end > job.audio.len()
+            || !pcm.len().is_multiple_of(2)
+            || pcm.len() as u64 > MAX_PAYLOAD_BYTES
+        {
             return Err(JobError::BadAudio);
+        }
+        let fits = encode_header(&ToWorker::Transcribe {
+            job_id: job.id.clone(),
+            opts: job.opts.clone(),
+            payload_len: pcm.len() as u64,
+        })
+        .is_ok();
+        if !fits {
+            return Err(JobError::BadOptions);
         }
         let permit = self.admit()?;
         let (reply, answer) = oneshot::channel();
@@ -303,10 +346,20 @@ impl Supervisor {
         let _ = self.requests.send(Request::Unload);
     }
 
-    /// Ends the worker at once, even mid-job (the hard memory limit). The job fails and
-    /// the supervisor stays in `error` for the cool-down.
-    pub fn end_worker(&self, reason: ErrorReason) {
-        let _ = self.urgent.send(reason);
+    /// Ends the worker with process ID `pid` at once, even mid-job or mid-load (the hard
+    /// memory limit). Ignored if that worker is no longer the running one. The job fails
+    /// and the supervisor stays in `error` (`MemoryLimit`) for the cool-down.
+    pub fn end_worker(&self, pid: u32) {
+        let _ = self.urgent.send(Urgent::EndWorker(pid));
+    }
+
+    /// Ends the worker and stops the supervisor at once, even mid-job or mid-load. A job
+    /// in progress fails.
+    pub async fn abort(&self) {
+        let (ack, done) = oneshot::channel();
+        if self.urgent.send(Urgent::Abort(ack)).is_ok() {
+            let _ = done.await;
+        }
     }
 
     /// Switches model, after the current job if one is running.
@@ -386,9 +439,10 @@ struct Owner {
     crash_cooldown: Duration,
     events: Option<mpsc::UnboundedSender<Event>>,
     requests: mpsc::UnboundedReceiver<Request>,
-    urgent: mpsc::UnboundedReceiver<ErrorReason>,
+    urgent: mpsc::UnboundedReceiver<Urgent>,
     snapshot: Arc<ArcSwap<HealthSnapshot>>,
     worker: Option<Worker>,
+    abort_ack: Option<oneshot::Sender<()>>,
     error: Option<ErrorReason>,
     crashes: VecDeque<Instant>,
     looped_once: bool,
@@ -400,7 +454,7 @@ struct Owner {
 
 enum Wake {
     Request(Option<Request>),
-    Urgent(Option<ErrorReason>),
+    Urgent(Option<Urgent>),
     Exited(io::Result<ExitStatus>),
     CooldownOver,
 }
@@ -416,7 +470,7 @@ enum Outcome {
     Cancelled,
     Crashed,
     Protocol,
-    Interrupted(ErrorReason),
+    Urgent(Urgent),
 }
 
 enum LoadStep {
@@ -426,6 +480,43 @@ enum LoadStep {
     WrongVersion,
     Refused,
     Unexpected,
+    Urgent(Urgent),
+}
+
+/// What a wait inside a job or a load ended with.
+enum Waited<T> {
+    Got(T),
+    TimedOut,
+    Urgent(Urgent),
+}
+
+/// Waits for `fut`, the deadline, or an urgent message, in that order of priority. An
+/// urgent stop for a worker other than `pid` (a stale request) is ignored.
+async fn wait_or_urgent<F: Future>(
+    fut: F,
+    deadline: Instant,
+    urgent: &mut mpsc::UnboundedReceiver<Urgent>,
+    pid: Option<u32>,
+) -> Waited<F::Output> {
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            biased;
+            v = &mut fut => return Waited::Got(v),
+            () = sleep_until(deadline) => return Waited::TimedOut,
+            Some(u) = urgent.recv() => match u {
+                Urgent::EndWorker(p) if Some(p) != pid => continue,
+                u => return Waited::Urgent(u),
+            },
+        }
+    }
+}
+
+/// `now + d`, or a time far in the future if that would overflow.
+fn deadline_after(d: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(d)
+        .unwrap_or_else(|| now + Duration::from_secs(10 * 365 * 86_400))
 }
 
 impl Owner {
@@ -448,10 +539,7 @@ impl Owner {
                     self.stop_worker().await;
                     return;
                 }
-                Wake::Urgent(Some(reason)) => {
-                    self.kill_worker(ExitCause::MemoryLimit).await;
-                    self.enter_error_for_cooldown(reason);
-                }
+                Wake::Urgent(Some(urgent)) => self.on_urgent(urgent).await,
                 Wake::Exited(status) => {
                     self.worker = None;
                     self.event(Event::WorkerExited {
@@ -470,20 +558,50 @@ impl Owner {
                     }
                 }
             }
+            if let Some(ack) = self.abort_ack.take() {
+                self.kill_worker(ExitCause::Unloaded).await;
+                let _ = ack.send(());
+                return;
+            }
+        }
+    }
+
+    /// Acts on an urgent message that arrived while idle, or was passed up from a job or
+    /// a load. An abort is finished by the run loop.
+    async fn on_urgent(&mut self, urgent: Urgent) {
+        match urgent {
+            Urgent::EndWorker(pid) => {
+                if self.worker.as_ref().and_then(|w| w.pid) == Some(pid) {
+                    self.kill_worker(ExitCause::MemoryLimit).await;
+                    self.enter_error_for_cooldown(ErrorReason::MemoryLimit);
+                }
+            }
+            Urgent::Abort(ack) => self.abort_ack = Some(ack),
         }
     }
 
     /// Handles one request; `false` means stop.
     async fn handle(&mut self, request: Request) -> bool {
         match request {
-            Request::Job { job, permit, reply } => {
-                self.run_job(&job, reply).await;
+            Request::Job {
+                job,
+                permit,
+                mut reply,
+            } => {
+                let result = self.run_job(&job, &mut reply).await;
+                // Publish and free the gate before answering, so a caller that sends
+                // its next job straight away never sees its own job as busy.
+                self.publish();
                 drop(permit);
+                if let Some(result) = result {
+                    let _ = reply.send(result);
+                }
             }
             Request::Warm { permit, reply } => {
                 let result = self.warm().await;
-                let _ = reply.send(result);
+                self.publish();
                 drop(permit);
+                let _ = reply.send(result);
             }
             Request::Unload => self.stop_worker().await,
             Request::SetModel(model) => {
@@ -521,39 +639,47 @@ impl Owner {
         true
     }
 
-    async fn run_job(&mut self, job: &Job, reply: Reply<JobResult>) {
+    /// Runs one job. Returns its answer, or `None` when the caller has gone.
+    async fn run_job(
+        &mut self,
+        job: &Job,
+        reply: &mut Reply<JobResult>,
+    ) -> Option<Result<JobResult, JobError>> {
         if let Some(reason) = self.error {
-            let _ = reply.send(Err(JobError::NotReady(NotReadyWhy::Error(reason))));
-            return;
+            return Some(Err(JobError::NotReady(NotReadyWhy::Error(reason))));
         }
         self.busy = true;
-        self.busy_until = job.estimate.map(|e| std::time::Instant::now() + e);
+        self.busy_until = job
+            .estimate
+            .and_then(|e| std::time::Instant::now().checked_add(e));
         self.publish();
-        self.serve(job, reply).await;
+        let result = self.serve(job, reply).await;
         self.busy = false;
         self.busy_until = None;
+        result
     }
 
-    async fn serve(&mut self, job: &Job, mut reply: Reply<JobResult>) {
+    async fn serve(
+        &mut self,
+        job: &Job,
+        reply: &mut Reply<JobResult>,
+    ) -> Option<Result<JobResult, JobError>> {
+        self.notice_quiet_death().await;
         let mut load_ms = None;
         if !self.is_loaded() {
             match self.start_and_load().await {
                 Ok(ms) => load_ms = Some(ms),
-                Err(e) => {
-                    let _ = reply.send(Err(e));
-                    return;
-                }
-            }
-            if reply.is_closed() {
-                // The caller gave up during the load. Keep the loaded model.
-                return;
+                Err(e) => return Some(Err(e)),
             }
         }
+        if reply.is_closed() {
+            // The caller gave up (perhaps during the load). Keep the worker and model.
+            return None;
+        }
         let Some(model) = self.worker.as_ref().and_then(|w| w.loaded.clone()) else {
-            let _ = reply.send(Err(JobError::Failed(FailCause::Crashed)));
-            return;
+            return Some(Err(JobError::Failed(FailCause::Crashed)));
         };
-        let result = match self.exchange(job, &mut reply).await {
+        Some(match self.exchange(job, reply).await {
             Outcome::Done {
                 transcript,
                 compute_ms,
@@ -574,13 +700,12 @@ impl Owner {
             Outcome::EngineFailed(_) => Err(JobError::Failed(FailCause::Engine)),
             Outcome::BadOptions => Err(JobError::BadOptions),
             Outcome::Timeout => {
-                let _ = reply.send(Err(JobError::Timeout));
                 self.kill_worker(ExitCause::Timeout).await;
-                return;
+                Err(JobError::Timeout)
             }
             Outcome::Cancelled => {
                 self.kill_worker(ExitCause::Cancelled).await;
-                return;
+                return None;
             }
             Outcome::Crashed => {
                 self.reap_worker(ExitCause::Crashed).await;
@@ -592,13 +717,29 @@ impl Owner {
                 self.count_crash();
                 Err(JobError::Failed(FailCause::Protocol))
             }
-            Outcome::Interrupted(reason) => {
-                self.kill_worker(ExitCause::MemoryLimit).await;
-                self.enter_error_for_cooldown(reason);
+            Outcome::Urgent(urgent) => {
+                self.on_urgent(urgent).await;
+                self.kill_worker(ExitCause::Unloaded).await;
                 Err(JobError::Failed(FailCause::Crashed))
             }
-        };
-        let _ = reply.send(result);
+        })
+    }
+
+    /// A worker that died a moment ago may not have been noticed by the idle loop yet;
+    /// treat it as an idle death so this job starts a new one instead of failing.
+    async fn notice_quiet_death(&mut self) {
+        let exited = self
+            .worker
+            .as_mut()
+            .and_then(|w| w.child.try_wait().ok().flatten());
+        if let Some(status) = exited {
+            self.worker = None;
+            self.event(Event::WorkerExited {
+                cause: ExitCause::DiedIdle,
+                status: Some(exit_info(status)),
+            });
+            self.count_crash();
+        }
     }
 
     /// Sends the job and waits for its answer, the deadline, the caller hanging up or an
@@ -615,29 +756,45 @@ impl Owner {
             return Outcome::BadOptions;
         };
         let payload = &job.audio[job.pcm.clone()];
-        let deadline = Instant::now() + job.limit;
+        let deadline = deadline_after(job.limit);
+        let pid = w.pid;
         let stdin = &mut w.stdin;
         let write = async {
-            stdin.write_all(&header).await?;
-            stdin.write_all(payload).await?;
-            stdin.flush().await
+            let sent: io::Result<()> = async {
+                stdin.write_all(&header).await?;
+                stdin.write_all(payload).await?;
+                stdin.flush().await
+            }
+            .await;
+            sent
         };
-        let wrote = tokio::select! {
-            biased;
-            r = write => r.is_ok(),
-            () = sleep_until(deadline) => return Outcome::Timeout,
-            () = reply.closed() => return Outcome::Cancelled,
-            Some(reason) = self.urgent.recv() => return Outcome::Interrupted(reason),
+        let sending = async {
+            tokio::select! {
+                biased;
+                r = write => Some(r.is_ok()),
+                () = reply.closed() => None,
+            }
         };
-        if !wrote {
-            return Outcome::Crashed;
+        match wait_or_urgent(sending, deadline, &mut self.urgent, pid).await {
+            Waited::Got(Some(true)) => {}
+            Waited::Got(Some(false)) => return Outcome::Crashed,
+            Waited::Got(None) => return Outcome::Cancelled,
+            Waited::TimedOut => return Outcome::Timeout,
+            Waited::Urgent(u) => return Outcome::Urgent(u),
         }
-        let frame = tokio::select! {
-            biased;
-            f = w.frames.recv() => f,
-            () = sleep_until(deadline) => return Outcome::Timeout,
-            () = reply.closed() => return Outcome::Cancelled,
-            Some(reason) = self.urgent.recv() => return Outcome::Interrupted(reason),
+        let frames = &mut w.frames;
+        let answer = async {
+            tokio::select! {
+                biased;
+                f = frames.recv() => Some(f),
+                () = reply.closed() => None,
+            }
+        };
+        let frame = match wait_or_urgent(answer, deadline, &mut self.urgent, pid).await {
+            Waited::Got(Some(f)) => f,
+            Waited::Got(None) => return Outcome::Cancelled,
+            Waited::TimedOut => return Outcome::Timeout,
+            Waited::Urgent(u) => return Outcome::Urgent(u),
         };
         match frame {
             None => Outcome::Crashed,
@@ -718,6 +875,11 @@ impl Owner {
                 self.count_crash();
                 Err(JobError::Failed(FailCause::Protocol))
             }
+            LoadStep::Urgent(urgent) => {
+                self.on_urgent(urgent).await;
+                self.kill_worker(ExitCause::Unloaded).await;
+                Err(JobError::Failed(FailCause::Crashed))
+            }
         }
     }
 
@@ -729,14 +891,21 @@ impl Owner {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        let spawned = command.spawn().ok().and_then(|mut child| {
-            let stdin = child.stdin.take()?;
-            let stdout = child.stdout.take()?;
-            Some((child, stdin, stdout))
+        let spawned = command.spawn().and_then(|mut child| {
+            let stdin = child.stdin.take();
+            let stdout = child.stdout.take();
+            match (stdin, stdout) {
+                (Some(stdin), Some(stdout)) => Ok((child, stdin, stdout)),
+                _ => Err(io::Error::other("worker pipes missing")),
+            }
         });
-        let Some((child, stdin, stdout)) = spawned else {
-            self.count_crash();
-            return Err(JobError::Failed(FailCause::Crashed));
+        let (child, stdin, stdout) = match spawned {
+            Ok(parts) => parts,
+            Err(e) => {
+                self.event(Event::SpawnFailed { kind: e.kind() });
+                self.count_crash();
+                return Err(JobError::Failed(FailCause::Crashed));
+            }
         };
         let (frames_tx, frames) = mpsc::channel(4);
         tokio::spawn(read_frames(stdout, frames_tx));
@@ -755,39 +924,47 @@ impl Owner {
     }
 
     /// The worker's side of starting: its hello, then the load, all within the load limit.
+    /// A well-formed hello with another protocol version means another build of utter;
+    /// anything else first is a fault, counted as a crash.
     async fn load_step(&mut self, spec: &LoadSpec) -> LoadStep {
         let Some(w) = self.worker.as_mut() else {
             return LoadStep::Died;
         };
-        let deadline = Instant::now() + self.load_limit;
+        let deadline = deadline_after(self.load_limit);
+        let pid = w.pid;
         if !w.greeted {
-            match timeout_at(deadline, w.frames.recv()).await {
-                Err(_) => return LoadStep::TimedOut,
-                Ok(None) => return LoadStep::Died,
-                Ok(Some(Ok(FromWorker::Hello { proto }))) if proto == PROTO_VERSION => {
+            match wait_or_urgent(w.frames.recv(), deadline, &mut self.urgent, pid).await {
+                Waited::TimedOut => return LoadStep::TimedOut,
+                Waited::Urgent(u) => return LoadStep::Urgent(u),
+                Waited::Got(None) => return LoadStep::Died,
+                Waited::Got(Some(Ok(FromWorker::Hello { proto }))) if proto == PROTO_VERSION => {
                     w.greeted = true;
                 }
-                Ok(Some(_)) => return LoadStep::WrongVersion,
+                Waited::Got(Some(Ok(FromWorker::Hello { .. }))) => return LoadStep::WrongVersion,
+                Waited::Got(Some(_)) => return LoadStep::Unexpected,
             }
         }
         let Ok(header) = encode_header(&ToWorker::Load(spec.clone())) else {
             return LoadStep::Unexpected;
         };
+        let stdin = &mut w.stdin;
         let write = async {
-            w.stdin.write_all(&header).await?;
-            w.stdin.flush().await
+            stdin.write_all(&header).await?;
+            stdin.flush().await
         };
-        match timeout_at(deadline, write).await {
-            Err(_) => return LoadStep::TimedOut,
-            Ok(Err(_)) => return LoadStep::Died,
-            Ok(Ok(())) => {}
+        match wait_or_urgent(write, deadline, &mut self.urgent, pid).await {
+            Waited::TimedOut => return LoadStep::TimedOut,
+            Waited::Urgent(u) => return LoadStep::Urgent(u),
+            Waited::Got(Err(_)) => return LoadStep::Died,
+            Waited::Got(Ok(())) => {}
         }
-        match timeout_at(deadline, w.frames.recv()).await {
-            Err(_) => LoadStep::TimedOut,
-            Ok(None) => LoadStep::Died,
-            Ok(Some(Ok(FromWorker::Loaded { load_ms, .. }))) => LoadStep::Loaded(load_ms),
-            Ok(Some(Ok(FromWorker::Failed { job_id: None, .. }))) => LoadStep::Refused,
-            Ok(Some(_)) => LoadStep::Unexpected,
+        match wait_or_urgent(w.frames.recv(), deadline, &mut self.urgent, pid).await {
+            Waited::TimedOut => LoadStep::TimedOut,
+            Waited::Urgent(u) => LoadStep::Urgent(u),
+            Waited::Got(None) => LoadStep::Died,
+            Waited::Got(Some(Ok(FromWorker::Loaded { load_ms, .. }))) => LoadStep::Loaded(load_ms),
+            Waited::Got(Some(Ok(FromWorker::Failed { job_id: None, .. }))) => LoadStep::Refused,
+            Waited::Got(Some(_)) => LoadStep::Unexpected,
         }
     }
 
@@ -848,10 +1025,12 @@ impl Owner {
     fn count_crash(&mut self) {
         let now = Instant::now();
         self.crashes.push_back(now);
-        while self
-            .crashes
-            .front()
-            .is_some_and(|t| now.duration_since(*t) > self.crash_window)
+        // After one crash loop, crashes count until a job succeeds, with no window.
+        while !self.looped_once
+            && self
+                .crashes
+                .front()
+                .is_some_and(|t| now.duration_since(*t) > self.crash_window)
         {
             self.crashes.pop_front();
         }
@@ -867,7 +1046,7 @@ impl Owner {
     }
 
     fn enter_error_for_cooldown(&mut self, reason: ErrorReason) {
-        self.cooldown_until = Some(Instant::now() + self.crash_cooldown);
+        self.cooldown_until = Some(deadline_after(self.crash_cooldown));
         self.enter_error(reason);
     }
 

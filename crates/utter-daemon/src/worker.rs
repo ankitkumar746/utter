@@ -111,15 +111,16 @@ pub fn run_worker_as<E: Engine, R: Read, W: Write>(
 ///
 /// The engine (C and C++ code) may print to stdout, which would corrupt the frames. So
 /// stdout is first moved to a private descriptor that carries frames only, and
-/// descriptor 1 is pointed at stderr. A watchdog ends the process if the daemon dies, so
-/// a hung engine never outlives it.
-pub fn worker_main<E: Engine>(engine: E) -> ExitCode {
-    worker_main_as(engine, PROTO_VERSION)
+/// descriptor 1 is pointed at stderr; only then is the engine built (`make_engine`), so
+/// nothing it prints while starting can reach the frames. A watchdog ends the process if
+/// the daemon dies, so a hung engine never outlives it.
+pub fn worker_main<E: Engine>(make_engine: impl FnOnce() -> E) -> ExitCode {
+    worker_main_as(make_engine, PROTO_VERSION)
 }
 
 /// [`worker_main`] announcing a chosen protocol version (for tests of version mismatch).
 #[doc(hidden)]
-pub fn worker_main_as<E: Engine>(engine: E, proto: u32) -> ExitCode {
+pub fn worker_main_as<E: Engine>(make_engine: impl FnOnce() -> E, proto: u32) -> ExitCode {
     let Ok(frames) = rustix::io::fcntl_dupfd_cloexec(io::stdout(), 3) else {
         return ExitCode::from(1);
     };
@@ -128,24 +129,34 @@ pub fn worker_main_as<E: Engine>(engine: E, proto: u32) -> ExitCode {
     }
     start_parent_watchdog();
     let output = BufWriter::new(std::fs::File::from(frames));
+    let engine = make_engine();
     match run_worker_as(engine, io::stdin().lock(), output, proto) {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::from(1),
     }
 }
 
-/// Exits the process once its parent changes (the daemon died and the worker was
-/// handed to launchd), checking every 2 seconds.
+/// Ends the process once its parent changes (the daemon died and the worker was handed
+/// to launchd), checking every 2 seconds. It ends with SIGKILL rather than `exit`, so no
+/// C++ destructor runs while the engine thread may be stuck.
 fn start_parent_watchdog() {
     let parent = rustix::process::getppid();
+    if parent.is_none_or(|p| p == rustix::process::Pid::INIT) {
+        kill_self();
+    }
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(Duration::from_secs(2));
             if rustix::process::getppid() != parent {
-                std::process::exit(0);
+                kill_self();
             }
         }
     });
+}
+
+fn kill_self() {
+    let _ = rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL);
+    std::process::exit(1);
 }
 
 fn send<W: Write>(output: &mut W, reply: &FromWorker) -> Result<(), WorkerError> {

@@ -23,5 +23,9 @@ fn version_prints_the_version() {
 #[test]
 fn worker_is_hidden_from_help() {
     let out = utter().arg("--help").output().expect("run");
-    assert!(!String::from_utf8_lossy(&out.stdout).contains("worker"));
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !help.lines().any(|l| l.trim_start().starts_with("worker")),
+        "{help}"
+    );
 }

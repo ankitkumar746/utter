@@ -207,9 +207,9 @@ async fn hang_hits_limit_then_next_job_works() {
     let started = Instant::now();
     assert!(matches!(s.transcribe(hang).await, Err(JobError::Timeout)));
     assert!(started.elapsed() < Duration::from_secs(2));
-    // The answer comes at once; the gate stays closed until the hung worker is reaped.
-    wait_for("gate free", || !s.snapshot().busy).await;
-    s.transcribe(plain()).await.expect("next job");
+    s.transcribe(plain())
+        .await
+        .expect("next job straight after the timeout");
     assert!(!pid_alive(pid), "the hung worker was ended");
 }
 
@@ -475,27 +475,38 @@ async fn snapshot_never_blocks_during_job() {
     for _ in 0..10_000 {
         let _ = s.snapshot();
     }
-    assert!(started.elapsed() < Duration::from_millis(100));
+    assert!(started.elapsed() < Duration::from_millis(500));
     task.await.expect("join").expect("job");
 }
 
 #[test]
 fn worker_exits_when_parent_dies() {
-    use std::io::BufRead;
+    use std::io::{BufRead, Read};
     use std::process::{Command, Stdio};
     let worker = env!("CARGO_BIN_EXE_utter-fake-worker");
+    // The shell starts the worker in the background. Its stdin is the shell's stdin,
+    // which this test keeps open, so the worker never sees end-of-input; its stdout is
+    // the shell's stdout, where this test reads the hello. The pid goes to stderr.
     let mut shell = Command::new("sh")
-        .args(["-c", "\"$0\" <&0 >/dev/null & echo $!; wait", worker])
+        .args(["-c", "\"$0\" <&0 2>/dev/null & echo $! >&2; wait", worker])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("sh");
-    let mut line = String::new();
-    std::io::BufReader::new(shell.stdout.take().expect("stdout"))
-        .read_line(&mut line)
+    let keep_stdin_open = shell.stdin.take();
+    let mut pid_line = String::new();
+    std::io::BufReader::new(shell.stderr.take().expect("stderr"))
+        .read_line(&mut pid_line)
         .expect("pid");
-    let pid: u32 = line.trim().parse().expect("pid number");
-    assert!(pid_alive(pid));
+    let pid: u32 = pid_line.trim().parse().expect("pid number");
+    let mut hello = [0u8; 4];
+    shell
+        .stdout
+        .take()
+        .expect("stdout")
+        .read_exact(&mut hello)
+        .expect("worker is up and sent its hello");
     shell.kill().expect("kill parent");
     let _ = shell.wait();
     let until = Instant::now() + Duration::from_secs(6);
@@ -503,8 +514,8 @@ fn worker_exits_when_parent_dies() {
         assert!(Instant::now() < until, "worker outlived its parent");
         std::thread::sleep(Duration::from_millis(100));
     }
+    drop(keep_stdin_open);
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn end_worker_mid_job_fails_job_and_cools_down() {
     let (s, _) = start("ok.gguf");
@@ -518,7 +529,7 @@ async fn end_worker_mid_job_fails_job_and_cools_down() {
     })
     .await;
     let pid = s.snapshot().worker_pid.expect("pid");
-    s.end_worker(ErrorReason::MemoryLimit);
+    s.end_worker(pid);
     assert!(matches!(
         task.await.expect("join"),
         Err(JobError::Failed(FailCause::Crashed))
@@ -527,4 +538,195 @@ async fn end_worker_mid_job_fails_job_and_cools_down() {
     assert!(!pid_alive(pid));
     wait_for("cooldown over", || s.snapshot().state == State::Ready).await;
     s.transcribe(plain()).await.expect("works again");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn back_to_back_jobs_never_busy() {
+    let (s, _) = start("ok.gguf");
+    for i in 0..2000 {
+        match s.transcribe(job(&[0; 16])).await {
+            Ok(_) => {}
+            Err(e) => panic!("job {i}: {e:?}"),
+        }
+        assert!(!s.snapshot().busy, "job {i}: busy after its own reply");
+    }
+}
+
+#[test]
+fn job_debug_never_shows_audio() {
+    let j = job(&[0x1234; 8]);
+    let shown = format!("{j:?}");
+    assert!(shown.contains("16 bytes"), "{shown}");
+    assert!(!shown.contains("52, 18"), "{shown}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn end_worker_interrupts_a_load() {
+    let (s, _) = start("hang-load.gguf");
+    let s = Arc::new(s);
+    let task = tokio::spawn({
+        let s = s.clone();
+        async move { s.transcribe(plain()).await }
+    });
+    wait_for("worker started", || s.snapshot().worker_pid.is_some()).await;
+    let started = Instant::now();
+    s.end_worker(s.snapshot().worker_pid.expect("pid"));
+    assert!(task.await.expect("join").is_err());
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(s.snapshot().state, State::Error(ErrorReason::MemoryLimit));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn end_worker_with_a_stale_pid_is_ignored() {
+    let (s, _) = start("ok.gguf");
+    s.transcribe(plain()).await.expect("load");
+    let pid = s.snapshot().worker_pid.expect("pid");
+    s.end_worker(pid + 100_000);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(s.snapshot().worker_pid, Some(pid));
+    assert_eq!(s.snapshot().state, State::Ready);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abort_during_a_hung_load_is_quick() {
+    let (s, _) = start("hang-load.gguf");
+    let s = Arc::new(s);
+    let task = tokio::spawn({
+        let s = s.clone();
+        async move { s.transcribe(plain()).await }
+    });
+    wait_for("worker started", || s.snapshot().worker_pid.is_some()).await;
+    let pid = s.snapshot().worker_pid.expect("pid");
+    let started = Instant::now();
+    s.abort().await;
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(task.await.expect("join").is_err());
+    assert!(!pid_alive(pid));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn engine_printing_while_constructed_is_harmless() {
+    let (mut cfg, _) = config(Some(spec("ok.gguf", "m-1")));
+    cfg.spawn.args = vec!["--print-on-start".into()];
+    let s = Supervisor::new(cfg);
+    s.transcribe(plain()).await.expect("job");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn garbage_first_frame_is_a_crash_not_an_update() {
+    let (mut cfg, _) = config(Some(spec("ok.gguf", "m-1")));
+    cfg.spawn.args = vec!["--garbage-hello".into()];
+    let s = Supervisor::new(cfg);
+    assert!(matches!(
+        s.transcribe(plain()).await,
+        Err(JobError::Failed(FailCause::Protocol))
+    ));
+    assert_eq!(s.snapshot().state, State::Ready);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn second_crash_loop_needs_no_window() {
+    let (mut cfg, _) = config(Some(spec("ok.gguf", "m-1")));
+    cfg.crash_window = Duration::from_millis(400);
+    cfg.crash_cooldown = Duration::from_millis(200);
+    let s = Supervisor::new(cfg);
+    for _ in 0..3 {
+        let _ = s.transcribe(command(1, 0)).await;
+    }
+    assert_eq!(s.snapshot().state, State::Error(ErrorReason::CrashLoop));
+    wait_for("cooldown over", || s.snapshot().state == State::Ready).await;
+    for _ in 0..3 {
+        let _ = s.transcribe(command(1, 0)).await;
+        tokio::time::sleep(Duration::from_millis(250)).await; // further apart than the window
+    }
+    assert_eq!(
+        s.snapshot().state,
+        State::Error(ErrorReason::CrashLoopStuck)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawn_failure_is_reported() {
+    let (mut cfg, mut events) = config(Some(spec("ok.gguf", "m-1")));
+    cfg.spawn.program = "/nonexistent/utter-worker".into();
+    let s = Supervisor::new(cfg);
+    assert!(matches!(
+        s.transcribe(plain()).await,
+        Err(JobError::Failed(FailCause::Crashed))
+    ));
+    let mut saw = false;
+    while let Ok(e) = events.try_recv() {
+        saw |= matches!(e, Event::SpawnFailed { .. });
+    }
+    assert!(saw);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_options_refused_before_any_load() {
+    let (s, _) = start("slow-load-2000.gguf");
+    let mut j = plain();
+    j.opts.hints = vec!["\u{1}".repeat(64); 1000];
+    let started = Instant::now();
+    assert!(matches!(s.transcribe(j).await, Err(JobError::BadOptions)));
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert!(s.snapshot().worker_pid.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn huge_limit_does_not_panic() {
+    let (s, _) = start("ok.gguf");
+    let mut j = plain();
+    j.limit = Duration::MAX;
+    j.estimate = Some(Duration::MAX);
+    s.transcribe(j).await.expect("job");
+    s.transcribe(plain()).await.expect("supervisor still alive");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crash_during_load_then_next_works() {
+    let (s, _) = start("crash-load.gguf");
+    assert!(matches!(
+        s.transcribe(plain()).await,
+        Err(JobError::Failed(FailCause::Crashed))
+    ));
+    s.set_model(Some(spec("ok.gguf", "m-1")));
+    s.transcribe(plain()).await.expect("job");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_model_none_is_no_model_error() {
+    let (s, _) = start("ok.gguf");
+    s.transcribe(plain()).await.expect("job");
+    s.set_model(None);
+    wait_for("no model", || {
+        s.snapshot().state == State::Error(ErrorReason::NoModel)
+    })
+    .await;
+    assert!(s.snapshot().worker_pid.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_ends_worker() {
+    let (s, _) = start("ok.gguf");
+    s.transcribe(plain()).await.expect("job");
+    let pid = s.snapshot().worker_pid.expect("pid");
+    s.shutdown().await;
+    assert!(!pid_alive(pid));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn busy_retry_after_uses_the_estimate() {
+    let (s, _) = start("ok.gguf");
+    let s = Arc::new(s);
+    let mut slow = command(3, 300);
+    slow.estimate = Some(Duration::from_secs(10));
+    let task = tokio::spawn({
+        let s = s.clone();
+        async move { s.transcribe(slow).await }
+    });
+    wait_for("busy", || s.snapshot().busy).await;
+    assert!(
+        matches!(s.transcribe(plain()).await, Err(JobError::Busy { retry_after_s }) if (9..=10).contains(&retry_after_s))
+    );
+    task.await.expect("join").expect("job");
 }

@@ -39,7 +39,13 @@ impl Default for RequestOptions {
 impl fmt::Debug for RequestOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RequestOptions")
-            .field("lang", &self.lang)
+            .field(
+                "lang",
+                &self
+                    .lang
+                    .as_ref()
+                    .map(|l| format!("[{} chars]", l.chars().count())),
+            )
             .field("hints", &format_args!("[{} hints]", self.hints.len()))
             .field("correct", &self.correct)
             .field("keep", &self.keep)
@@ -62,7 +68,13 @@ pub struct JobOptions {
 impl fmt::Debug for JobOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("JobOptions")
-            .field("lang", &self.lang)
+            .field(
+                "lang",
+                &self
+                    .lang
+                    .as_ref()
+                    .map(|l| format!("[{} chars]", l.chars().count())),
+            )
             .field("hints", &format_args!("[{} hints]", self.hints.len()))
             .field("trim_silence", &self.trim_silence)
             .finish()
@@ -282,6 +294,22 @@ mod tests {
             supports_streaming: false,
         };
         for shown in [format!("{t:?}"), format!("{e:?}")] {
+            assert!(!shown.contains("secretlang"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn option_lang_redacted_in_debug() {
+        let j = JobOptions {
+            lang: Some("secretlang".into()),
+            hints: vec![],
+            trim_silence: true,
+        };
+        let r = RequestOptions {
+            lang: Some("secretlang".into()),
+            ..RequestOptions::default()
+        };
+        for shown in [format!("{j:?}"), format!("{r:?}")] {
             assert!(!shown.contains("secretlang"), "{shown}");
         }
     }
