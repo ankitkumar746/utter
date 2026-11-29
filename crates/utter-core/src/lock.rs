@@ -3,8 +3,9 @@
 //! The lock is held for the daemon's whole life and released by the operating system
 //! when the process ends, even if it is killed, so nothing left behind ever blocks a new
 //! daemon. Locking the folder rather than a file means deleting a file cannot defeat it.
-//! `utter.lock` only records the running daemon's process ID. The socket file is only removed while holding the lock, so a second
-//! daemon can never delete the socket of one that is running.
+//! `utter.lock` only records the running daemon's process ID. The socket file is only
+//! removed while holding the lock, so a second daemon can never delete the socket of one
+//! that is running.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
