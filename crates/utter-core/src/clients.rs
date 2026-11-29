@@ -6,7 +6,7 @@
 //! token in constant time.
 
 use std::fmt;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -63,8 +63,9 @@ impl Serialize for ClientName {
     }
 }
 
-/// A client's secret token. Its `Debug` output never shows the value.
-#[derive(Clone, PartialEq, Eq)]
+/// A client's secret token. Its `Debug` output never shows the value, and it has no
+/// `==`, which would not be constant-time; check tokens with [`TokenTable::verify`].
+#[derive(Clone)]
 pub struct Token(String);
 
 impl Token {
@@ -137,12 +138,13 @@ impl ClientStore {
 
     /// Creates a client and returns its new token.
     pub fn add(&self, name: &ClientName) -> Result<Token, ClientError> {
+        let _changing = self.lock_for_change()?;
         let token = Token::generate()?;
         let tmp = self.write_temp(name, &token)?;
         let path = self.path_of(name);
         // A hard link fails if the target exists, so two `add`s can never overwrite.
-        let linked = std::fs::hard_link(&tmp, &path);
-        let _ = std::fs::remove_file(&tmp);
+        let linked = std::fs::hard_link(&tmp.0, &path);
+        drop(tmp);
         match linked {
             Ok(()) => Ok(token),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -155,24 +157,24 @@ impl ClientStore {
     /// Replaces a client's token and returns the new one. The old token stops working
     /// once the daemon reloads its clients.
     pub fn rotate(&self, name: &ClientName) -> Result<Token, ClientError> {
+        let _changing = self.lock_for_change()?;
         let path = self.path_of(name);
         if !path.exists() {
             return Err(ClientError::NotFound(name.clone()));
         }
         let token = Token::generate()?;
         let tmp = self.write_temp(name, &token)?;
-        std::fs::rename(&tmp, &path).map_err(|source| {
-            let _ = std::fs::remove_file(&tmp);
-            ClientError::Io {
-                path: path.clone(),
-                source,
-            }
+        std::fs::rename(&tmp.0, &path).map_err(|source| ClientError::Io {
+            path: path.clone(),
+            source,
         })?;
+        tmp.keep();
         Ok(token)
     }
 
     /// Deletes a client's token.
     pub fn revoke(&self, name: &ClientName) -> Result<(), ClientError> {
+        let _changing = self.lock_for_change()?;
         let path = self.path_of(name);
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
@@ -208,11 +210,42 @@ impl ClientStore {
         Ok(table)
     }
 
+    /// Waits for, then holds until dropped, the lock that makes add, rotate and revoke
+    /// run one at a time (so a revoke can never be undone by a rotate running at the same
+    /// moment). The daemon only reads and does not take it.
+    fn lock_for_change(&self) -> Result<File, ClientError> {
+        let io_err = |source| ClientError::Io {
+            path: self.dir.clone(),
+            source,
+        };
+        let dir = File::open(&self.dir).map_err(io_err)?;
+        dir.lock().map_err(io_err)?;
+        Ok(dir)
+    }
+
     fn path_of(&self, name: &ClientName) -> PathBuf {
         self.dir.join(format!("{name}{TOKEN_SUFFIX}"))
     }
 
-    fn write_temp(&self, name: &ClientName, token: &Token) -> Result<PathBuf, ClientError> {
+    /// Temporary token files left behind by a crash (they hold working tokens). For
+    /// `utter doctor` to report.
+    pub fn leftovers(&self) -> Result<Vec<PathBuf>, ClientError> {
+        let io_err = |source| ClientError::Io {
+            path: self.dir.clone(),
+            source,
+        };
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(&self.dir).map_err(io_err)? {
+            let entry = entry.map_err(io_err)?;
+            if entry.file_name().to_str().is_some_and(is_temp_name) {
+                out.push(entry.path());
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    fn write_temp(&self, name: &ClientName, token: &Token) -> Result<TempFile, ClientError> {
         let mut suffix = [0u8; 6];
         getrandom::fill(&mut suffix).map_err(|e| ClientError::Random(e.to_string()))?;
         let suffix: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
@@ -227,9 +260,10 @@ impl ClientStore {
             .mode(0o600)
             .open(&tmp)
             .map_err(io_err)?;
+        let guard = TempFile(tmp.clone());
         file.write_all(token.as_str().as_bytes()).map_err(io_err)?;
         file.sync_all().map_err(io_err)?;
-        Ok(tmp)
+        Ok(guard)
     }
 
     /// Every non-hidden file in the folder, with its client name when the file name is
@@ -257,6 +291,36 @@ impl ClientStore {
         }
         Ok(out)
     }
+}
+
+/// A temporary file that is removed when dropped, unless kept.
+#[derive(Debug)]
+struct TempFile(PathBuf);
+
+impl TempFile {
+    /// The file has been renamed into place; nothing to remove.
+    fn keep(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Whether a file name is one of `write_temp`'s: `.<client>.tmp-<12 hex>`.
+fn is_temp_name(file_name: &str) -> bool {
+    let Some((client, suffix)) = file_name
+        .strip_prefix('.')
+        .and_then(|rest| rest.rsplit_once(".tmp-"))
+    else {
+        return false;
+    };
+    client.parse::<ClientName>().is_ok()
+        && suffix.len() == 12
+        && suffix.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Reads one token file safely: the file is opened without following links and
@@ -500,6 +564,61 @@ mod tests {
         assert_eq!(table.verify(t.as_str()), None);
         assert_eq!(table.skipped().len(), 1);
         assert_eq!(table.skipped()[0].0, path);
+    }
+
+    #[test]
+    fn changes_wait_for_each_other() {
+        let (_d, home, store) = store();
+        store.add(&name("cli")).expect("add");
+        let held = std::fs::File::open(home.clients_dir()).expect("open dir");
+        held.lock().expect("hold the clients lock");
+        let worker = {
+            let store = store.clone();
+            std::thread::spawn(move || store.revoke(&name("cli")))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            home.clients_dir().join("cli.token").exists(),
+            "revoke must wait for the lock"
+        );
+        drop(held);
+        worker.join().expect("join").expect("revoke");
+        assert!(!home.clients_dir().join("cli.token").exists());
+        assert!(matches!(
+            store.rotate(&name("cli")),
+            Err(ClientError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn temp_guard_removes_file_unless_kept() {
+        let (_d, home, _store) = store();
+        let path = home.clients_dir().join(".x.tmp-000000000000");
+        std::fs::write(&path, "t").expect("write");
+        drop(TempFile(path.clone()));
+        assert!(!path.exists(), "dropped guard removes the file");
+        std::fs::write(&path, "t").expect("write");
+        TempFile(path.clone()).keep();
+        assert!(path.exists(), "kept guard leaves the file");
+    }
+
+    #[test]
+    fn leftovers_lists_only_stale_token_temp_files() {
+        let (_d, home, store) = store();
+        let dir = home.clients_dir();
+        std::fs::write(dir.join(".cli.tmp-0123456789ab"), "x").expect("leftover");
+        std::fs::write(dir.join(".DS_Store"), "x").expect("unrelated");
+        store.add(&name("real")).expect("add");
+        let found: Vec<_> = store
+            .leftovers()
+            .expect("leftovers")
+            .iter()
+            .map(|p| p.file_name().expect("name").to_owned())
+            .collect();
+        assert_eq!(
+            found,
+            vec![std::ffi::OsString::from(".cli.tmp-0123456789ab")]
+        );
     }
 
     #[test]

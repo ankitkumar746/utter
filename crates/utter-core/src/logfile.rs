@@ -180,6 +180,8 @@ pub struct LogWriter {
     max_size_bytes: u64,
     level: LogLevel,
     rotation_error: Option<io::Error>,
+    /// The last write failed part-way, so the file may end in half a line.
+    broken_line: bool,
 }
 
 impl LogWriter {
@@ -200,6 +202,7 @@ impl LogWriter {
             max_size_bytes,
             level,
             rotation_error: None,
+            broken_line: false,
         })
     }
 
@@ -223,7 +226,7 @@ impl LogWriter {
                 }
             }
         }
-        self.file.write_all(line.as_bytes())?;
+        write_line(&mut self.file, &line, &mut self.broken_line)?;
         self.size += len;
         Ok(())
     }
@@ -270,6 +273,17 @@ impl LogWriter {
         self.size = 0;
         Ok(())
     }
+}
+
+/// Writes one line. After a failed write the file may end in half a line, so the next
+/// line starts with a newline of its own; the half line is then on a line by itself and
+/// `utter log` skips it.
+fn write_line<W: Write>(w: &mut W, line: &str, broken: &mut bool) -> io::Result<()> {
+    if *broken {
+        w.write_all(b"\n")?;
+        *broken = false;
+    }
+    w.write_all(line.as_bytes()).inspect_err(|_| *broken = true)
 }
 
 fn open_log(path: &Path) -> io::Result<File> {
@@ -446,6 +460,43 @@ mod tests {
             "lines still written to the current file"
         );
         assert!(w.rotation_error().is_some());
+    }
+
+    /// Accepts `room` bytes, then fails every write.
+    struct FillsUp {
+        out: Vec<u8>,
+        room: usize,
+    }
+
+    impl std::io::Write for FillsUp {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.room == 0 {
+                return Err(std::io::Error::other("disk full"));
+            }
+            let n = buf.len().min(self.room);
+            self.out.extend_from_slice(&buf[..n]);
+            self.room -= n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn line_after_a_half_written_one_starts_on_its_own_line() {
+        let mut sink = FillsUp {
+            out: Vec::new(),
+            room: 10,
+        };
+        let mut broken = false;
+        assert!(write_line(&mut sink, "{\"a\":1}\n{\"b\":2}\n", &mut broken).is_err());
+        assert!(broken);
+        sink.room = 1000;
+        write_line(&mut sink, "{\"c\":3}\n", &mut broken).expect("write");
+        assert!(!broken);
+        let text = String::from_utf8(sink.out).expect("utf8");
+        assert_eq!(text.lines().last(), Some("{\"c\":3}"), "{text:?}");
     }
 
     #[test]
