@@ -417,7 +417,8 @@ impl Supervisor {
 }
 
 /// Seconds until the running job is expected to finish, rounded up, at least 1.
-fn retry_after(snap: &HealthSnapshot) -> u32 {
+/// Seconds until the running job is expected to end, rounded up, at least 1.
+pub fn retry_after(snap: &HealthSnapshot) -> u32 {
     snap.busy_until.map_or(1, |until| {
         let left = until.saturating_duration_since(std::time::Instant::now());
         let secs = left.as_secs() + u64::from(left.subsec_nanos() > 0);
