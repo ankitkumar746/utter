@@ -37,6 +37,7 @@ fn config(model: Option<LoadSpec>) -> (SupervisorConfig, UnboundedReceiver<Event
             crash_limit: 3,
             crash_cooldown: Duration::from_millis(500),
             events: Some(tx),
+            spawn_lock: None,
         },
         rx,
     )
@@ -729,4 +730,32 @@ async fn busy_retry_after_uses_the_estimate() {
         matches!(s.transcribe(plain()).await, Err(JobError::Busy { retry_after_s }) if (9..=10).contains(&retry_after_s))
     );
     task.await.expect("join").expect("job");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_spawn_waits_for_the_spawn_lock() {
+    let lock = Arc::new(std::sync::Mutex::new(()));
+    let (mut cfg, _) = config(Some(spec("ok.gguf", "m-1")));
+    cfg.spawn_lock = Some(lock.clone());
+    let s = Arc::new(Supervisor::new(cfg));
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _held = lock.lock().expect("lock");
+        let _ = locked_tx.send(());
+        std::thread::sleep(Duration::from_millis(400));
+    });
+    locked_rx.recv().expect("holder has the lock");
+    let task = tokio::spawn({
+        let s = s.clone();
+        async move { s.transcribe(plain()).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        s.snapshot().worker_pid.is_none(),
+        "no worker while an accept holds the lock"
+    );
+    task.await
+        .expect("join")
+        .expect("job runs once the lock is free");
+    holder.join().expect("holder");
 }

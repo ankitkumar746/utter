@@ -59,6 +59,9 @@ pub struct SupervisorConfig {
     pub crash_cooldown: Duration,
     /// Where state changes are reported, for the log and notifications.
     pub events: Option<mpsc::UnboundedSender<Event>>,
+    /// Held while a worker is started. The server holds it during each accept, so a
+    /// worker never inherits a client connection whose close-on-exec flag is not yet set.
+    pub spawn_lock: Option<Arc<std::sync::Mutex<()>>>,
 }
 
 /// One transcription. Its `Debug` shows the audio's size, never the audio.
@@ -279,6 +282,7 @@ impl Supervisor {
             crash_limit: cfg.crash_limit,
             crash_cooldown: cfg.crash_cooldown,
             events: cfg.events,
+            spawn_lock: cfg.spawn_lock,
             requests: requests_rx,
             urgent: urgent_rx,
             snapshot: snapshot.clone(),
@@ -438,6 +442,7 @@ struct Owner {
     crash_limit: u32,
     crash_cooldown: Duration,
     events: Option<mpsc::UnboundedSender<Event>>,
+    spawn_lock: Option<Arc<std::sync::Mutex<()>>>,
     requests: mpsc::UnboundedReceiver<Request>,
     urgent: mpsc::UnboundedReceiver<Urgent>,
     snapshot: Arc<ArcSwap<HealthSnapshot>>,
@@ -891,7 +896,14 @@ impl Owner {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        let spawned = command.spawn().and_then(|mut child| {
+        // The server holds this lock only for the instant of an accept.
+        let held = self
+            .spawn_lock
+            .as_ref()
+            .map(|l| l.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let spawned = command.spawn();
+        drop(held);
+        let spawned = spawned.and_then(|mut child| {
             let stdin = child.stdin.take();
             let stdout = child.stdout.take();
             match (stdin, stdout) {
