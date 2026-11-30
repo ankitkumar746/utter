@@ -1,7 +1,6 @@
 //! The listener: binds the socket, checks each peer's user, places connections in the
 //! pools (spec 17b) and serves HTTP/1.1, one request per connection.
 
-use std::convert::Infallible;
 use std::future::Future;
 use std::io;
 use std::path::Path;
@@ -88,6 +87,25 @@ pub type Handler = Arc<
         + Send
         + Sync,
 >;
+
+/// Marks a response the server must not send: the connection is closed instead.
+#[derive(Debug, Clone, Copy)]
+pub struct Silent;
+
+impl std::fmt::Display for Silent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("closed without a response")
+    }
+}
+
+impl std::error::Error for Silent {}
+
+/// A "response" that closes the connection without sending anything.
+pub fn close_silently() -> Response<Full<Bytes>> {
+    let mut r = Response::new(Full::new(Bytes::new()));
+    r.extensions_mut().insert(Silent);
+    r
+}
 
 /// Binds the socket at `path` with mode 0600. The caller has set umask 077 first.
 pub fn bind(path: &Path) -> io::Result<UnixListener> {
@@ -186,7 +204,11 @@ async fn serve_connection(
         let handler = handler.clone();
         async move {
             conn.arrival.spoke();
-            Ok::<_, Infallible>(handler(req, conn).await)
+            let response = handler(req, conn).await;
+            if response.extensions().get::<Silent>().is_some() {
+                return Err(Silent);
+            }
+            Ok(response)
         }
     });
     let mut builder = hyper::server::conn::http1::Builder::new();

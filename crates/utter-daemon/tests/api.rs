@@ -83,6 +83,7 @@ async fn start_with(model: Option<&str>, settings: ApiSettings) -> Env {
             phase: Phase::Running,
             settings_problem: None,
             model_missing: false,
+            home_unsafe: false,
         }),
         settings: ArcSwap::from_pointee(settings),
         pools: pools.clone(),
@@ -340,6 +341,7 @@ async fn health_shows_starting_stopping_and_settings_problem() {
             phase,
             settings_problem: problem.map(str::to_owned),
             model_missing: false,
+            home_unsafe: false,
         }));
     };
     set(Phase::Starting, None);
@@ -700,12 +702,14 @@ async fn starting_and_loading_503() {
         phase: Phase::Starting,
         settings_problem: None,
         model_missing: false,
+        home_unsafe: false,
     }));
     assert_error(&transcribe(&env, &plain_wav()).await, 503, "not_ready");
     env.app.state.store(Arc::new(DaemonState {
         phase: Phase::Running,
         settings_problem: None,
         model_missing: false,
+        home_unsafe: false,
     }));
     let sup = env.app.supervisor.clone();
     tokio::spawn(async move { sup.warm().await });
@@ -723,12 +727,14 @@ async fn settings_problem_and_missing_model_503() {
         phase: Phase::Running,
         settings_problem: Some("config.toml line 1: unknown setting".into()),
         model_missing: false,
+        home_unsafe: false,
     }));
     assert_error(&transcribe(&env, &plain_wav()).await, 503, "not_ready");
     env.app.state.store(Arc::new(DaemonState {
         phase: Phase::Running,
         settings_problem: None,
         model_missing: true,
+        home_unsafe: false,
     }));
     assert_error(&transcribe(&env, &plain_wav()).await, 503, "not_ready");
     let r = health(&env).await;
@@ -923,4 +929,88 @@ async fn stalled_upload_closed_and_others_served() {
     assert!(started.elapsed() < Duration::from_secs(3));
     assert!(r.status == 0 || r.status == 400, "{r:?}");
     wait_for("slot free", || !env.app.pools.working_busy()).await;
+}
+
+// ---------- final review fixes ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn half_close_cancels_without_a_body() {
+    let env = start("ok.gguf").await;
+    let body = multipart(&[("audio", &command_wav(2, 0))]);
+    let mut s = UnixStream::connect(&env.sock).await.expect("connect");
+    let head = post_head(
+        Some(&env.token),
+        body.len(),
+        &format!("multipart/form-data; boundary={BOUNDARY}"),
+    );
+    s.write_all(head.as_bytes()).await.expect("head");
+    s.write_all(&body).await.expect("body");
+    s.shutdown().await.expect("half close");
+    let r = read_reply(&mut s).await;
+    assert_eq!(r.status, 0, "closed without a response: {r:?}");
+    wait_for("gate free", || !env.app.supervisor.snapshot().busy).await;
+    // Depending on when hyper sees the half-close, the job is cancelled or never starts;
+    // either way the next request is served.
+    assert_eq!(transcribe(&env, &plain_wav()).await.status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejections_before_the_token_are_throttled() {
+    let env = start("ok.gguf").await;
+    for _ in 0..30 {
+        assert_eq!(get(&env, "/nope", "").await.status, 404);
+    }
+    let lines = log_text(&env)
+        .lines()
+        .filter(|l| l.contains("\"event\":\"request_rejected\""))
+        .count();
+    assert!(lines <= 2, "{lines} lines");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_finishing_during_shutdown_gets_503() {
+    let env = start("ok.gguf").await;
+    let body = multipart(&[("audio", &plain_wav())]);
+    let mut s = UnixStream::connect(&env.sock).await.expect("connect");
+    let head = post_head(
+        Some(&env.token),
+        body.len(),
+        &format!("multipart/form-data; boundary={BOUNDARY}"),
+    );
+    s.write_all(head.as_bytes()).await.expect("head");
+    s.write_all(&body[..100]).await.expect("part");
+    wait_for("upload slot taken", || env.app.pools.working_busy()).await;
+    env.app.state.store(Arc::new(DaemonState {
+        phase: Phase::Stopping,
+        settings_problem: None,
+        model_missing: false,
+        home_unsafe: false,
+    }));
+    s.write_all(&body[100..]).await.expect("rest");
+    assert_error(&read_reply(&mut s).await, 503, "not_ready");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn other_audio_containers_415() {
+    let env = start("ok.gguf").await;
+    let mut m4a = b"\0\0\0\x20ftypM4A ".to_vec();
+    m4a.resize(64, 0);
+    let mut riff_avi = b"RIFF\x24\0\0\0AVI LIST".to_vec();
+    riff_avi.resize(64, 0);
+    for audio in [
+        b"ID3\x04\0\0\0\0\0\0rest of an mp3".to_vec(),
+        vec![0xFF, 0xFB, 0x90, 0x64, 0, 0, 0, 0],
+        m4a,
+        b"OggS\0\x02\0\0\0\0\0\0".to_vec(),
+        b"fLaC\0\0\0\x22".to_vec(),
+        b"FORM\0\0\0\x20AIFF".to_vec(),
+        riff_avi,
+    ] {
+        assert_error(&transcribe(&env, &audio).await, 415, "bad_format");
+    }
+    assert_error(
+        &transcribe(&env, b"plain junk bytes").await,
+        400,
+        "bad_audio",
+    );
 }

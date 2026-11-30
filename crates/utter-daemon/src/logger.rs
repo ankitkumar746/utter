@@ -83,6 +83,16 @@ fn throttle_key(event: &LogEvent) -> Option<&'static str> {
             code: ErrorCode::Unauthorized,
             ..
         } => Some("request_rejected"),
+        // These can come before any token check, so anyone who can connect could
+        // otherwise fill the log with them.
+        LogEvent::RequestRejected {
+            code: ErrorCode::NotFound | ErrorCode::MethodNotAllowed,
+            ..
+        } => Some("request_rejected_route"),
+        LogEvent::RequestRejected {
+            code: ErrorCode::NotReady,
+            ..
+        } => Some("request_rejected_not_ready"),
         _ => None,
     }
 }
@@ -190,15 +200,15 @@ mod tests {
         log.log(
             LogLevel::Info,
             LogEvent::RequestRejected {
-                status: 404,
-                code: ErrorCode::NotFound,
+                status: 429,
+                code: ErrorCode::Busy,
             },
         );
         log.log(
             LogLevel::Info,
             LogEvent::RequestRejected {
-                status: 404,
-                code: ErrorCode::NotFound,
+                status: 429,
+                code: ErrorCode::Busy,
             },
         );
         log.flush();
@@ -206,9 +216,9 @@ mod tests {
         assert_eq!(text.matches("connection_refused").count(), 1, "{text}");
         assert_eq!(text.matches("\"status\":401").count(), 1, "{text}");
         assert_eq!(
-            text.matches("\"status\":404").count(),
+            text.matches("\"status\":429").count(),
             2,
-            "404s are not throttled: {text}"
+            "429s (after the token check) are not throttled: {text}"
         );
         std::thread::sleep(Duration::from_millis(350));
         log.log(LogLevel::Warn, refused());

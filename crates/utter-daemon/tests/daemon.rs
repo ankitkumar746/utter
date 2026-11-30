@@ -478,3 +478,142 @@ fn curl_transcribes_through_fake_engine() {
     rustix::process::kill_process(pid, rustix::process::Signal::TERM).expect("term");
     assert!(child.wait().expect("wait").success());
 }
+
+// ---------- final review fixes ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unload_off_warms_model_at_start() {
+    let h = new_home("model = \"ok\"\nidle_unload_minutes = 0\n", true);
+    let d = launch(options(&h.home)).await;
+    let until = Instant::now() + Duration::from_secs(5);
+    while health(&h.home).await["models"][0]["loaded"] != true {
+        assert!(Instant::now() < until, "model never warmed");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+fn seed_history(home: &UtterHome, n: usize) {
+    for _ in 0..n {
+        let id = utter_core::ids::new_id();
+        let dir = home.history_dir();
+        std::fs::write(dir.join(format!("{}.wav", id.as_str())), b"w").expect("wav");
+        std::fs::write(dir.join(format!("{}.json", id.as_str())), b"{}").expect("json");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn history_len(home: &UtterHome) -> usize {
+    utter_daemon::history::list(&home.history_dir())
+        .expect("list")
+        .len()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_settings_at_start_do_not_prune_history() {
+    let h = new_home("model = \"ok\"\nkeep_recordings = 11\n", true);
+    seed_history(&h.home, 8);
+    let d = launch(options(&h.home)).await;
+    wait_state(&h.home, "error").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    d.handle.shutdown();
+    let _ = d.task.await;
+    assert_eq!(history_len(&h.home), 8);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn token_rewritten_in_place_is_picked_up() {
+    let h = new_home(GOOD, true);
+    let d = launch(options(&h.home)).await;
+    wait_state(&h.home, "ready").await;
+    let path = h.home.clients_dir().join("cli.token");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    std::fs::write(&path, "a".repeat(64)).expect("rewrite in place");
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (status, _) = transcribe(&h.home, &h.token, &wav(&[0; 1600])).await;
+        if status == 401 {
+            break;
+        }
+        assert!(Instant::now() < until, "old token still accepted");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (status, _) = transcribe(&h.home, &"a".repeat(64), &wav(&[0; 1600])).await;
+    assert_eq!(status, 200);
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsafe_home_error_clears_when_fixed() {
+    let h = new_home(GOOD, true);
+    let d = launch(options(&h.home)).await;
+    wait_state(&h.home, "ready").await;
+    let root = h.home.root().to_path_buf();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let err = wait_state(&h.home, "error").await;
+    assert!(
+        err["detail"]
+            .as_str()
+            .is_some_and(|s| s.contains("unsafe permissions")),
+        "{err}"
+    );
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    wait_state(&h.home, "ready").await;
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_keeps_the_last_recording() {
+    let h = new_home(GOOD, true);
+    let d = launch(options(&h.home)).await;
+    wait_state(&h.home, "ready").await;
+    let (status, _) = transcribe(&h.home, &h.token, &wav(&vec![0; 16_000 * 120])).await;
+    assert_eq!(status, 200);
+    d.handle.shutdown();
+    d.task.await.expect("join").expect("clean exit");
+    assert_eq!(history_len(&h.home), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn starting_is_visible_before_settings_load() {
+    let h = new_home(GOOD, true);
+    let mut o = options(&h.home);
+    o.settle = Duration::from_millis(600);
+    let (handle, ctl) = control();
+    let sock = o.home.socket();
+    let task = tokio::spawn(run(o, ctl));
+    wait_until("socket", || sock.exists()).await;
+    assert_eq!(health(&h.home).await["state"], "starting");
+    let (status, _) = transcribe(&h.home, &h.token, &wav(&[0; 1600])).await;
+    assert_eq!(status, 503);
+    wait_state(&h.home, "ready").await;
+    handle.shutdown();
+    let _ = task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn half_saved_config_never_shows_error() {
+    let h = new_home(GOOD, true);
+    let d = launch(options(&h.home)).await;
+    wait_state(&h.home, "ready").await;
+    let cfg = h.home.config_file();
+    let writer = std::thread::spawn(move || {
+        for _ in 0..5 {
+            std::fs::write(&cfg, "model = \"ok\"\nkeep_recordings = ").expect("half");
+            std::thread::sleep(Duration::from_millis(10));
+            std::fs::write(&cfg, "model = \"ok\"\nkeep_recordings = 2\n").expect("full");
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    });
+    let until = Instant::now() + Duration::from_millis(900);
+    while Instant::now() < until {
+        assert_eq!(health(&h.home).await["state"], "ready");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    writer.join().expect("join");
+    d.handle.shutdown();
+    let _ = d.task.await;
+}

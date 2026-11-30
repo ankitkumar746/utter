@@ -51,19 +51,21 @@ curl --unix-socket ~/.utter/utter.sock http://utter/v1/health
 - In `error`, health also has `detail`: a short sentence for a person ("no model
   installed; run `utter models download` and `utter models use`"). Show it; don't parse it.
 - `busy: true` means a request now would get 429.
-- `loaded: false` is normal: utter unloads the model when idle and loads it again on the
-  next request, which then takes a few seconds longer.
+- `loaded: false` is normal: utter loads the model on the first request (and, from a
+  later version, unloads it again when idle), so that request takes a few seconds longer.
 - The host part of the URL (`utter` above) is ignored.
 
 ## Transcribing
 
 ```sh
 curl --unix-socket ~/.utter/utter.sock \
-  -H "Authorization: Bearer $(cat ~/.utter/clients/myapp.token)" \
+  -H @<(printf 'Authorization: Bearer %s\n' "$(cat ~/.utter/clients/myapp.token)") \
   -F audio=@clip.wav \
   -F 'options={"lang": "en", "hints": ["htmx", "Kubernetes"]};type=application/json' \
   http://utter/v1/transcribe
 ```
+
+(The header is read from a file so the token does not appear in the process list.)
 
 The body is `multipart/form-data` with:
 
@@ -99,7 +101,8 @@ A success is 200:
 `Retry-After` header (seconds); wait that long and try again.
 
 **Closing the connection cancels the job.** utter notices and frees itself for the next
-request.
+request. Closing only your sending side (a "half-close", `shutdown(SHUT_WR)`) counts as
+closing: the job is cancelled and no reply is sent.
 
 ## Errors
 
@@ -115,7 +118,7 @@ status.
 | 404 | `not_found` | No such endpoint | Check the URL |
 | 405 | `method_not_allowed` | Wrong method (has `Allow`) | Use the method in `Allow` |
 | 413 | `too_large` | Over 10 MB or 5 minutes | Send a shorter recording |
-| 415 | `bad_format` | Not 16-bit PCM, 16 kHz, mono WAV | Convert first |
+| 415 | `bad_format` | Not 16-bit PCM, 16 kHz, mono WAV (including MP3, M4A, Ogg, FLAC or AIFF files) | Convert first |
 | 429 | `busy` | Another job is running (has `Retry-After`) | Wait `Retry-After` seconds, then retry |
 | 500 | `internal` | utter failed during the request (for example its speech worker crashed) | You may retry once; the same audio may fail the same way |
 | 503 | `not_ready` | utter is starting, loading the model, in `error`, or stopping | Check health; retry when it says `ready` |

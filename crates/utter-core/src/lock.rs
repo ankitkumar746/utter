@@ -46,12 +46,19 @@ impl DaemonLock {
             }
             Err(TryLockError::Error(e)) => return Err(LockError::Io(e)),
         }
+        // A link here would make the truncate below empty some other file. Holding the
+        // folder lock, a link can be removed safely (only the link goes).
+        let path = home.lock_file();
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+            std::fs::remove_file(&path)?;
+        }
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .mode(0o600)
-            .open(home.lock_file())?;
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&path)?;
         writeln!(file, "{}", std::process::id())?;
         file.sync_data()?;
         Ok(DaemonLock { _home: dir })
@@ -154,5 +161,15 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn lock_file_link_is_not_followed() {
+        let (d, home) = fresh();
+        let victim = d.path().join("victim.txt");
+        std::fs::write(&victim, "keep me").expect("victim");
+        std::os::unix::fs::symlink(&victim, home.lock_file()).expect("symlink");
+        let _ = DaemonLock::acquire(&home);
+        assert_eq!(std::fs::read_to_string(&victim).expect("read"), "keep me");
     }
 }

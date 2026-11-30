@@ -23,7 +23,7 @@ use crate::history::{History, HistoryEntry};
 use crate::limit::{estimate, job_limit};
 use crate::logger::Logger;
 use crate::pools::Pools;
-use crate::server::{Conn, Handler};
+use crate::server::{Conn, Handler, close_silently};
 use crate::supervisor::{Job, JobError, NotReadyWhy, Supervisor, retry_after};
 
 /// Largest `options` part.
@@ -51,6 +51,8 @@ pub struct DaemonState {
     pub settings_problem: Option<String>,
     /// The active model's file is missing.
     pub model_missing: bool,
+    /// utter's home folder was found with unsafe permissions.
+    pub home_unsafe: bool,
 }
 
 /// Settings the API uses, replaced as a whole on reload.
@@ -166,6 +168,9 @@ fn daemon_reason(daemon: &DaemonState) -> Option<String> {
         Phase::Stopping => return Some("utter is stopping".into()),
         Phase::Running => {}
     }
+    if daemon.home_unsafe {
+        return Some("utter's folder has unsafe permissions; run `utter doctor`".into());
+    }
     if let Some(problem) = &daemon.settings_problem {
         return Some(problem.clone());
     }
@@ -235,6 +240,10 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
             }
             Ok(Ok(parts)) => parts,
         };
+    // utter may have started stopping, or its settings gone bad, during the upload.
+    if let Some(why) = daemon_reason(&app.state.load()) {
+        return reject(app, 503, ErrorCode::NotReady, &why);
+    }
     let Some(audio) = parts.audio else {
         return reject(
             app,
@@ -245,6 +254,9 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
     };
     let info = match parse_wav_range(&audio) {
         Ok(info) => info,
+        Err(WavError::BadAudio(_)) if other_container(&audio) => {
+            return reject(app, 415, ErrorCode::BadFormat, BAD_FORMAT);
+        }
         Err(WavError::BadAudio(_)) => {
             return reject(
                 app,
@@ -266,7 +278,11 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
         Some(Err(e)) => return reject(app, 400, ErrorCode::BadOptions, &e.to_string()),
     };
 
-    let audio: Arc<[u8]> = Arc::from(&audio[..]);
+    // One copy for the job and history; the upload buffer is freed here, not after the job.
+    let audio: Arc<[u8]> = {
+        let upload = audio;
+        Arc::from(&upload[..])
+    };
     let id = new_id();
     let mut limit = job_limit(info.duration_ms, settings.speed, settings.job_floor);
     if let Some(cap) = settings.limit_cap {
@@ -300,7 +316,7 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
         result = app.supervisor.transcribe(job) => result,
         () = conn.hung_up() => {
             // The client is gone; `gone` logs the cancellation when dropped.
-            return respond(400, &json!({}));
+            return close_silently();
         }
     };
     gone.logger = None;
@@ -381,6 +397,20 @@ const LOADING: &str = "utter is loading the model; try again shortly";
 const TOO_LARGE: &str = "the request is over the limit of 10 MB or 5 minutes of audio";
 const NOT_MULTIPART: &str = "the body must be multipart/form-data with an audio part";
 const BAD_FORMAT: &str = "the audio must be WAV, PCM 16-bit little-endian, 16 kHz, mono";
+
+/// Whether the bytes start like another audio or media container (MP3, MP4/M4A, Ogg,
+/// FLAC, AIFF, CAF, or a RIFF file that is not WAVE): those are 415, not 400.
+fn other_container(b: &[u8]) -> bool {
+    let at = |offset: usize, magic: &[u8]| b.get(offset..offset + magic.len()) == Some(magic);
+    at(0, b"ID3")
+        || (b.len() >= 2 && b[0] == 0xFF && b[1] & 0xE0 == 0xE0)
+        || at(4, b"ftyp")
+        || at(0, b"OggS")
+        || at(0, b"fLaC")
+        || at(0, b"FORM")
+        || at(0, b"caff")
+        || (at(0, b"RIFF") && !at(8, b"WAVE"))
+}
 
 fn job_error(e: &JobError) -> (u16, ErrorCode, String, Option<u32>) {
     match e {

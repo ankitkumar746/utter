@@ -91,9 +91,18 @@ pub struct History {
 }
 
 impl History {
+    /// Starts the history thread without pruning or saving until [`History::set_keep`].
+    pub fn start_waiting(dir: PathBuf, logger: Logger) -> History {
+        History::spawn(dir, None, logger)
+    }
+
     /// Starts the history thread for `dir`, keeping the last `keep` entries. It first
     /// removes leftovers of interrupted saves and prunes to `keep`.
     pub fn start(dir: PathBuf, keep: u8, logger: Logger) -> History {
+        History::spawn(dir, Some(keep), logger)
+    }
+
+    fn spawn(dir: PathBuf, keep: Option<u8>, logger: Logger) -> History {
         let (tx, rx) = mpsc::channel();
         let pending = Arc::new(AtomicUsize::new(0));
         let worker = Worker {
@@ -185,27 +194,30 @@ pub fn list(dir: &Path) -> io::Result<Vec<TranscriptionId>> {
 
 struct Worker {
     dir: PathBuf,
-    keep: u8,
+    /// `None` until the settings are known: nothing is pruned or saved before then.
+    keep: Option<u8>,
     logger: Logger,
     pending: Arc<AtomicUsize>,
 }
 
 impl Worker {
     fn run(mut self, rx: mpsc::Receiver<Msg>) {
-        if let Err(e) = self.ensure_dir() {
-            self.logger.log(
+        match self.ensure_dir() {
+            Ok(()) => {
+                self.clean_leftovers();
+                self.prune();
+            }
+            Err(e) => self.logger.log(
                 LogLevel::Warn,
                 LogEvent::SpawnFailed {
                     kind: kind_name(e.kind()),
                 },
-            );
+            ),
         }
-        self.clean_leftovers();
-        self.prune();
         for msg in rx {
             match msg {
                 Msg::Save(entry, wav) => {
-                    if self.keep > 0 {
+                    if self.keep.is_some_and(|k| k > 0) {
                         if let Err(e) = self.write(&entry, &wav) {
                             self.logger.log(
                                 LogLevel::Warn,
@@ -220,8 +232,10 @@ impl Worker {
                     self.pending.fetch_sub(1, Ordering::SeqCst);
                 }
                 Msg::SetKeep(keep) => {
-                    self.keep = keep;
-                    self.prune();
+                    self.keep = Some(keep);
+                    if self.ensure_dir().is_ok() {
+                        self.prune();
+                    }
                 }
                 Msg::Flush(done) => {
                     let _ = done.send(());
@@ -233,15 +247,27 @@ impl Worker {
     fn write(&self, entry: &HistoryEntry, wav: &[u8]) -> io::Result<()> {
         self.ensure_dir()?;
         let json = serde_json::to_vec_pretty(entry).map_err(io::Error::other)?;
-        self.put(&format!("{}.wav", entry.id), wav)?;
+        let wav_name = format!("{}.wav", entry.id);
+        self.put(&wav_name, wav)?;
         self.put(&format!("{}.json", entry.id), &json)
+            .inspect_err(|_| {
+                // Without its JSON the recording would sit outside "keep the last N".
+                let _ = std::fs::remove_file(self.dir.join(&wav_name));
+            })
     }
 
     fn ensure_dir(&self) -> io::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         match std::fs::DirBuilder::new().mode(0o700).create(&self.dir) {
-            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
-            _ => Ok(()),
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+        // Never write through a link: recordings must stay inside utter's folder.
+        let meta = std::fs::symlink_metadata(&self.dir)?;
+        if meta.is_dir() {
+            Ok(())
+        } else {
+            Err(io::Error::from(io::ErrorKind::NotADirectory))
         }
     }
 
@@ -291,7 +317,10 @@ impl Worker {
     /// leaves only a recording that the next start removes.
     fn prune(&self) {
         let Ok(ids) = list(&self.dir) else { return };
-        let excess = ids.len().saturating_sub(usize::from(self.keep));
+        let Some(keep) = self.keep else {
+            return;
+        };
+        let excess = ids.len().saturating_sub(usize::from(keep));
         for id in ids.iter().take(excess) {
             let _ = std::fs::remove_file(self.dir.join(format!("{id}.json")));
             let _ = std::fs::remove_file(self.dir.join(format!("{id}.wav")));
@@ -490,5 +519,57 @@ mod tests {
             shown.contains("[8 bytes]") && !shown.contains("65, 65"),
             "{shown}"
         );
+    }
+
+    #[test]
+    fn waits_for_keep_before_pruning() {
+        let s = setup();
+        std::fs::create_dir(&s.dir).expect("dir");
+        std::fs::set_permissions(&s.dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        for n in 0..6 {
+            let id = entry(n).id;
+            std::fs::write(s.dir.join(format!("{id}.wav")), b"w").expect("wav");
+            std::fs::write(s.dir.join(format!("{id}.json")), b"{}").expect("json");
+        }
+        let h = History::start_waiting(s.dir.clone(), s.logger.clone());
+        h.save(entry(10), wav(8));
+        h.flush();
+        assert_eq!(
+            list(&s.dir).expect("list").len(),
+            6,
+            "no prune, no save yet"
+        );
+        h.set_keep(4);
+        h.flush();
+        assert_eq!(list(&s.dir).expect("list").len(), 4);
+    }
+
+    #[test]
+    fn failed_json_write_removes_the_wav() {
+        let s = setup();
+        let h = History::start(s.dir.clone(), 3, s.logger.clone());
+        h.flush();
+        let e = entry(1);
+        let id = e.id.clone();
+        std::fs::create_dir(s.dir.join(format!(".{id}.json.tmp"))).expect("block json");
+        h.save(e, wav(8));
+        h.flush();
+        assert!(!s.dir.join(format!("{id}.wav")).exists(), "orphan wav left");
+        assert!(log_text(&s).contains("history_write_failed"));
+    }
+
+    #[test]
+    fn symlinked_folder_is_not_written_through() {
+        let s = setup();
+        let elsewhere = s._tmp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).expect("elsewhere");
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod");
+        std::os::unix::fs::symlink(&elsewhere, &s.dir).expect("symlink");
+        let h = History::start(s.dir.clone(), 3, s.logger.clone());
+        h.save(entry(1), wav(8));
+        h.flush();
+        assert_eq!(std::fs::read_dir(&elsewhere).expect("read").count(), 0);
+        assert!(log_text(&s).contains("history_write_failed"));
     }
 }

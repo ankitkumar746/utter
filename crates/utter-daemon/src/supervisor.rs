@@ -255,7 +255,7 @@ enum Request {
         reply: Reply<()>,
     },
     Unload,
-    SetModel(Option<LoadSpec>),
+    SetModel(Option<LoadSpec>, Option<oneshot::Sender<()>>),
     Reset(oneshot::Sender<()>),
     Shutdown(oneshot::Sender<()>),
 }
@@ -368,7 +368,20 @@ impl Supervisor {
 
     /// Switches model, after the current job if one is running.
     pub fn set_model(&self, model: Option<LoadSpec>) {
-        let _ = self.requests.send(Request::SetModel(model));
+        let _ = self.requests.send(Request::SetModel(model, None));
+    }
+
+    /// Like [`Supervisor::set_model`], returning once the change has taken effect (so a
+    /// following [`Supervisor::warm`] sees the new model).
+    pub async fn change_model(&self, model: Option<LoadSpec>) {
+        let (ack, done) = oneshot::channel();
+        if self
+            .requests
+            .send(Request::SetModel(model, Some(ack)))
+            .is_ok()
+        {
+            let _ = done.await;
+        }
     }
 
     /// Leaves any `error` state and forgets past crashes.
@@ -610,7 +623,7 @@ impl Owner {
                 let _ = reply.send(result);
             }
             Request::Unload => self.stop_worker().await,
-            Request::SetModel(model) => {
+            Request::SetModel(model, ack) => {
                 self.stop_worker().await;
                 self.model = model;
                 match self.model {
@@ -623,6 +636,9 @@ impl Owner {
                             self.leave_error();
                         }
                     }
+                }
+                if let Some(ack) = ack {
+                    let _ = ack.send(());
                 }
             }
             Request::Reset(ack) => {

@@ -381,6 +381,7 @@ impl LogWriter {
             .write(true)
             .truncate(true)
             .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .open(&fresh_path)?;
         let shifted = (|| {
             let oldest = self.max_files - 1;
@@ -414,11 +415,14 @@ fn write_line<W: Write>(w: &mut W, line: &str, broken: &mut bool) -> io::Result<
     w.write_all(line.as_bytes()).inspect_err(|_| *broken = true)
 }
 
+/// Opens the log for appending, never through a link (which could send log lines into
+/// some other file).
 fn open_log(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
         .open(path)
 }
 
@@ -726,5 +730,19 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn log_file_link_is_not_followed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, "keep me").expect("victim");
+        let logs = dir.path().join("logs");
+        std::fs::create_dir(&logs).expect("logs");
+        std::os::unix::fs::symlink(&victim, logs.join("utter.log")).expect("symlink");
+        if let Ok(mut w) = LogWriter::open(&logs, 2, 1_000_000, LogLevel::Debug) {
+            let _ = w.write(LogLevel::Info, &LogEvent::DaemonStopping);
+        }
+        assert_eq!(std::fs::read_to_string(&victim).expect("read"), "keep me");
     }
 }

@@ -205,40 +205,8 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
         },
     );
 
-    // Settings and clients first, so history never starts with the wrong "keep".
-    let mut watcher = Watcher::new(home.clone(), opts.settle);
-    let first = blocking(move || {
-        let read = watcher.read_settings();
-        // Note the clients folder now, before loading it, so the first poll does not
-        // reload it again (and a change made after this point is still seen).
-        let _ = watcher.changed();
-        (watcher, read)
-    })
-    .await;
-    let (mut watcher, first_read) = first;
-    let (config, first_problem) = match first_read {
-        Ok(config) => (config, None),
-        Err(e) => (Config::default(), Some(e)),
-    };
-    let store = ClientStore::new(&home);
-    let tokens = {
-        let store = store.clone();
-        blocking(move || store.load_all()).await
-    };
-    let tokens = match tokens {
-        Ok(table) => {
-            logger.log(
-                LogLevel::Info,
-                LogEvent::ClientsLoaded {
-                    count: table.len(),
-                    skipped: table.skipped().len(),
-                },
-            );
-            table
-        }
-        Err(_) => TokenTable::default(),
-    };
-
+    // Serve first, in `starting`, so health answers while settings and clients load.
+    // History prunes and saves nothing until the settings are known.
     let spawn_lock = Arc::new(Mutex::new(()));
     let (events_tx, events_rx) = mpsc::unbounded_channel();
     let supervisor = Arc::new(Supervisor::new(SupervisorConfig {
@@ -252,38 +220,33 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
         spawn_lock: Some(spawn_lock.clone()),
     }));
     tokio::spawn(pump_events(events_rx, logger.clone()));
-    let history = History::start(home.history_dir(), config.keep_recordings, logger.clone());
+    let history = History::start_waiting(home.history_dir(), logger.clone());
     let pools = Pools::new(
-        config.max_connections as usize,
+        Config::default().max_connections as usize,
         opts.server.silent_drop_after,
     );
     let app = Arc::new(App {
         supervisor: supervisor.clone(),
-        tokens: ArcSwap::from_pointee(tokens),
+        tokens: ArcSwap::from_pointee(TokenTable::default()),
         state: ArcSwap::from_pointee(DaemonState {
             phase: Phase::Starting,
             settings_problem: None,
             model_missing: false,
+            home_unsafe: false,
         }),
         settings: ArcSwap::from_pointee(ApiSettings::default()),
         pools: pools.clone(),
         history,
         logger: logger.clone(),
     });
-    let mut daemon = Daemon {
-        opts: opts.clone(),
-        app: app.clone(),
-        store,
-        applied: None,
-        model_seen: None,
-    };
-    match first_problem {
-        None => daemon.apply(&config, true),
-        Some(e) => daemon.settings_invalid(&e),
+    let listener = {
+        // No worker may inherit the listener before its close-on-exec flag is set.
+        let _no_spawn = spawn_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::server::bind(&sock)
     }
-    daemon.sync_model().await;
-
-    let listener = crate::server::bind(&sock).map_err(|source| DaemonError::Io {
+    .map_err(|source| DaemonError::Io {
         what: "creating the socket",
         source,
     })?;
@@ -297,6 +260,18 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
         spawn_lock,
         stop_rx,
     ));
+
+    let mut daemon = Daemon {
+        opts: opts.clone(),
+        app: app.clone(),
+        store: ClientStore::new(&home),
+        applied: None,
+        model_seen: None,
+        warm_pending: false,
+    };
+    let mut watcher = daemon
+        .reload(Watcher::new(home.clone(), opts.settle), true)
+        .await;
     daemon.set_phase(Phase::Running);
 
     let mut tick = tokio::time::interval(opts.poll);
@@ -332,8 +307,13 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
     while pools.working_busy() && tokio::time::Instant::now() < answered {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let flushing = logger.clone();
-    blocking(move || flushing.flush()).await;
+    // The last recording may still be on its way to disk.
+    let flushing = app.clone();
+    blocking(move || {
+        flushing.history.flush();
+        flushing.logger.flush();
+    })
+    .await;
     drop(lock);
     Ok(())
 }
@@ -346,14 +326,28 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
     }
 }
 
-/// The parts of a file's metadata that show it changed.
-type Signature = Option<(i64, i64, u64, u64)>;
+/// The parts of a file's metadata that show it changed (links are not followed).
+type Signature = Option<(i64, i64, u64, u64, u32)>;
 
 fn signature(path: &std::path::Path) -> Signature {
     use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(path)
+    std::fs::symlink_metadata(path)
         .ok()
-        .map(|m| (m.mtime(), m.mtime_nsec(), m.size(), m.ino()))
+        .map(|m| (m.mtime(), m.mtime_nsec(), m.size(), m.ino(), m.mode()))
+}
+
+/// Every entry of a folder with its signature, so a file rewritten in place (which does
+/// not change the folder itself) is noticed too.
+type FolderSignature = Option<Vec<(std::ffi::OsString, Signature)>>;
+
+fn folder_signature(dir: &std::path::Path) -> FolderSignature {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| (e.file_name(), signature(&e.path())))
+        .collect();
+    entries.sort();
+    Some(entries)
 }
 
 /// Watches the settings file and the clients folder.
@@ -363,7 +357,7 @@ struct Watcher {
     /// Whether the last settings read had content (an emptied file is then an error).
     had_content: bool,
     settings_sig: Signature,
-    clients_sig: Signature,
+    clients_sig: FolderSignature,
 }
 
 impl Watcher {
@@ -381,7 +375,8 @@ impl Watcher {
     /// file caught half-saved is not acted on.
     fn read_settings(&mut self) -> Result<Config, ConfigError> {
         let path = self.home.config_file();
-        self.settings_sig = signature(&path);
+        // Taken before reading: an edit landing after the last read is seen next poll.
+        let before = signature(&path);
         let mut text = read_settings_text(&path)?;
         for _ in 0..5 {
             std::thread::sleep(self.settle);
@@ -391,7 +386,7 @@ impl Watcher {
             }
             text = again;
         }
-        self.settings_sig = signature(&path);
+        self.settings_sig = before;
         let empty = text.as_deref().is_none_or(|t| t.trim().is_empty());
         if empty {
             if self.had_content {
@@ -414,7 +409,7 @@ impl Watcher {
     /// Whether the settings file or the clients folder changed since last looked at.
     fn changed(&mut self) -> (bool, bool) {
         let settings = signature(&self.home.config_file()) != self.settings_sig;
-        let clients_now = signature(&self.home.clients_dir());
+        let clients_now = folder_signature(&self.home.clients_dir());
         let clients = clients_now != self.clients_sig;
         self.clients_sig = clients_now;
         (settings, clients)
@@ -467,6 +462,8 @@ struct Daemon {
     applied: Option<Config>,
     /// The active model and its file's signature, as last given to the supervisor.
     model_seen: Option<(Option<ModelId>, Signature)>,
+    /// The model should be loaded ahead of requests once it is set (unload turned off).
+    warm_pending: bool,
 }
 
 impl Daemon {
@@ -489,7 +486,7 @@ impl Daemon {
     }
 
     /// Puts valid settings in force.
-    fn apply(&mut self, c: &Config, first: bool) {
+    fn apply(&mut self, c: &Config) {
         let previous = self.applied.replace(c.clone());
         self.app.settings.store(Arc::new(ApiSettings {
             trim_silence: c.trim_silence,
@@ -503,8 +500,8 @@ impl Daemon {
         self.app
             .logger
             .set_limits(c.log_max_files, u64::from(c.log_max_size_mb) << 20);
-        if !first {
-            self.app.history.set_keep(c.keep_recordings);
+        self.app.history.set_keep(c.keep_recordings);
+        if previous.is_some() {
             self.app
                 .logger
                 .log(LogLevel::Info, LogEvent::ConfigReloaded);
@@ -513,11 +510,9 @@ impl Daemon {
         self.set_state(|s| s.settings_problem = None);
         let unload_turned_off = c.idle_unload_minutes == 0
             && previous.as_ref().is_none_or(|p| p.idle_unload_minutes != 0);
-        if unload_turned_off && c.model.is_some() {
-            let supervisor = self.app.supervisor.clone();
-            tokio::spawn(async move {
-                let _ = supervisor.warm().await;
-            });
+        if unload_turned_off {
+            // Warmed in `sync_model`, once the supervisor has the model.
+            self.warm_pending = true;
         }
     }
 
@@ -534,18 +529,30 @@ impl Daemon {
         let missing = wanted.is_some() && sig.is_none();
         self.set_state(|s| s.model_missing = missing);
         let now = (wanted.clone(), sig);
-        if self.model_seen.as_ref() == Some(&now) {
-            return;
+        let changed = self.model_seen.as_ref() != Some(&now);
+        if changed {
+            self.model_seen = Some(now);
+            let spec = match (wanted.clone(), path) {
+                (Some(model_id), Some(model_path)) => Some(LoadSpec {
+                    model_id,
+                    model_path,
+                    vad_path: None,
+                }),
+                _ => None,
+            };
+            self.app.supervisor.change_model(spec).await;
         }
-        self.model_seen = Some(now);
-        match (wanted, path) {
-            (Some(model_id), Some(model_path)) => self.app.supervisor.set_model(Some(LoadSpec {
-                model_id,
-                model_path,
-                vad_path: None,
-            })),
-            _ => self.app.supervisor.set_model(None),
+        let unload_off = self
+            .applied
+            .as_ref()
+            .is_some_and(|c| c.idle_unload_minutes == 0);
+        if (changed || self.warm_pending) && unload_off && wanted.is_some() && !missing {
+            let supervisor = self.app.supervisor.clone();
+            tokio::spawn(async move {
+                let _ = supervisor.warm().await;
+            });
         }
+        self.warm_pending = false;
     }
 
     /// Reloads what changed (or everything, when asked by a signal).
@@ -557,6 +564,10 @@ impl Daemon {
             let (settings_changed, clients_changed) = watcher.changed();
             let settings = (forced || settings_changed).then(|| watcher.read_settings());
             let clients = (forced || clients_changed).then(|| store.load_all());
+            if matches!(clients, Some(Err(_))) {
+                // Try again next poll.
+                watcher.clients_sig = None;
+            }
             let home_ok = home.check().is_ok();
             (watcher, settings, clients, home_ok)
         })
@@ -566,7 +577,7 @@ impl Daemon {
                 if self.applied.as_ref() != Some(&config)
                     || self.app.state.load().settings_problem.is_some()
                 {
-                    self.apply(&config, false);
+                    self.apply(&config);
                 }
             }
             Some(Err(e)) => self.settings_invalid(&e),
@@ -592,12 +603,7 @@ impl Daemon {
             ),
             None => {}
         }
-        if !home_ok {
-            self.set_state(|s| {
-                s.settings_problem =
-                    Some("utter's folder has unsafe permissions; run `utter doctor`".into());
-            });
-        }
+        self.set_state(|s| s.home_unsafe = !home_ok);
         self.sync_model().await;
         watcher
     }
