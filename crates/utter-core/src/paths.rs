@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 /// development). The contract's socket path is the default, `~/.utter/utter.sock`.
 pub const HOME_ENV: &str = "UTTER_HOME";
 
-const SUBFOLDERS: [&str; 5] = ["clients", "models", "history", "feedback", "logs"];
+const SUBFOLDERS: [&str; 6] = ["clients", "models", "history", "feedback", "logs", "state"];
 
 /// utter's home folder and the paths inside it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +129,11 @@ impl UtterHome {
         self.root.join("feedback")
     }
 
+    /// Small state files (learned speed, licence acceptances).
+    pub fn state_dir(&self) -> PathBuf {
+        self.root.join("state")
+    }
+
     /// The log files.
     pub fn logs_dir(&self) -> PathBuf {
         self.root.join("logs")
@@ -156,7 +161,11 @@ impl UtterHome {
         }
         check_private_dir(&self.root)?;
         for dir in self.subfolders() {
-            if dir.symlink_metadata().is_ok() {
+            if let Ok(meta) = dir.symlink_metadata() {
+                // A link could send recordings or logs outside utter's folder.
+                if !meta.is_dir() {
+                    return Err(HomeError::NotADirectory(dir));
+                }
                 check_private_dir(&dir)?;
             }
         }
@@ -216,6 +225,7 @@ mod tests {
             home.history_dir(),
             home.feedback_dir(),
             home.logs_dir(),
+            home.state_dir(),
         ] {
             assert!(p.is_dir(), "{}", p.display());
             assert_eq!(mode(&p), 0o700, "{}", p.display());
@@ -337,5 +347,18 @@ mod tests {
             mode: 0o755,
         };
         assert!(e.to_string().contains("chmod 700 /a/.utter"), "{e}");
+    }
+
+    #[test]
+    fn symlinked_subfolder_is_refused() {
+        let (d, home) = fresh();
+        home.ensure().expect("ensure");
+        let elsewhere = d.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).expect("elsewhere");
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod");
+        std::fs::remove_dir(home.history_dir()).expect("rm");
+        std::os::unix::fs::symlink(&elsewhere, home.history_dir()).expect("symlink");
+        assert!(home.check().is_err());
     }
 }

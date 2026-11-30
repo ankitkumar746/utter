@@ -211,6 +211,10 @@ pub enum ErrorCode {
     Unauthorized,
     /// An unexpected failure.
     Internal,
+    /// No such path (HTTP 404).
+    NotFound,
+    /// A known path with the wrong method (HTTP 405).
+    MethodNotAllowed,
 }
 
 impl ErrorCode {
@@ -227,6 +231,8 @@ impl ErrorCode {
             ErrorCode::Cancelled => "cancelled",
             ErrorCode::Unauthorized => "unauthorized",
             ErrorCode::Internal => "internal",
+            ErrorCode::NotFound => "not_found",
+            ErrorCode::MethodNotAllowed => "method_not_allowed",
         }
     }
 }

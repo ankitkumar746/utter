@@ -1,0 +1,673 @@
+//! The daemon: start-up, reloading and shutdown around the server and the supervisor.
+
+use std::io;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use arc_swap::ArcSwap;
+use tokio::sync::{mpsc, watch};
+use utter_core::clients::{ClientStore, TokenTable};
+use utter_core::config::{Config, ConfigError, ConfigProblem, parse_config};
+use utter_core::lock::{DaemonLock, LockError};
+use utter_core::logfile::{LogEvent, LogLevel, LogWriter};
+use utter_core::paths::{HomeError, UtterHome};
+use utter_core::proto::LoadSpec;
+use utter_core::types::ModelId;
+
+use crate::api::{ApiSettings, App, DaemonState, Phase};
+use crate::health::ErrorReason;
+use crate::history::History;
+use crate::logger::Logger;
+use crate::pools::Pools;
+use crate::server::ServerOptions;
+use crate::supervisor::{Event, ExitCause, Supervisor, SupervisorConfig, WorkerSpawn};
+
+/// How the daemon runs. Every time is a field so tests can shorten it.
+#[derive(Debug, Clone)]
+pub struct DaemonOptions {
+    /// utter's home folder.
+    pub home: UtterHome,
+    /// The worker program.
+    pub worker: WorkerSpawn,
+    /// Connection rules.
+    pub server: ServerOptions,
+    /// How often the settings file and clients folder are checked (2 s).
+    pub poll: Duration,
+    /// Wait between the two reads that must match before settings apply (200 ms).
+    pub settle: Duration,
+    /// Time a running job gets at shutdown (15 s).
+    pub shutdown_grace: Duration,
+    /// The longest a model load may take (60 s).
+    pub load_limit: Duration,
+    /// The crash-loop cool-down (60 s).
+    pub crash_cooldown: Duration,
+    /// The job limit's floor (30 s).
+    pub job_floor: Duration,
+    /// Time for a whole upload (30 s).
+    pub body_window: Duration,
+    /// Tests only: an upper bound on the job limit.
+    pub limit_cap: Option<Duration>,
+}
+
+impl DaemonOptions {
+    /// The production values.
+    pub fn new(home: UtterHome, worker: WorkerSpawn) -> DaemonOptions {
+        DaemonOptions {
+            home,
+            worker,
+            server: ServerOptions::default(),
+            poll: Duration::from_secs(2),
+            settle: Duration::from_millis(200),
+            shutdown_grace: Duration::from_secs(15),
+            load_limit: Duration::from_secs(60),
+            crash_cooldown: Duration::from_secs(60),
+            job_floor: crate::limit::JOB_FLOOR,
+            body_window: Duration::from_secs(30),
+            limit_cap: None,
+        }
+    }
+}
+
+/// Why the daemon could not start.
+#[derive(Debug, thiserror::Error)]
+pub enum DaemonError {
+    /// utter's home folder is missing, open or owned by someone else.
+    #[error(transparent)]
+    Home(#[from] HomeError),
+    /// Another daemon holds the lock.
+    #[error("another utter daemon is already running{}", .pid.map(|p| format!(" (process {p})")).unwrap_or_default())]
+    AlreadyRunning {
+        /// Its process ID, if recorded.
+        pid: Option<u32>,
+    },
+    /// The socket path is longer than macOS allows.
+    #[error("the socket path is {len} bytes, over the limit of 103; use a shorter UTTER_HOME")]
+    SocketPathTooLong {
+        /// Its length.
+        len: usize,
+    },
+    /// Some other start-up step failed.
+    #[error("{what}: {source}")]
+    Io {
+        /// The step.
+        what: &'static str,
+        /// The cause.
+        source: io::Error,
+    },
+}
+
+/// Receives reload and shutdown requests. Only the binaries connect these to signals.
+#[derive(Debug)]
+pub struct Control {
+    reload: mpsc::UnboundedReceiver<()>,
+    shutdown: mpsc::UnboundedReceiver<()>,
+}
+
+/// Sends reload and shutdown requests to a running daemon.
+#[derive(Debug, Clone)]
+pub struct ControlHandle {
+    reload: mpsc::UnboundedSender<()>,
+    shutdown: mpsc::UnboundedSender<()>,
+}
+
+impl ControlHandle {
+    /// Reloads settings and clients.
+    pub fn reload(&self) {
+        let _ = self.reload.send(());
+    }
+
+    /// Shuts down: the first request waits for a running job (up to the grace), a second
+    /// ends at once.
+    pub fn shutdown(&self) {
+        let _ = self.shutdown.send(());
+    }
+}
+
+/// A connected pair.
+pub fn control() -> (ControlHandle, Control) {
+    let (reload_tx, reload) = mpsc::unbounded_channel();
+    let (shutdown_tx, shutdown) = mpsc::unbounded_channel();
+    (
+        ControlHandle {
+            reload: reload_tx,
+            shutdown: shutdown_tx,
+        },
+        Control { reload, shutdown },
+    )
+}
+
+/// Connects SIGHUP to reload and SIGTERM and SIGINT to shutdown. Call before anything
+/// records the process ID, since SIGHUP's default action ends the process. Must run
+/// inside the tokio runtime.
+pub fn wire_signals(handle: ControlHandle) -> io::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut hup = signal(SignalKind::hangup())?;
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    let reload = handle.clone();
+    tokio::spawn(async move {
+        while hup.recv().await.is_some() {
+            reload.reload();
+        }
+    });
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                Some(()) = term.recv() => handle.shutdown(),
+                Some(()) = int.recv() => handle.shutdown(),
+                else => break,
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Longest settings file read.
+const MAX_SETTINGS_BYTES: u64 = 65_536;
+/// Longest socket path macOS accepts (`sun_path` is 104 bytes with its terminator).
+const MAX_SOCKET_PATH: usize = 103;
+
+/// Runs the daemon until shut down.
+pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), DaemonError> {
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+    let home = opts.home.clone();
+    let sock = home.socket();
+    let len = sock.as_os_str().len();
+    if len > MAX_SOCKET_PATH {
+        return Err(DaemonError::SocketPathTooLong { len });
+    }
+    home.ensure()?;
+    home.check()?;
+    let lock = DaemonLock::acquire(&home).map_err(|e| match e {
+        LockError::AlreadyRunning { pid } => DaemonError::AlreadyRunning { pid },
+        LockError::Io(source) => DaemonError::Io {
+            what: "taking the daemon lock",
+            source,
+        },
+    })?;
+    lock.remove_stale_socket(&home)
+        .map_err(|source| DaemonError::Io {
+            what: "removing an old socket",
+            source,
+        })?;
+    let writer =
+        LogWriter::open(&home.logs_dir(), 5, 5 << 20, LogLevel::Info).map_err(|source| {
+            DaemonError::Io {
+                what: "opening the log",
+                source,
+            }
+        })?;
+    let logger = Logger::start(writer);
+    logger.log(
+        LogLevel::Info,
+        LogEvent::DaemonStarted {
+            version: utter_core::VERSION,
+        },
+    );
+
+    // Serve first, in `starting`, so health answers while settings and clients load.
+    // History prunes and saves nothing until the settings are known.
+    let spawn_lock = Arc::new(Mutex::new(()));
+    let (events_tx, events_rx) = mpsc::unbounded_channel();
+    let supervisor = Arc::new(Supervisor::new(SupervisorConfig {
+        spawn: opts.worker.clone(),
+        model: None,
+        load_limit: opts.load_limit,
+        crash_window: Duration::from_secs(60),
+        crash_limit: 3,
+        crash_cooldown: opts.crash_cooldown,
+        events: Some(events_tx),
+        spawn_lock: Some(spawn_lock.clone()),
+    }));
+    tokio::spawn(pump_events(events_rx, logger.clone()));
+    let history = History::start_waiting(home.history_dir(), logger.clone());
+    let pools = Pools::new(
+        Config::default().max_connections as usize,
+        opts.server.silent_drop_after,
+    );
+    let app = Arc::new(App {
+        supervisor: supervisor.clone(),
+        tokens: ArcSwap::from_pointee(TokenTable::default()),
+        state: ArcSwap::from_pointee(DaemonState {
+            phase: Phase::Starting,
+            settings_problem: None,
+            model_missing: false,
+            home_unsafe: false,
+        }),
+        settings: ArcSwap::from_pointee(ApiSettings::default()),
+        pools: pools.clone(),
+        history,
+        logger: logger.clone(),
+    });
+    let listener = {
+        // No worker may inherit the listener before its close-on-exec flag is set.
+        let _no_spawn = spawn_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::server::bind(&sock)
+    }
+    .map_err(|source| DaemonError::Io {
+        what: "creating the socket",
+        source,
+    })?;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    tokio::spawn(crate::server::serve(
+        listener,
+        opts.server.clone(),
+        pools.clone(),
+        crate::api::handler(app.clone()),
+        Some(logger.clone()),
+        spawn_lock,
+        stop_rx,
+    ));
+
+    let mut daemon = Daemon {
+        opts: opts.clone(),
+        app: app.clone(),
+        store: ClientStore::new(&home),
+        applied: None,
+        model_seen: None,
+        warm_pending: false,
+    };
+    let mut watcher = daemon
+        .reload(Watcher::new(home.clone(), opts.settle), true)
+        .await;
+    daemon.set_phase(Phase::Running);
+
+    let mut tick = tokio::time::interval(opts.poll);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            Some(()) = control.shutdown.recv() => break,
+            Some(()) = control.reload.recv() => {
+                watcher = daemon.reload(watcher, true).await;
+            }
+            _ = tick.tick() => {
+                watcher = daemon.reload(watcher, false).await;
+            }
+        }
+    }
+
+    // Shutdown: no new connections, then the running job gets its grace.
+    daemon.set_phase(Phase::Stopping);
+    logger.log(LogLevel::Info, LogEvent::DaemonStopping);
+    let _ = stop_tx.send(true);
+    let _ = std::fs::remove_file(&sock);
+    let deadline = tokio::time::Instant::now() + opts.shutdown_grace;
+    while pools.working_busy() || supervisor.snapshot().busy {
+        tokio::select! {
+            Some(()) = control.shutdown.recv() => break,
+            () = tokio::time::sleep_until(deadline) => break,
+            () = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+    }
+    supervisor.abort().await;
+    // Let a handler whose job was just ended write its 503.
+    let answered = tokio::time::Instant::now() + Duration::from_secs(1);
+    while pools.working_busy() && tokio::time::Instant::now() < answered {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The last recording may still be on its way to disk.
+    let flushing = app.clone();
+    blocking(move || {
+        flushing.history.flush();
+        flushing.logger.flush();
+    })
+    .await;
+    drop(lock);
+    Ok(())
+}
+
+/// Runs blocking file work off the async runtime.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(v) => v,
+        Err(e) => std::panic::resume_unwind(e.into_panic()),
+    }
+}
+
+/// The parts of a file's metadata that show it changed (links are not followed).
+type Signature = Option<(i64, i64, u64, u64, u32)>;
+
+fn signature(path: &std::path::Path) -> Signature {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path)
+        .ok()
+        .map(|m| (m.mtime(), m.mtime_nsec(), m.size(), m.ino(), m.mode()))
+}
+
+/// Every entry of a folder with its signature, so a file rewritten in place (which does
+/// not change the folder itself) is noticed too.
+type FolderSignature = Option<Vec<(std::ffi::OsString, Signature)>>;
+
+fn folder_signature(dir: &std::path::Path) -> FolderSignature {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| (e.file_name(), signature(&e.path())))
+        .collect();
+    entries.sort();
+    Some(entries)
+}
+
+/// Watches the settings file and the clients folder.
+struct Watcher {
+    home: UtterHome,
+    settle: Duration,
+    /// Whether the last settings read had content (an emptied file is then an error).
+    had_content: bool,
+    settings_sig: Signature,
+    clients_sig: FolderSignature,
+}
+
+impl Watcher {
+    fn new(home: UtterHome, settle: Duration) -> Watcher {
+        Watcher {
+            home,
+            settle,
+            had_content: false,
+            settings_sig: None,
+            clients_sig: None,
+        }
+    }
+
+    /// Reads the settings once they are stable: two reads `settle` apart must match, so a
+    /// file caught half-saved is not acted on.
+    fn read_settings(&mut self) -> Result<Config, ConfigError> {
+        let path = self.home.config_file();
+        // Taken before reading: an edit landing after the last read is seen next poll.
+        let before = signature(&path);
+        let mut text = read_settings_text(&path)?;
+        for _ in 0..5 {
+            std::thread::sleep(self.settle);
+            let again = read_settings_text(&path)?;
+            if again == text {
+                break;
+            }
+            text = again;
+        }
+        self.settings_sig = before;
+        let empty = text.as_deref().is_none_or(|t| t.trim().is_empty());
+        if empty {
+            if self.had_content {
+                return Err(ConfigError {
+                    line: None,
+                    key: None,
+                    message: "the file was emptied or removed".into(),
+                    kind: ConfigProblem::Emptied,
+                });
+            }
+            return Ok(Config::default());
+        }
+        let parsed = parse_config(text.as_deref().unwrap_or_default());
+        if parsed.is_ok() {
+            self.had_content = true;
+        }
+        parsed
+    }
+
+    /// Whether the settings file or the clients folder changed since last looked at.
+    fn changed(&mut self) -> (bool, bool) {
+        let settings = signature(&self.home.config_file()) != self.settings_sig;
+        let clients_now = folder_signature(&self.home.clients_dir());
+        let clients = clients_now != self.clients_sig;
+        self.clients_sig = clients_now;
+        (settings, clients)
+    }
+}
+
+/// Reads the settings file: a regular file, not followed through a link, at most 64 KiB.
+/// `None` when there is no file.
+fn read_settings_text(path: &std::path::Path) -> Result<Option<String>, ConfigError> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let unreadable = || ConfigError {
+        line: None,
+        key: None,
+        message: "cannot read the file".into(),
+        kind: ConfigProblem::Unreadable,
+    };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path);
+    let file = match file {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(unreadable()),
+    };
+    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return Err(unreadable());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_SETTINGS_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| unreadable())?;
+    if bytes.len() as u64 > MAX_SETTINGS_BYTES {
+        return Err(unreadable());
+    }
+    String::from_utf8(bytes).map(Some).map_err(|_| ConfigError {
+        line: None,
+        key: None,
+        message: "not UTF-8".into(),
+        kind: ConfigProblem::Syntax,
+    })
+}
+
+struct Daemon {
+    opts: DaemonOptions,
+    app: Arc<App>,
+    store: ClientStore,
+    /// The settings in force.
+    applied: Option<Config>,
+    /// The active model and its file's signature, as last given to the supervisor.
+    model_seen: Option<(Option<ModelId>, Signature)>,
+    /// The model should be loaded ahead of requests once it is set (unload turned off).
+    warm_pending: bool,
+}
+
+impl Daemon {
+    fn set_state(&self, change: impl FnOnce(&mut DaemonState)) {
+        let mut next = DaemonState::clone(&self.app.state.load());
+        change(&mut next);
+        self.app.state.store(Arc::new(next));
+    }
+
+    fn set_phase(&self, phase: Phase) {
+        self.set_state(|s| s.phase = phase);
+    }
+
+    fn settings_invalid(&self, e: &ConfigError) {
+        self.app
+            .logger
+            .log(LogLevel::Warn, LogEvent::ConfigInvalid { line: e.line });
+        let detail = e.detail();
+        self.set_state(|s| s.settings_problem = Some(detail));
+    }
+
+    /// Puts valid settings in force.
+    fn apply(&mut self, c: &Config) {
+        let previous = self.applied.replace(c.clone());
+        self.app.settings.store(Arc::new(ApiSettings {
+            trim_silence: c.trim_silence,
+            keep_recordings: c.keep_recordings,
+            job_floor: self.opts.job_floor,
+            body_window: self.opts.body_window,
+            limit_cap: self.opts.limit_cap,
+            ..ApiSettings::default()
+        }));
+        self.app.logger.set_level(c.log_level);
+        self.app
+            .logger
+            .set_limits(c.log_max_files, u64::from(c.log_max_size_mb) << 20);
+        self.app.history.set_keep(c.keep_recordings);
+        if previous.is_some() {
+            self.app
+                .logger
+                .log(LogLevel::Info, LogEvent::ConfigReloaded);
+        }
+        self.app.pools.set_arriving(c.max_connections as usize);
+        self.set_state(|s| s.settings_problem = None);
+        let unload_turned_off = c.idle_unload_minutes == 0
+            && previous.as_ref().is_none_or(|p| p.idle_unload_minutes != 0);
+        if unload_turned_off {
+            // Warmed in `sync_model`, once the supervisor has the model.
+            self.warm_pending = true;
+        }
+    }
+
+    /// Gives the supervisor the model in force, when it or its file changed.
+    async fn sync_model(&mut self) {
+        let wanted = self.applied.as_ref().and_then(|c| c.model.clone());
+        let path = wanted
+            .as_ref()
+            .map(|id| self.opts.home.models_dir().join(format!("{id}.gguf")));
+        let sig = {
+            let path = path.clone();
+            blocking(move || path.as_deref().and_then(signature)).await
+        };
+        let missing = wanted.is_some() && sig.is_none();
+        self.set_state(|s| s.model_missing = missing);
+        let now = (wanted.clone(), sig);
+        let changed = self.model_seen.as_ref() != Some(&now);
+        if changed {
+            self.model_seen = Some(now);
+            let spec = match (wanted.clone(), path) {
+                (Some(model_id), Some(model_path)) => Some(LoadSpec {
+                    model_id,
+                    model_path,
+                    vad_path: None,
+                }),
+                _ => None,
+            };
+            self.app.supervisor.change_model(spec).await;
+        }
+        let unload_off = self
+            .applied
+            .as_ref()
+            .is_some_and(|c| c.idle_unload_minutes == 0);
+        if (changed || self.warm_pending) && unload_off && wanted.is_some() && !missing {
+            let supervisor = self.app.supervisor.clone();
+            tokio::spawn(async move {
+                let _ = supervisor.warm().await;
+            });
+        }
+        self.warm_pending = false;
+    }
+
+    /// Reloads what changed (or everything, when asked by a signal).
+    async fn reload(&mut self, watcher: Watcher, forced: bool) -> Watcher {
+        let store = self.store.clone();
+        let home = self.opts.home.clone();
+        let (watcher, settings, clients, home_ok) = blocking(move || {
+            let mut watcher = watcher;
+            let (settings_changed, clients_changed) = watcher.changed();
+            let settings = (forced || settings_changed).then(|| watcher.read_settings());
+            let clients = (forced || clients_changed).then(|| store.load_all());
+            if matches!(clients, Some(Err(_))) {
+                // Try again next poll.
+                watcher.clients_sig = None;
+            }
+            let home_ok = home.check().is_ok();
+            (watcher, settings, clients, home_ok)
+        })
+        .await;
+        match settings {
+            Some(Ok(config)) => {
+                if self.applied.as_ref() != Some(&config)
+                    || self.app.state.load().settings_problem.is_some()
+                {
+                    self.apply(&config);
+                }
+            }
+            Some(Err(e)) => self.settings_invalid(&e),
+            None => {}
+        }
+        match clients {
+            Some(Ok(table)) => {
+                self.app.logger.log(
+                    LogLevel::Info,
+                    LogEvent::ClientsLoaded {
+                        count: table.len(),
+                        skipped: table.skipped().len(),
+                    },
+                );
+                self.app.tokens.store(Arc::new(table));
+            }
+            // The old tokens stay: an empty table would lock every client out.
+            Some(Err(_)) => self.app.logger.log(
+                LogLevel::Warn,
+                LogEvent::ConnectionRefused {
+                    reason: "clients_unreadable",
+                },
+            ),
+            None => {}
+        }
+        self.set_state(|s| s.home_unsafe = !home_ok);
+        self.sync_model().await;
+        watcher
+    }
+}
+
+/// Writes the supervisor's events to the log.
+async fn pump_events(mut events: mpsc::UnboundedReceiver<Event>, logger: Logger) {
+    while let Some(event) = events.recv().await {
+        let (level, line) = match event {
+            Event::WorkerStarted { pid } => (
+                LogLevel::Debug,
+                LogEvent::WorkerStarted {
+                    pid: pid.unwrap_or(0),
+                },
+            ),
+            Event::Loaded { load_ms } => (LogLevel::Info, LogEvent::ModelLoaded { load_ms }),
+            Event::JobDone { .. } => continue,
+            Event::WorkerExited { cause, status } => (
+                LogLevel::Info,
+                LogEvent::WorkerExited {
+                    cause: exit_name(cause),
+                    code: status.and_then(|s| s.code),
+                    signal: status.and_then(|s| s.signal),
+                },
+            ),
+            Event::EnteredError(reason) => (
+                LogLevel::Error,
+                LogEvent::EnteredError {
+                    reason: reason_name(reason),
+                },
+            ),
+            Event::LeftError => (LogLevel::Info, LogEvent::LeftError),
+            Event::SpawnFailed { kind } => (
+                LogLevel::Error,
+                LogEvent::SpawnFailed {
+                    kind: crate::history::kind_name(kind),
+                },
+            ),
+        };
+        logger.log(level, line);
+    }
+}
+
+fn exit_name(cause: ExitCause) -> &'static str {
+    match cause {
+        ExitCause::Crashed => "crashed",
+        ExitCause::DiedIdle => "died_idle",
+        ExitCause::Timeout => "timeout",
+        ExitCause::Cancelled => "cancelled",
+        ExitCause::Unloaded => "unloaded",
+        ExitCause::LoadTimeout => "load_timeout",
+        ExitCause::LoadFailed => "load_failed",
+        ExitCause::Protocol => "protocol",
+        ExitCause::MemoryLimit => "memory_limit",
+    }
+}
+
+fn reason_name(reason: ErrorReason) -> &'static str {
+    match reason {
+        ErrorReason::NoModel => "no_model",
+        ErrorReason::ModelLoadFailed => "model_load_failed",
+        ErrorReason::CrashLoop => "crash_loop",
+        ErrorReason::CrashLoopStuck => "crash_loop_stuck",
+        ErrorReason::Updated => "updated",
+        ErrorReason::MemoryLimit => "memory_limit",
+    }
+}

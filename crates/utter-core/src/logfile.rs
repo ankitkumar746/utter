@@ -64,6 +64,70 @@ pub enum LogEvent {
         /// The line, when known.
         line: Option<usize>,
     },
+    /// A worker process started.
+    WorkerStarted {
+        /// Its process ID.
+        pid: u32,
+    },
+    /// A worker process ended.
+    WorkerExited {
+        /// Why, as a fixed name from code.
+        cause: &'static str,
+        /// Its exit code, if it exited.
+        code: Option<i32>,
+        /// The signal that ended it, if any.
+        signal: Option<i32>,
+    },
+    /// The model was loaded.
+    ModelLoaded {
+        /// Time the load took.
+        load_ms: u64,
+    },
+    /// The worker program could not be started.
+    SpawnFailed {
+        /// The system's error kind, as a fixed name from code.
+        kind: &'static str,
+    },
+    /// utter entered the `error` state.
+    EnteredError {
+        /// Why, as a fixed name from code.
+        reason: &'static str,
+    },
+    /// utter left the `error` state.
+    LeftError,
+    /// A recording could not be saved to history.
+    HistoryWriteFailed {
+        /// The transcription's ID.
+        id: TranscriptionId,
+        /// The system's error kind, as a fixed name from code.
+        kind: &'static str,
+    },
+    /// A recording was not saved because saves were queued up.
+    HistorySkipped {
+        /// The transcription's ID.
+        id: TranscriptionId,
+    },
+    /// Client tokens were (re)loaded.
+    ClientsLoaded {
+        /// Tokens loaded.
+        count: usize,
+        /// Files skipped.
+        skipped: usize,
+    },
+    /// The settings were reloaded.
+    ConfigReloaded,
+    /// A connection was closed before any request was read.
+    ConnectionRefused {
+        /// Why, as a fixed name from code.
+        reason: &'static str,
+    },
+    /// Lines of one kind left out to keep the log short.
+    Suppressed {
+        /// The event name left out.
+        event: &'static str,
+        /// How many.
+        count: u64,
+    },
 }
 
 enum Value<'a> {
@@ -81,7 +145,24 @@ impl LogEvent {
             LogEvent::TranscribeDone { .. } => "transcribe_done",
             LogEvent::TranscribeFailed { .. } => "transcribe_failed",
             LogEvent::ConfigInvalid { .. } => "config_invalid",
+            LogEvent::WorkerStarted { .. } => "worker_started",
+            LogEvent::WorkerExited { .. } => "worker_exited",
+            LogEvent::ModelLoaded { .. } => "model_loaded",
+            LogEvent::SpawnFailed { .. } => "spawn_failed",
+            LogEvent::EnteredError { .. } => "entered_error",
+            LogEvent::LeftError => "left_error",
+            LogEvent::HistoryWriteFailed { .. } => "history_write_failed",
+            LogEvent::HistorySkipped { .. } => "history_skipped",
+            LogEvent::ClientsLoaded { .. } => "clients_loaded",
+            LogEvent::ConfigReloaded => "config_reloaded",
+            LogEvent::ConnectionRefused { .. } => "connection_refused",
+            LogEvent::Suppressed { .. } => "suppressed",
         }
+    }
+
+    /// The event's name as written in the log.
+    pub fn event_name(&self) -> &'static str {
+        self.name()
     }
 
     fn fields(&self) -> Vec<(&'static str, Value<'_>)> {
@@ -115,8 +196,40 @@ impl LogEvent {
             LogEvent::ConfigInvalid { line } => {
                 vec![("line", line.map_or(Value::Null, |l| Value::Num(l as u64)))]
             }
+            LogEvent::WorkerStarted { pid } => vec![("pid", Value::Num(u64::from(*pid)))],
+            LogEvent::WorkerExited {
+                cause,
+                code,
+                signal,
+            } => vec![
+                ("cause", Value::Str(cause)),
+                ("code", opt_num(*code)),
+                ("signal", opt_num(*signal)),
+            ],
+            LogEvent::ModelLoaded { load_ms } => vec![("load_ms", Value::Num(*load_ms))],
+            LogEvent::SpawnFailed { kind } => vec![("kind", Value::Str(kind))],
+            LogEvent::EnteredError { reason } => vec![("reason", Value::Str(reason))],
+            LogEvent::LeftError | LogEvent::ConfigReloaded => vec![],
+            LogEvent::HistoryWriteFailed { id, kind } => {
+                vec![("id", Value::Str(id.as_str())), ("kind", Value::Str(kind))]
+            }
+            LogEvent::HistorySkipped { id } => vec![("id", Value::Str(id.as_str()))],
+            LogEvent::ClientsLoaded { count, skipped } => vec![
+                ("count", Value::Num(*count as u64)),
+                ("skipped", Value::Num(*skipped as u64)),
+            ],
+            LogEvent::ConnectionRefused { reason } => vec![("reason", Value::Str(reason))],
+            LogEvent::Suppressed { event, count } => vec![
+                ("suppressed_event", Value::Str(event)),
+                ("count", Value::Num(*count)),
+            ],
         }
     }
+}
+
+fn opt_num(n: Option<i32>) -> Value<'static> {
+    n.and_then(|n| u64::try_from(n).ok())
+        .map_or(Value::Null, Value::Num)
 }
 
 /// One log line, without the trailing newline.
@@ -206,6 +319,21 @@ impl LogWriter {
         })
     }
 
+    /// Changes the lowest level written.
+    pub fn set_level(&mut self, level: LogLevel) {
+        self.level = level;
+    }
+
+    /// Changes how many files are kept and how large each may grow.
+    pub fn set_limits(&mut self, max_files: u32, max_size_bytes: u64) {
+        let old = self.max_files;
+        self.max_files = max_files.max(1);
+        self.max_size_bytes = max_size_bytes;
+        for n in self.max_files..old {
+            let _ = std::fs::remove_file(self.dir.join(format!("{FILE_NAME}.{n}")));
+        }
+    }
+
     /// Writes one event at `level`, if the writer's level lets it through.
     pub fn write(&mut self, level: LogLevel, event: &LogEvent) -> io::Result<()> {
         if level > self.level {
@@ -253,6 +381,7 @@ impl LogWriter {
             .write(true)
             .truncate(true)
             .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .open(&fresh_path)?;
         let shifted = (|| {
             let oldest = self.max_files - 1;
@@ -286,11 +415,14 @@ fn write_line<W: Write>(w: &mut W, line: &str, broken: &mut bool) -> io::Result<
     w.write_all(line.as_bytes()).inspect_err(|_| *broken = true)
 }
 
+/// Opens the log for appending, never through a link (which could send log lines into
+/// some other file).
 fn open_log(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
         .open(path)
 }
 
@@ -342,7 +474,67 @@ mod tests {
             },
             LogEvent::ConfigInvalid { line: Some(3) },
             LogEvent::ConfigInvalid { line: None },
+            LogEvent::RequestRejected {
+                status: 405,
+                code: ErrorCode::MethodNotAllowed,
+            },
+            LogEvent::WorkerStarted { pid: 42 },
+            LogEvent::WorkerExited {
+                cause: "crashed",
+                code: Some(70),
+                signal: None,
+            },
+            LogEvent::WorkerExited {
+                cause: "killed",
+                code: None,
+                signal: Some(9),
+            },
+            LogEvent::ModelLoaded { load_ms: 900 },
+            LogEvent::SpawnFailed { kind: "not_found" },
+            LogEvent::EnteredError {
+                reason: "crash_loop",
+            },
+            LogEvent::LeftError,
+            LogEvent::HistoryWriteFailed {
+                id: id_from_parts(1, [2; 10]),
+                kind: "storage_full",
+            },
+            LogEvent::HistorySkipped {
+                id: id_from_parts(1, [3; 10]),
+            },
+            LogEvent::ClientsLoaded {
+                count: 2,
+                skipped: 1,
+            },
+            LogEvent::ConfigReloaded,
+            LogEvent::ConnectionRefused {
+                reason: "other_user",
+            },
+            LogEvent::Suppressed {
+                event: "connection_refused",
+                count: 12,
+            },
         ]
+    }
+
+    #[test]
+    fn log_setters_apply() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut w = LogWriter::open(dir.path(), 5, 1_000_000, LogLevel::Info).expect("open");
+        w.write(LogLevel::Debug, &LogEvent::LeftError)
+            .expect("write");
+        w.set_level(LogLevel::Debug);
+        w.write(LogLevel::Debug, &LogEvent::ConfigReloaded)
+            .expect("write");
+        let text = std::fs::read_to_string(dir.path().join("utter.log")).expect("read");
+        assert!(!text.contains("left_error"), "{text}");
+        assert!(text.contains("config_reloaded"), "{text}");
+        w.set_limits(2, 200);
+        for _ in 0..20 {
+            w.write(LogLevel::Info, &done()).expect("write");
+        }
+        let count = std::fs::read_dir(dir.path()).expect("dir").count();
+        assert_eq!(count, 2, "files after lowering limits");
     }
 
     #[test]
@@ -538,5 +730,19 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn log_file_link_is_not_followed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, "keep me").expect("victim");
+        let logs = dir.path().join("logs");
+        std::fs::create_dir(&logs).expect("logs");
+        std::os::unix::fs::symlink(&victim, logs.join("utter.log")).expect("symlink");
+        if let Ok(mut w) = LogWriter::open(&logs, 2, 1_000_000, LogLevel::Debug) {
+            let _ = w.write(LogLevel::Info, &LogEvent::DaemonStopping);
+        }
+        assert_eq!(std::fs::read_to_string(&victim).expect("read"), "keep me");
     }
 }

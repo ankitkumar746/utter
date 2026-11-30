@@ -59,6 +59,9 @@ pub struct SupervisorConfig {
     pub crash_cooldown: Duration,
     /// Where state changes are reported, for the log and notifications.
     pub events: Option<mpsc::UnboundedSender<Event>>,
+    /// Held while a worker is started. The server holds it during each accept, so a
+    /// worker never inherits a client connection whose close-on-exec flag is not yet set.
+    pub spawn_lock: Option<Arc<std::sync::Mutex<()>>>,
 }
 
 /// One transcription. Its `Debug` shows the audio's size, never the audio.
@@ -252,7 +255,7 @@ enum Request {
         reply: Reply<()>,
     },
     Unload,
-    SetModel(Option<LoadSpec>),
+    SetModel(Option<LoadSpec>, Option<oneshot::Sender<()>>),
     Reset(oneshot::Sender<()>),
     Shutdown(oneshot::Sender<()>),
 }
@@ -279,6 +282,7 @@ impl Supervisor {
             crash_limit: cfg.crash_limit,
             crash_cooldown: cfg.crash_cooldown,
             events: cfg.events,
+            spawn_lock: cfg.spawn_lock,
             requests: requests_rx,
             urgent: urgent_rx,
             snapshot: snapshot.clone(),
@@ -364,7 +368,20 @@ impl Supervisor {
 
     /// Switches model, after the current job if one is running.
     pub fn set_model(&self, model: Option<LoadSpec>) {
-        let _ = self.requests.send(Request::SetModel(model));
+        let _ = self.requests.send(Request::SetModel(model, None));
+    }
+
+    /// Like [`Supervisor::set_model`], returning once the change has taken effect (so a
+    /// following [`Supervisor::warm`] sees the new model).
+    pub async fn change_model(&self, model: Option<LoadSpec>) {
+        let (ack, done) = oneshot::channel();
+        if self
+            .requests
+            .send(Request::SetModel(model, Some(ack)))
+            .is_ok()
+        {
+            let _ = done.await;
+        }
     }
 
     /// Leaves any `error` state and forgets past crashes.
@@ -413,7 +430,8 @@ impl Supervisor {
 }
 
 /// Seconds until the running job is expected to finish, rounded up, at least 1.
-fn retry_after(snap: &HealthSnapshot) -> u32 {
+/// Seconds until the running job is expected to end, rounded up, at least 1.
+pub fn retry_after(snap: &HealthSnapshot) -> u32 {
     snap.busy_until.map_or(1, |until| {
         let left = until.saturating_duration_since(std::time::Instant::now());
         let secs = left.as_secs() + u64::from(left.subsec_nanos() > 0);
@@ -438,6 +456,7 @@ struct Owner {
     crash_limit: u32,
     crash_cooldown: Duration,
     events: Option<mpsc::UnboundedSender<Event>>,
+    spawn_lock: Option<Arc<std::sync::Mutex<()>>>,
     requests: mpsc::UnboundedReceiver<Request>,
     urgent: mpsc::UnboundedReceiver<Urgent>,
     snapshot: Arc<ArcSwap<HealthSnapshot>>,
@@ -604,7 +623,7 @@ impl Owner {
                 let _ = reply.send(result);
             }
             Request::Unload => self.stop_worker().await,
-            Request::SetModel(model) => {
+            Request::SetModel(model, ack) => {
                 self.stop_worker().await;
                 self.model = model;
                 match self.model {
@@ -617,6 +636,9 @@ impl Owner {
                             self.leave_error();
                         }
                     }
+                }
+                if let Some(ack) = ack {
+                    let _ = ack.send(());
                 }
             }
             Request::Reset(ack) => {
@@ -891,7 +913,14 @@ impl Owner {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        let spawned = command.spawn().and_then(|mut child| {
+        // The server holds this lock only for the instant of an accept.
+        let held = self
+            .spawn_lock
+            .as_ref()
+            .map(|l| l.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let spawned = command.spawn();
+        drop(held);
+        let spawned = spawned.and_then(|mut child| {
             let stdin = child.stdin.take();
             let stdout = child.stdout.take();
             match (stdin, stdout) {

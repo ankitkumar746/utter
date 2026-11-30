@@ -17,3 +17,7 @@ missing_debug_implementations = "warn"
 dbg_macro = "warn"
 todo = "warn"
 unwrap_used = "warn"
+
+[profile.release]
+# A panic anywhere ends the process; launchd restarts it. No half-alive daemon.
+panic = "abort"

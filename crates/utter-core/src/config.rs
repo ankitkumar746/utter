@@ -33,6 +33,8 @@ pub struct Config {
     pub memory_target_mb: u32,
     /// The worker's runaway limit, in MB; the worker is ended above it.
     pub memory_limit_mb: u32,
+    /// Connections that may wait to send their request at once (2 to 64).
+    pub max_connections: u32,
 }
 
 impl Default for Config {
@@ -48,6 +50,7 @@ impl Default for Config {
             notifications: true,
             memory_target_mb: 450,
             memory_limit_mb: 1536,
+            max_connections: 3,
         }
     }
 }
@@ -87,6 +90,75 @@ pub struct ConfigError {
     pub key: Option<String>,
     /// What is wrong.
     pub message: String,
+    /// The kind of problem, for the fixed text shown in health.
+    pub kind: ConfigProblem,
+}
+
+/// The kinds of settings problem. Health shows a fixed text for each, never the file's
+/// content or the parser's own words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigProblem {
+    /// Not valid TOML.
+    Syntax,
+    /// A setting utter does not know.
+    UnknownSetting,
+    /// A known setting with a value of the wrong type.
+    WrongType,
+    /// A known setting with a value outside what it allows.
+    BadValue,
+    /// The file exists but cannot be read.
+    Unreadable,
+    /// The file was emptied or removed while utter was running.
+    Emptied,
+}
+
+impl ConfigError {
+    /// The fixed text for health's `detail`.
+    pub fn detail(&self) -> String {
+        let place = match self.line {
+            Some(line) => format!("config.toml line {line}: "),
+            None => "config.toml: ".to_owned(),
+        };
+        let known = self.key.as_deref().and_then(rule_of);
+        let what = match (self.kind, known) {
+            (ConfigProblem::Unreadable, _) => return "config.toml cannot be read".to_owned(),
+            (ConfigProblem::Emptied, _) => {
+                return "config.toml was emptied or removed; restore it, or restart utter to use the defaults"
+                    .to_owned();
+            }
+            (ConfigProblem::Syntax, _) => "not valid TOML".to_owned(),
+            (ConfigProblem::UnknownSetting, _) => "unknown setting".to_owned(),
+            (ConfigProblem::WrongType, Some((key, _))) => format!("{key} has the wrong type"),
+            (ConfigProblem::WrongType, None) => "a setting has the wrong type".to_owned(),
+            (ConfigProblem::BadValue, Some((key, rule))) => format!("{key} {rule}"),
+            (ConfigProblem::BadValue, None) => {
+                "a setting has a value that is not allowed".to_owned()
+            }
+        };
+        format!("{place}{what}")
+    }
+}
+
+/// Every known setting with the fixed text of what it allows.
+const RULES: &[(&str, &str)] = &[
+    (
+        "model",
+        "must be a model ID (letters, digits, '.', '_', '-')",
+    ),
+    ("idle_unload_minutes", "must be 0 to 1440"),
+    ("keep_recordings", "must be 0 to 10"),
+    ("trim_silence", "must be true or false"),
+    ("log_level", "must be error, warn, info or debug"),
+    ("log_max_files", "must be 1 to 50"),
+    ("log_max_size_mb", "must be 1 to 100"),
+    ("notifications", "must be true or false"),
+    ("memory_target_mb", "must be a whole number of MB"),
+    ("memory_limit_mb", "must be greater than memory_target_mb"),
+    ("max_connections", "must be 2 to 64"),
+];
+
+fn rule_of(key: &str) -> Option<(&'static str, &'static str)> {
+    RULES.iter().copied().find(|(k, _)| *k == key)
 }
 
 impl fmt::Display for ConfigError {
@@ -109,6 +181,7 @@ pub fn load_config(path: &Path) -> Result<Config, ConfigError> {
             line: None,
             key: None,
             message: format!("cannot read the file: {e}"),
+            kind: ConfigProblem::Unreadable,
         }),
     }
 }
@@ -131,15 +204,28 @@ fn from_toml_error(text: &str, e: &toml::de::Error) -> ConfigError {
             line: line_of_key(text, key).or(line),
             key: Some(key.to_owned()),
             message: format!("unknown setting '{key}'"),
+            kind: ConfigProblem::UnknownSetting,
         };
     }
     let key = line.and_then(|l| key_on_line(text, l));
+    let kind = if text.parse::<toml::Table>().is_err() {
+        ConfigProblem::Syntax
+    } else if raw.starts_with("invalid type") {
+        ConfigProblem::WrongType
+    } else {
+        ConfigProblem::BadValue
+    };
     let first = raw.lines().next().unwrap_or("invalid settings");
     let message = match &key {
         Some(k) => format!("'{k}': {first}"),
         None => first.to_owned(),
     };
-    ConfigError { line, key, message }
+    ConfigError {
+        line,
+        key,
+        message,
+        kind,
+    }
 }
 
 fn validate(text: &str, c: &Config) -> Result<(), ConfigError> {
@@ -147,6 +233,7 @@ fn validate(text: &str, c: &Config) -> Result<(), ConfigError> {
         line: line_of_key(text, key),
         key: Some(key.to_owned()),
         message: format!("'{key}' {message}"),
+        kind: ConfigProblem::BadValue,
     };
     if c.keep_recordings > 10 {
         return Err(err(
@@ -170,6 +257,12 @@ fn validate(text: &str, c: &Config) -> Result<(), ConfigError> {
         return Err(err(
             "log_max_size_mb",
             format!("must be 1 to 100, got {}", c.log_max_size_mb),
+        ));
+    }
+    if !(2..=64).contains(&c.max_connections) {
+        return Err(err(
+            "max_connections",
+            format!("must be 2 to 64, got {}", c.max_connections),
         ));
     }
     if c.memory_limit_mb <= c.memory_target_mb {
@@ -346,6 +439,73 @@ mod tests {
     fn broken_toml_reports_line() {
         let e = parse_config("keep_recordings = 3\nthis is not toml\n").expect_err("must fail");
         assert_eq!(e.line, Some(2));
+    }
+
+    #[test]
+    fn max_connections_range() {
+        assert_eq!(parse_config("").expect("default").max_connections, 3);
+        for good in [2, 3, 64] {
+            assert!(
+                parse_config(&format!("max_connections = {good}")).is_ok(),
+                "{good}"
+            );
+        }
+        for bad in [0, 1, 65] {
+            let e = parse_config(&format!("max_connections = {bad}")).expect_err("bad");
+            assert_eq!(e.key.as_deref(), Some("max_connections"));
+            assert_eq!(
+                e.detail(),
+                "config.toml line 1: max_connections must be 2 to 64"
+            );
+        }
+    }
+
+    #[test]
+    fn config_detail_is_fixed_text() {
+        let cases = [
+            (
+                "keep_recordings = 11\n",
+                "config.toml line 1: keep_recordings must be 0 to 10",
+            ),
+            (
+                "# c\nkeep_recordings = \"zzsecret\"\n",
+                "config.toml line 2: keep_recordings has the wrong type",
+            ),
+            ("zzsecret = 1\n", "config.toml line 1: unknown setting"),
+            (
+                "trim_silence = true\nzzsecret here\n",
+                "config.toml line 2: not valid TOML",
+            ),
+            (
+                "model = \"zzsecret/../x\"\n",
+                "config.toml line 1: model must be a model ID (letters, digits, '.', '_', '-')",
+            ),
+            (
+                "idle_unload_minutes = -1\n",
+                "config.toml line 1: idle_unload_minutes must be 0 to 1440",
+            ),
+            (
+                "log_level = \"zzsecret\"\n",
+                "config.toml line 1: log_level must be error, warn, info or debug",
+            ),
+            (
+                "memory_target_mb = 500\nmemory_limit_mb = 400\n",
+                "config.toml line 2: memory_limit_mb must be greater than memory_target_mb",
+            ),
+        ];
+        for (text, want) in cases {
+            let e = parse_config(text).expect_err(text);
+            assert_eq!(e.detail(), want, "{text:?}");
+            assert!(!e.detail().contains("zzsecret"));
+        }
+    }
+
+    #[test]
+    fn unreadable_file_has_fixed_detail() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let e = load_config(dir.path()).expect_err("a directory cannot be read as a file");
+        assert_eq!(e.kind, ConfigProblem::Unreadable);
+        assert_eq!(e.detail(), "config.toml cannot be read");
     }
 
     #[test]

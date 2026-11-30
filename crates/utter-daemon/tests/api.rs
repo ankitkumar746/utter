@@ -1,0 +1,1016 @@
+//! Contract tests: the daemon's API over a real unix socket, with the fake worker.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use arc_swap::ArcSwap;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+use tokio::sync::watch;
+use utter_core::clients::ClientStore;
+use utter_core::logfile::{LogLevel, LogWriter};
+use utter_core::paths::UtterHome;
+use utter_core::proto::LoadSpec;
+use utter_daemon::api::{self, ApiSettings, App, DaemonState, Phase};
+use utter_daemon::history::History;
+use utter_daemon::logger::Logger;
+use utter_daemon::pools::Pools;
+use utter_daemon::server::{self, ServerOptions};
+use utter_daemon::supervisor::{Supervisor, SupervisorConfig, WorkerSpawn};
+
+const MAGIC: i16 = 0x7FAE;
+
+struct Env {
+    _tmp: tempfile::TempDir,
+    home: UtterHome,
+    sock: PathBuf,
+    token: String,
+    app: Arc<App>,
+    _stop: watch::Sender<bool>,
+}
+
+fn spec(file: &str) -> LoadSpec {
+    LoadSpec {
+        model_id: "m-1".parse().expect("id"),
+        model_path: format!("/models/{file}").into(),
+        vad_path: None,
+    }
+}
+
+async fn start_with(model: Option<&str>, settings: ApiSettings) -> Env {
+    let tmp = tempfile::Builder::new()
+        .prefix("ut")
+        .tempdir_in("/tmp")
+        .expect("tempdir");
+    let home = UtterHome::at(tmp.path().join("h"));
+    home.ensure().expect("home");
+    let store = ClientStore::new(&home);
+    let token = store
+        .add(&"cli".parse().expect("name"))
+        .expect("add")
+        .as_str()
+        .to_owned();
+    let tokens = store.load_all().expect("tokens");
+    let lock = Arc::new(std::sync::Mutex::new(()));
+    let supervisor = Arc::new(Supervisor::new(SupervisorConfig {
+        spawn: WorkerSpawn {
+            program: env!("CARGO_BIN_EXE_utter-fake-worker").into(),
+            args: vec![],
+        },
+        model: model.map(spec),
+        load_limit: Duration::from_secs(5),
+        crash_window: Duration::from_secs(60),
+        crash_limit: 3,
+        crash_cooldown: Duration::from_millis(500),
+        events: None,
+        spawn_lock: Some(lock.clone()),
+    }));
+    let logger = Logger::start(
+        LogWriter::open(&home.logs_dir(), 2, 5_000_000, LogLevel::Debug).expect("log"),
+    );
+    let history = History::start(home.history_dir(), settings.keep_recordings, logger.clone());
+    let opts = ServerOptions {
+        request_window: Duration::from_secs(2),
+        silent_drop_after: Duration::from_millis(200),
+        ..ServerOptions::default()
+    };
+    let pools = Pools::new(3, opts.silent_drop_after);
+    let app = Arc::new(App {
+        supervisor,
+        tokens: ArcSwap::from_pointee(tokens),
+        state: ArcSwap::from_pointee(DaemonState {
+            phase: Phase::Running,
+            settings_problem: None,
+            model_missing: false,
+            home_unsafe: false,
+        }),
+        settings: ArcSwap::from_pointee(settings),
+        pools: pools.clone(),
+        history,
+        logger: logger.clone(),
+    });
+    let sock = home.socket();
+    let listener = server::bind(&sock).expect("bind");
+    let (stop, rx) = watch::channel(false);
+    tokio::spawn(server::serve(
+        listener,
+        opts,
+        pools,
+        api::handler(app.clone()),
+        Some(logger),
+        lock,
+        rx,
+    ));
+    Env {
+        _tmp: tmp,
+        home,
+        sock,
+        token,
+        app,
+        _stop: stop,
+    }
+}
+
+async fn start(model: &str) -> Env {
+    start_with(Some(model), test_settings()).await
+}
+
+fn test_settings() -> ApiSettings {
+    ApiSettings {
+        limit_cap: Some(Duration::from_secs(5)),
+        ..ApiSettings::default()
+    }
+}
+
+fn wav_with(channels: u16, rate: u32, samples: &[i16]) -> Vec<u8> {
+    let data: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let mut out = b"RIFF".to_vec();
+    out.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 2 * u32::from(channels)).to_le_bytes());
+    out.extend_from_slice(&(2 * channels).to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&data);
+    out
+}
+
+fn wav(samples: &[i16]) -> Vec<u8> {
+    wav_with(1, 16_000, samples)
+}
+
+fn plain_wav() -> Vec<u8> {
+    wav(&[0; 16_000])
+}
+
+fn command_wav(cmd: i16, arg: i16) -> Vec<u8> {
+    let mut s = vec![0i16; 1600];
+    s[0] = MAGIC;
+    s[1] = cmd;
+    s[2] = arg;
+    wav(&s)
+}
+
+const BOUNDARY: &str = "utterBOUNDARYx7";
+
+fn multipart(parts: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, body) in parts {
+        out.extend_from_slice(format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n").as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+    out
+}
+
+#[derive(Debug)]
+struct Reply {
+    status: u16,
+    head: String,
+    body: serde_json::Value,
+}
+
+impl Reply {
+    fn header(&self, name: &str) -> Option<String> {
+        self.head.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case(name).then(|| v.trim().to_owned())
+        })
+    }
+}
+
+async fn read_reply(s: &mut UnixStream) -> Reply {
+    let mut raw = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(15), s.read_to_end(&mut raw)).await;
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    Reply {
+        status,
+        head: head.to_owned(),
+        body: serde_json::from_str(body).unwrap_or(serde_json::Value::Null),
+    }
+}
+
+async fn send_raw(env: &Env, head: &str, body: &[u8]) -> Reply {
+    let mut s = UnixStream::connect(&env.sock).await.expect("connect");
+    let _ = s.write_all(head.as_bytes()).await;
+    let _ = s.write_all(body).await;
+    read_reply(&mut s).await
+}
+
+fn post_head(token: Option<&str>, len: usize, content_type: &str) -> String {
+    let auth = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
+    format!(
+        "POST /v1/transcribe HTTP/1.1\r\nHost: utter\r\n{auth}Content-Type: {content_type}\r\nContent-Length: {len}\r\n\r\n"
+    )
+}
+
+async fn transcribe_parts(env: &Env, parts: &[(&str, &[u8])]) -> Reply {
+    let body = multipart(parts);
+    let head = post_head(
+        Some(&env.token),
+        body.len(),
+        &format!("multipart/form-data; boundary={BOUNDARY}"),
+    );
+    send_raw(env, &head, &body).await
+}
+
+async fn transcribe(env: &Env, audio: &[u8]) -> Reply {
+    transcribe_parts(env, &[("audio", audio)]).await
+}
+
+async fn get(env: &Env, path: &str, extra: &str) -> Reply {
+    send_raw(
+        env,
+        &format!("GET {path} HTTP/1.1\r\nHost: utter\r\n{extra}\r\n"),
+        b"",
+    )
+    .await
+}
+
+async fn health(env: &Env) -> Reply {
+    get(env, "/v1/health", "").await
+}
+
+async fn wait_for(what: &str, mut check: impl FnMut() -> bool) {
+    let until = Instant::now() + Duration::from_secs(5);
+    while !check() {
+        assert!(Instant::now() < until, "timed out waiting for: {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn assert_error(r: &Reply, status: u16, code: &str) {
+    assert_eq!(r.status, status, "{r:?}");
+    assert_eq!(r.body["error"], code, "{r:?}");
+    assert!(r.body["message"].is_string(), "{r:?}");
+    assert_eq!(
+        r.header("content-type").as_deref(),
+        Some("application/json"),
+        "{r:?}"
+    );
+}
+
+fn history_count(env: &Env) -> usize {
+    env.app.history.flush();
+    utter_daemon::history::list(&env.home.history_dir())
+        .expect("list")
+        .len()
+}
+
+fn log_text(env: &Env) -> String {
+    env.app.logger.flush();
+    std::fs::read_to_string(env.home.logs_dir().join("utter.log")).unwrap_or_default()
+}
+
+// ---------- health ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_without_token() {
+    let env = start("ok.gguf").await;
+    let r = health(&env).await;
+    assert_eq!(r.status, 200, "{r:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_ignores_bad_token() {
+    let env = start("ok.gguf").await;
+    let r = get(&env, "/v1/health", "Authorization: Bearer nope\r\n").await;
+    assert_eq!(r.status, 200, "{r:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_fields_match_contract() {
+    let env = start("ok.gguf").await;
+    let r = health(&env).await;
+    assert_eq!(r.body["api"], serde_json::json!(["v1"]));
+    assert_eq!(r.body["version"], utter_core::VERSION);
+    assert_eq!(r.body["state"], "ready");
+    assert_eq!(
+        r.body["models"],
+        serde_json::json!([{"id": "m-1", "loaded": false}])
+    );
+    assert_eq!(r.body["busy"], false);
+    assert_eq!(
+        r.body["limits"],
+        serde_json::json!({"max_audio_ms": 300000, "max_bytes": 10485760})
+    );
+    assert!(r.body.get("detail").is_none(), "{r:?}");
+    assert_eq!(
+        r.header("content-type").as_deref(),
+        Some("application/json")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_detail_only_in_error() {
+    let env = start("ok.gguf").await;
+    env.app.supervisor.set_model(None);
+    wait_for("no model", || {
+        env.app.supervisor.snapshot().state != utter_daemon::health::State::Ready
+    })
+    .await;
+    let r = health(&env).await;
+    assert_eq!(r.body["state"], "error");
+    assert_eq!(r.body["models"], serde_json::json!([]));
+    assert!(
+        r.body["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("no model")),
+        "{r:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_shows_starting_stopping_and_settings_problem() {
+    let env = start("ok.gguf").await;
+    let set = |phase, problem: Option<&str>| {
+        env.app.state.store(Arc::new(DaemonState {
+            phase,
+            settings_problem: problem.map(str::to_owned),
+            model_missing: false,
+            home_unsafe: false,
+        }));
+    };
+    set(Phase::Starting, None);
+    assert_eq!(health(&env).await.body["state"], "starting");
+    set(
+        Phase::Running,
+        Some("config.toml line 2: keep_recordings must be 0 to 10"),
+    );
+    let r = health(&env).await;
+    assert_eq!(r.body["state"], "error");
+    assert_eq!(
+        r.body["detail"],
+        "config.toml line 2: keep_recordings must be 0 to 10"
+    );
+    set(Phase::Stopping, None);
+    let r = health(&env).await;
+    assert_eq!(r.body["state"], "error");
+    assert_eq!(r.body["detail"], "utter is stopping");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_fast_in_every_state() {
+    let env = start("slow-load-1500.gguf").await;
+    async fn best_of(env: &Env, n: usize) -> Duration {
+        let mut best = Duration::MAX;
+        for _ in 0..n {
+            let t = Instant::now();
+            let r = health(env).await;
+            assert_eq!(r.status, 200);
+            best = best.min(t.elapsed());
+        }
+        best
+    }
+    let _ = best_of(&env, 3).await;
+    assert!(
+        best_of(&env, 20).await < Duration::from_millis(100),
+        "ready"
+    );
+    let sup = env.app.supervisor.clone();
+    tokio::spawn(async move { sup.warm().await });
+    wait_for("loading", || {
+        env.app.supervisor.snapshot().state == utter_daemon::health::State::Loading
+    })
+    .await;
+    assert_eq!(health(&env).await.body["state"], "loading");
+    assert!(
+        best_of(&env, 20).await < Duration::from_millis(100),
+        "loading"
+    );
+    wait_for("loaded", || env.app.supervisor.snapshot().loaded).await;
+    let job = tokio::spawn({
+        let audio = command_wav(3, 100);
+        let sock = env.sock.clone();
+        let token = env.token.clone();
+        async move {
+            let body = multipart(&[("audio", &audio)]);
+            let mut s = UnixStream::connect(&sock).await.expect("connect");
+            let head = post_head(
+                Some(&token),
+                body.len(),
+                &format!("multipart/form-data; boundary={BOUNDARY}"),
+            );
+            s.write_all(head.as_bytes()).await.expect("head");
+            s.write_all(&body).await.expect("body");
+            read_reply(&mut s).await
+        }
+    });
+    wait_for("busy", || env.app.supervisor.snapshot().busy).await;
+    assert_eq!(health(&env).await.body["busy"], true);
+    assert!(best_of(&env, 20).await < Duration::from_millis(100), "busy");
+    assert_eq!(job.await.expect("join").status, 200);
+}
+
+// ---------- transcribe: success ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transcribe_ok_has_all_fields() {
+    let env = start("ok.gguf").await;
+    let r = transcribe(&env, &plain_wav()).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    let b = &r.body;
+    assert!(b["id"].as_str().is_some_and(|s| s.len() == 26), "{b}");
+    assert_eq!(b["raw"], "fake transcript of 1000 ms");
+    assert_eq!(b["text"], b["raw"]);
+    assert_eq!(b["model"], "m-1");
+    assert!(b["lang"].is_string(), "{b}");
+    assert!(b["ms"].as_u64().is_some(), "{b}");
+    assert_eq!(b["audio_ms"], 1000);
+    assert_eq!(b["hints_used"], false);
+    assert_eq!(
+        r.header("content-type").as_deref(),
+        Some("application/json")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_options_part_and_correct_true_accepted() {
+    let env = start("ok.gguf").await;
+    let r = transcribe_parts(
+        &env,
+        &[
+            ("audio", &plain_wav()),
+            ("options", br#"{"correct": true, "future": 1}"#),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, 200, "{r:?}");
+    let r = transcribe_parts(&env, &[("extra", b"skip me"), ("audio", &plain_wav())]).await;
+    assert_eq!(r.status, 200, "unknown parts are skipped: {r:?}");
+}
+
+// ---------- transcribe: auth and routing ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_token_401() {
+    let env = start("ok.gguf").await;
+    let body = multipart(&[("audio", &plain_wav())]);
+    let head = post_head(
+        None,
+        body.len(),
+        &format!("multipart/form-data; boundary={BOUNDARY}"),
+    );
+    let r = send_raw(&env, &head, &body).await;
+    assert_error(&r, 401, "unauthorized");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wrong_token_401_with_header() {
+    let env = start("ok.gguf").await;
+    let body = multipart(&[("audio", &plain_wav())]);
+    let head = post_head(
+        Some(&"0".repeat(64)),
+        body.len(),
+        &format!("multipart/form-data; boundary={BOUNDARY}"),
+    );
+    let r = send_raw(&env, &head, &body).await;
+    assert_error(&r, 401, "unauthorized");
+    assert_eq!(r.header("www-authenticate").as_deref(), Some("Bearer"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoked_token_401_after_reload() {
+    let env = start("ok.gguf").await;
+    let store = ClientStore::new(&env.home);
+    store.revoke(&"cli".parse().expect("name")).expect("revoke");
+    env.app
+        .tokens
+        .store(Arc::new(store.load_all().expect("reload")));
+    let r = transcribe(&env, &plain_wav()).await;
+    assert_error(&r, 401, "unauthorized");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_path_404() {
+    let env = start("ok.gguf").await;
+    assert_error(&get(&env, "/v2/health", "").await, 404, "not_found");
+    assert_error(&get(&env, "/", "").await, 404, "not_found");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wrong_method_405_with_allow() {
+    let env = start("ok.gguf").await;
+    let r = get(&env, "/v1/transcribe", "").await;
+    assert_error(&r, 405, "method_not_allowed");
+    assert_eq!(r.header("allow").as_deref(), Some("POST"));
+    let r = send_raw(
+        &env,
+        "POST /v1/health HTTP/1.1\r\nHost: utter\r\nContent-Length: 0\r\n\r\n",
+        b"",
+    )
+    .await;
+    assert_error(&r, 405, "method_not_allowed");
+    assert_eq!(r.header("allow").as_deref(), Some("GET"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_query_string_ignored() {
+    let env = start("ok.gguf").await;
+    assert_eq!(get(&env, "/v1/health?x=1", "").await.status, 200);
+}
+
+// ---------- transcribe: body problems ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn not_multipart_400() {
+    let env = start("ok.gguf").await;
+    let head = post_head(Some(&env.token), 2, "application/json");
+    assert_error(&send_raw(&env, &head, b"{}").await, 400, "bad_audio");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_audio_part_400() {
+    let env = start("ok.gguf").await;
+    let r = transcribe_parts(&env, &[("options", b"{}")]).await;
+    assert_error(&r, 400, "bad_audio");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicate_parts_400() {
+    let env = start("ok.gguf").await;
+    let w = plain_wav();
+    let r = transcribe_parts(&env, &[("audio", &w), ("audio", &w)]).await;
+    assert_error(&r, 400, "bad_audio");
+    let r = transcribe_parts(
+        &env,
+        &[("audio", &w), ("options", b"{}"), ("options", b"{}")],
+    )
+    .await;
+    assert_error(&r, 400, "bad_options");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bad_wav_400() {
+    let env = start("ok.gguf").await;
+    assert_error(
+        &transcribe(&env, b"not a wav file at all").await,
+        400,
+        "bad_audio",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn engine_bad_audio_400() {
+    let env = start("ok.gguf").await;
+    assert_error(
+        &transcribe(&env, &command_wav(4, 0)).await,
+        400,
+        "bad_audio",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stereo_415() {
+    let env = start("ok.gguf").await;
+    let r = transcribe(&env, &wav_with(2, 16_000, &[0; 3200])).await;
+    assert_error(&r, 415, "bad_format");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn over_10mb_413_without_reading() {
+    let env = start("ok.gguf").await;
+    let head = post_head(
+        Some(&env.token),
+        20_000_000,
+        &format!("multipart/form-data; boundary={BOUNDARY}"),
+    );
+    let started = Instant::now();
+    let r = send_raw(&env, &head, b"").await;
+    assert_error(&r, 413, "too_large");
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chunked_over_cap_413() {
+    let env = start("ok.gguf").await;
+    let auth = format!("Authorization: Bearer {}\r\n", env.token);
+    let mut s = UnixStream::connect(&env.sock).await.expect("connect");
+    let head = format!(
+        "POST /v1/transcribe HTTP/1.1\r\nHost: utter\r\n{auth}Content-Type: multipart/form-data; boundary={BOUNDARY}\r\nTransfer-Encoding: chunked\r\n\r\n"
+    );
+    s.write_all(head.as_bytes()).await.expect("head");
+    let mut first =
+        format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"audio\"\r\n\r\n")
+            .into_bytes();
+    first.extend_from_slice(&wav(&[0; 8]));
+    let chunk = vec![0u8; 1 << 20];
+    let writer = async {
+        s.write_all(format!("{:x}\r\n", first.len()).as_bytes())
+            .await?;
+        s.write_all(&first).await?;
+        s.write_all(b"\r\n").await?;
+        for _ in 0..12 {
+            s.write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                .await?;
+            s.write_all(&chunk).await?;
+            s.write_all(b"\r\n").await?;
+        }
+        std::io::Result::Ok(())
+    };
+    let _ = writer.await;
+    let r = read_reply(&mut s).await;
+    assert_error(&r, 413, "too_large");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn over_5min_413() {
+    let env = start("ok.gguf").await;
+    let r = transcribe(&env, &wav(&vec![0; 16_000 * 301])).await;
+    assert_error(&r, 413, "too_large");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn huge_options_part_400() {
+    let env = start("ok.gguf").await;
+    let big = format!("{{\"x\": \"{}\"}}", "a".repeat(100_000));
+    let r = transcribe_parts(
+        &env,
+        &[("options", big.as_bytes()), ("audio", &plain_wav())],
+    )
+    .await;
+    assert_error(&r, 400, "bad_options");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bad_options_400() {
+    let env = start("ok.gguf").await;
+    let w = plain_wav();
+    let long = format!("{{\"hints\": [\"{}\"]}}", "h".repeat(65));
+    for options in [
+        "{not json".to_owned(),
+        r#"{"keep": "yes"}"#.to_owned(),
+        long,
+        r#"{"lang": "english"}"#.to_owned(),
+        r#"{"hints": ["tab\there"]}"#.to_owned(),
+    ] {
+        let r = transcribe_parts(&env, &[("audio", &w), ("options", options.as_bytes())]).await;
+        assert_error(&r, 400, "bad_options");
+    }
+}
+
+// ---------- transcribe: state and failures ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn busy_429_with_retry_after() {
+    let env = start("ok.gguf").await;
+    let first = tokio::spawn({
+        let audio = command_wav(3, 150);
+        let sock = env.sock.clone();
+        let token = env.token.clone();
+        async move {
+            let body = multipart(&[("audio", &audio)]);
+            let mut s = UnixStream::connect(&sock).await.expect("connect");
+            let head = post_head(
+                Some(&token),
+                body.len(),
+                &format!("multipart/form-data; boundary={BOUNDARY}"),
+            );
+            s.write_all(head.as_bytes()).await.expect("head");
+            s.write_all(&body).await.expect("body");
+            read_reply(&mut s).await
+        }
+    });
+    wait_for("busy", || env.app.supervisor.snapshot().busy).await;
+    let r = transcribe(&env, &plain_wav()).await;
+    assert_error(&r, 429, "busy");
+    let after: u64 = r
+        .header("retry-after")
+        .and_then(|v| v.parse().ok())
+        .expect("Retry-After");
+    assert!(after >= 1, "{after}");
+    assert_eq!(first.await.expect("join").status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn starting_and_loading_503() {
+    let env = start("slow-load-1500.gguf").await;
+    env.app.state.store(Arc::new(DaemonState {
+        phase: Phase::Starting,
+        settings_problem: None,
+        model_missing: false,
+        home_unsafe: false,
+    }));
+    assert_error(&transcribe(&env, &plain_wav()).await, 503, "not_ready");
+    env.app.state.store(Arc::new(DaemonState {
+        phase: Phase::Running,
+        settings_problem: None,
+        model_missing: false,
+        home_unsafe: false,
+    }));
+    let sup = env.app.supervisor.clone();
+    tokio::spawn(async move { sup.warm().await });
+    wait_for("loading", || {
+        env.app.supervisor.snapshot().state == utter_daemon::health::State::Loading
+    })
+    .await;
+    assert_error(&transcribe(&env, &plain_wav()).await, 503, "not_ready");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settings_problem_and_missing_model_503() {
+    let env = start("ok.gguf").await;
+    env.app.state.store(Arc::new(DaemonState {
+        phase: Phase::Running,
+        settings_problem: Some("config.toml line 1: unknown setting".into()),
+        model_missing: false,
+        home_unsafe: false,
+    }));
+    assert_error(&transcribe(&env, &plain_wav()).await, 503, "not_ready");
+    env.app.state.store(Arc::new(DaemonState {
+        phase: Phase::Running,
+        settings_problem: None,
+        model_missing: true,
+        home_unsafe: false,
+    }));
+    assert_error(&transcribe(&env, &plain_wav()).await, 503, "not_ready");
+    let r = health(&env).await;
+    assert!(
+        r.body["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("model file is missing")),
+        "{r:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_model_503_with_detail() {
+    let env = start_with(None, test_settings()).await;
+    let r = transcribe(&env, &plain_wav()).await;
+    assert_error(&r, 503, "not_ready");
+    assert!(
+        r.body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("no model")),
+        "{r:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timeout_504() {
+    let env = start_with(
+        Some("ok.gguf"),
+        ApiSettings {
+            limit_cap: Some(Duration::from_millis(500)),
+            ..ApiSettings::default()
+        },
+    )
+    .await;
+    assert_error(&transcribe(&env, &command_wav(2, 0)).await, 504, "timeout");
+    assert_eq!(transcribe(&env, &plain_wav()).await.status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_crash_500() {
+    let env = start("ok.gguf").await;
+    assert_error(&transcribe(&env, &command_wav(1, 0)).await, 500, "internal");
+    assert_eq!(transcribe(&env, &plain_wav()).await.status, 200);
+}
+
+// ---------- history and log ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_keeps_last_n() {
+    let env = start("ok.gguf").await;
+    for _ in 0..4 {
+        assert_eq!(transcribe(&env, &plain_wav()).await.status, 200);
+        // The fake engine answers in about a millisecond, faster than a save; real jobs
+        // take far longer. Without this the two-save queue would rightly skip some.
+        env.app.history.flush();
+    }
+    assert_eq!(history_count(&env), 3, "{}", log_text(&env));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keep_false_stores_nothing() {
+    let env = start("ok.gguf").await;
+    let r = transcribe_parts(
+        &env,
+        &[("audio", &plain_wav()), ("options", br#"{"keep": false}"#)],
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(history_count(&env), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keep_recordings_zero_beats_keep_true() {
+    let env = start_with(
+        Some("ok.gguf"),
+        ApiSettings {
+            keep_recordings: 0,
+            ..test_settings()
+        },
+    )
+    .await;
+    let r = transcribe_parts(
+        &env,
+        &[("audio", &plain_wav()), ("options", br#"{"keep": true}"#)],
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(history_count(&env), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_unwritable_still_returns_text() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = start("ok.gguf").await;
+    let dir = env.home.history_dir();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).expect("chmod");
+    let r = transcribe(&env, &plain_wav()).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.body["raw"], "fake transcript of 1000 ms");
+    env.app.history.flush();
+    assert!(log_text(&env).contains("history_write_failed"));
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    assert_eq!(transcribe(&env, &plain_wav()).await.status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn log_has_no_text_hints_or_token() {
+    let env = start("ok.gguf").await;
+    let r = transcribe_parts(
+        &env,
+        &[
+            ("audio", &plain_wav()),
+            ("options", br#"{"hints": ["zzhintword"], "lang": "en"}"#),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let _ = transcribe(&env, b"junk").await;
+    let text = log_text(&env);
+    assert!(text.contains("transcribe_done"), "{text}");
+    assert!(!text.contains("fake transcript"), "{text}");
+    assert!(!text.contains("zzhintword"), "{text}");
+    assert!(!text.contains(&env.token), "{text}");
+}
+
+// ---------- review focus ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_disconnect_mid_job_cancels_and_frees_gate() {
+    let env = start("ok.gguf").await;
+    let body = multipart(&[("audio", &command_wav(2, 0))]);
+    let mut s = UnixStream::connect(&env.sock).await.expect("connect");
+    let head = post_head(
+        Some(&env.token),
+        body.len(),
+        &format!("multipart/form-data; boundary={BOUNDARY}"),
+    );
+    s.write_all(head.as_bytes()).await.expect("head");
+    s.write_all(&body).await.expect("body");
+    wait_for("busy", || env.app.supervisor.snapshot().busy).await;
+    drop(s);
+    wait_for("gate free", || {
+        !env.app.supervisor.snapshot().busy && !env.app.pools.working_busy()
+    })
+    .await;
+    assert_eq!(transcribe(&env, &plain_wav()).await.status, 200);
+    assert!(log_text(&env).contains("\"code\":\"cancelled\""));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_disconnect_mid_upload() {
+    let env = start("ok.gguf").await;
+    let mut s = UnixStream::connect(&env.sock).await.expect("connect");
+    let head = post_head(
+        Some(&env.token),
+        1_000_000,
+        &format!("multipart/form-data; boundary={BOUNDARY}"),
+    );
+    s.write_all(head.as_bytes()).await.expect("head");
+    s.write_all(&vec![b'x'; 100_000]).await.expect("part");
+    wait_for("upload slot taken", || env.app.pools.working_busy()).await;
+    drop(s);
+    wait_for("slot free", || !env.app.pools.working_busy()).await;
+    assert_eq!(transcribe(&env, &plain_wav()).await.status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_upload_closed_and_others_served() {
+    let env = start_with(
+        Some("ok.gguf"),
+        ApiSettings {
+            body_window: Duration::from_millis(500),
+            ..test_settings()
+        },
+    )
+    .await;
+    let mut s = UnixStream::connect(&env.sock).await.expect("connect");
+    let head = post_head(
+        Some(&env.token),
+        100_000,
+        &format!("multipart/form-data; boundary={BOUNDARY}"),
+    );
+    s.write_all(head.as_bytes()).await.expect("head");
+    s.write_all(b"--").await.expect("a little");
+    assert_eq!(
+        health(&env).await.status,
+        200,
+        "others are served meanwhile"
+    );
+    let started = Instant::now();
+    let r = read_reply(&mut s).await;
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(r.status == 0 || r.status == 400, "{r:?}");
+    wait_for("slot free", || !env.app.pools.working_busy()).await;
+}
+
+// ---------- final review fixes ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn half_close_cancels_without_a_body() {
+    let env = start("ok.gguf").await;
+    let body = multipart(&[("audio", &command_wav(2, 0))]);
+    let mut s = UnixStream::connect(&env.sock).await.expect("connect");
+    let head = post_head(
+        Some(&env.token),
+        body.len(),
+        &format!("multipart/form-data; boundary={BOUNDARY}"),
+    );
+    s.write_all(head.as_bytes()).await.expect("head");
+    s.write_all(&body).await.expect("body");
+    s.shutdown().await.expect("half close");
+    let r = read_reply(&mut s).await;
+    assert_eq!(r.status, 0, "closed without a response: {r:?}");
+    wait_for("gate free", || !env.app.supervisor.snapshot().busy).await;
+    // Depending on when hyper sees the half-close, the job is cancelled or never starts;
+    // either way the next request is served.
+    assert_eq!(transcribe(&env, &plain_wav()).await.status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejections_before_the_token_are_throttled() {
+    let env = start("ok.gguf").await;
+    for _ in 0..30 {
+        assert_eq!(get(&env, "/nope", "").await.status, 404);
+    }
+    let lines = log_text(&env)
+        .lines()
+        .filter(|l| l.contains("\"event\":\"request_rejected\""))
+        .count();
+    assert!(lines <= 2, "{lines} lines");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_finishing_during_shutdown_gets_503() {
+    let env = start("ok.gguf").await;
+    let body = multipart(&[("audio", &plain_wav())]);
+    let mut s = UnixStream::connect(&env.sock).await.expect("connect");
+    let head = post_head(
+        Some(&env.token),
+        body.len(),
+        &format!("multipart/form-data; boundary={BOUNDARY}"),
+    );
+    s.write_all(head.as_bytes()).await.expect("head");
+    s.write_all(&body[..100]).await.expect("part");
+    wait_for("upload slot taken", || env.app.pools.working_busy()).await;
+    env.app.state.store(Arc::new(DaemonState {
+        phase: Phase::Stopping,
+        settings_problem: None,
+        model_missing: false,
+        home_unsafe: false,
+    }));
+    s.write_all(&body[100..]).await.expect("rest");
+    assert_error(&read_reply(&mut s).await, 503, "not_ready");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn other_audio_containers_415() {
+    let env = start("ok.gguf").await;
+    let mut m4a = b"\0\0\0\x20ftypM4A ".to_vec();
+    m4a.resize(64, 0);
+    let mut riff_avi = b"RIFF\x24\0\0\0AVI LIST".to_vec();
+    riff_avi.resize(64, 0);
+    for audio in [
+        b"ID3\x04\0\0\0\0\0\0rest of an mp3".to_vec(),
+        vec![0xFF, 0xFB, 0x90, 0x64, 0, 0, 0, 0],
+        m4a,
+        b"OggS\0\x02\0\0\0\0\0\0".to_vec(),
+        b"fLaC\0\0\0\x22".to_vec(),
+        b"FORM\0\0\0\x20AIFF".to_vec(),
+        riff_avi,
+    ] {
+        assert_error(&transcribe(&env, &audio).await, 415, "bad_format");
+    }
+    assert_error(
+        &transcribe(&env, b"plain junk bytes").await,
+        400,
+        "bad_audio",
+    );
+}

@@ -1,6 +1,13 @@
 //! The utter daemon: the worker loop that runs in the child process, and (later) the
 //! supervisor and API server that run in the daemon.
 
+pub mod api;
+pub mod daemon;
 pub mod health;
+pub mod history;
+pub mod limit;
+pub mod logger;
+pub mod pools;
+pub mod server;
 pub mod supervisor;
 pub mod worker;

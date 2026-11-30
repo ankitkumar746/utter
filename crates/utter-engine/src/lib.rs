@@ -48,6 +48,9 @@ pub trait Engine: Send {
     fn unload(&mut self);
 }
 
+/// The speech engine's version, recorded in history. "none" until M4 brings the engine.
+pub const ENGINE_VERSION: &str = "none";
+
 #[cfg(test)]
 mod tests {
     use super::*;
