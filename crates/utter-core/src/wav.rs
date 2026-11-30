@@ -20,6 +20,15 @@ pub struct Audio {
     pub duration_ms: u64,
 }
 
+/// Where the samples are in a WAV file, and how long they last.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WavInfo {
+    /// Byte range of the samples within the file.
+    pub pcm: std::ops::Range<usize>,
+    /// Length in milliseconds.
+    pub duration_ms: u64,
+}
+
 /// Why a WAV file was refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum WavError {
@@ -44,6 +53,13 @@ pub enum WavError {
 
 /// Checks a WAV file and returns its samples.
 pub fn parse_wav(bytes: &[u8]) -> Result<Audio, WavError> {
+    let info = parse_wav_range(bytes)?;
+    decode(&bytes[info.pcm])
+}
+
+/// Checks a WAV file like [`parse_wav`] and returns where its samples are, without
+/// copying them.
+pub fn parse_wav_range(bytes: &[u8]) -> Result<WavInfo, WavError> {
     if bytes.get(0..4) != Some(b"RIFF") || bytes.get(8..12) != Some(b"WAVE") {
         return Err(WavError::BadAudio("missing RIFF/WAVE header"));
     }
@@ -69,7 +85,11 @@ pub fn parse_wav(bytes: &[u8]) -> Result<Audio, WavError> {
                 if !format_seen {
                     return Err(WavError::BadAudio("data chunk before fmt chunk"));
                 }
-                return decode(body);
+                check_data(body)?;
+                return Ok(WavInfo {
+                    pcm: body_start..body_start + body.len(),
+                    duration_ms: (body.len() / 2) as u64 * 1000 / u64::from(SAMPLE_RATE),
+                });
             }
             _ => {}
         }
@@ -119,7 +139,7 @@ fn check_format(fmt: &[u8]) -> Result<(), WavError> {
     Ok(())
 }
 
-fn decode(data: &[u8]) -> Result<Audio, WavError> {
+fn check_data(data: &[u8]) -> Result<(), WavError> {
     if !data.len().is_multiple_of(2) {
         return Err(WavError::BadAudio(
             "data length is not a whole number of samples",
@@ -128,6 +148,10 @@ fn decode(data: &[u8]) -> Result<Audio, WavError> {
     if data.is_empty() {
         return Err(WavError::BadAudio("no samples"));
     }
+    Ok(())
+}
+
+fn decode(data: &[u8]) -> Result<Audio, WavError> {
     let samples: Vec<i16> = data
         .as_chunks::<2>()
         .0
@@ -155,6 +179,32 @@ fn u32_at(b: &[u8], at: usize) -> Option<u32> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn wav_range_matches_parse_wav(n in 1usize..2000, junk in proptest::collection::vec(any::<u8>(), 0..64)) {
+            let samples: Vec<i16> = (0..n).map(|i| i as i16).collect();
+            let data: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+            let mut file = riff(&[chunk(b"fmt ", &fmt_body(1, 1, 16_000, 16)), chunk(b"data", &data)]);
+            file.extend_from_slice(&junk);
+            let full = parse_wav(&file);
+            let range = parse_wav_range(&file);
+            match (full, range) {
+                (Ok(a), Ok(r)) => {
+                    prop_assert_eq!(a.duration_ms, r.duration_ms);
+                    let bytes: Vec<u8> = a.samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+                    prop_assert_eq!(&file[r.pcm.clone()], &bytes[..]);
+                }
+                (Err(a), Err(b)) => prop_assert_eq!(a, b),
+                (a, b) => prop_assert!(false, "differ: {:?} vs {:?}", a.map(|x| x.duration_ms), b),
+            }
+        }
+
+        #[test]
+        fn wav_range_agrees_on_any_bytes(bytes in proptest::collection::vec(any::<u8>(), 0..200)) {
+            prop_assert_eq!(parse_wav(&bytes).err(), parse_wav_range(&bytes).err());
+        }
+    }
 
     const PCM_GUID: [u8; 16] = [
         1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71,
