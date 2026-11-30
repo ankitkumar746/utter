@@ -353,7 +353,16 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
             response
         }
         Err(e) => {
-            let (status, code, message, retry) = job_error(&e);
+            let stopping = app.state.load().phase == Phase::Stopping;
+            let (status, code, message, retry) = match e {
+                JobError::Failed(_) if stopping => (
+                    503,
+                    ErrorCode::NotReady,
+                    "utter is stopping".to_owned(),
+                    None,
+                ),
+                _ => job_error(&e),
+            };
             app.logger.log(
                 LogLevel::Warn,
                 LogEvent::TranscribeFailed { client, id, code },

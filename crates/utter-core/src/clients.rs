@@ -392,6 +392,16 @@ impl TokenTable {
         found
     }
 
+    /// How many clients have a token.
+    pub fn len(&self) -> usize {
+        self.tokens.len()
+    }
+
+    /// Whether no client has a token.
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
+
     /// Files that were not loaded, and why.
     pub fn skipped(&self) -> &[(PathBuf, SkipReason)] {
         &self.skipped

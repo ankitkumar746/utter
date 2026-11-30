@@ -1,0 +1,480 @@
+//! The daemon as a whole: start-up, reloading and shutdown, in a temporary home with
+//! the fake worker.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+use tokio::task::JoinHandle;
+use utter_core::clients::ClientStore;
+use utter_core::paths::UtterHome;
+use utter_daemon::daemon::{ControlHandle, DaemonError, DaemonOptions, control, run};
+use utter_daemon::supervisor::WorkerSpawn;
+
+const MAGIC: i16 = 0x7FAE;
+
+struct Home {
+    _tmp: tempfile::TempDir,
+    home: UtterHome,
+    token: String,
+}
+
+fn new_home(config: &str, model_file: bool) -> Home {
+    let tmp = tempfile::Builder::new()
+        .prefix("ud")
+        .tempdir_in("/tmp")
+        .expect("tempdir");
+    let home = UtterHome::at(tmp.path().join("h"));
+    home.ensure().expect("home");
+    std::fs::write(home.config_file(), config).expect("config");
+    if model_file {
+        std::fs::write(home.models_dir().join("ok.gguf"), b"fake").expect("model");
+    }
+    let token = ClientStore::new(&home)
+        .add(&"cli".parse().expect("name"))
+        .expect("add")
+        .as_str()
+        .to_owned();
+    Home {
+        _tmp: tmp,
+        home,
+        token,
+    }
+}
+
+fn options(home: &UtterHome) -> DaemonOptions {
+    let mut o = DaemonOptions::new(
+        home.clone(),
+        WorkerSpawn {
+            program: env!("CARGO_BIN_EXE_utter-fake-worker").into(),
+            args: vec![],
+        },
+    );
+    o.poll = Duration::from_millis(100);
+    o.settle = Duration::from_millis(50);
+    o.shutdown_grace = Duration::from_secs(5);
+    o.crash_cooldown = Duration::from_millis(500);
+    o.limit_cap = Some(Duration::from_secs(5));
+    o
+}
+
+struct Running {
+    handle: ControlHandle,
+    task: JoinHandle<Result<(), DaemonError>>,
+}
+
+async fn launch(opts: DaemonOptions) -> Running {
+    let (handle, ctl) = control();
+    let sock = opts.home.socket();
+    let task = tokio::spawn(run(opts, ctl));
+    wait_until("socket", || sock.exists()).await;
+    Running { handle, task }
+}
+
+async fn wait_until(what: &str, mut check: impl FnMut() -> bool) {
+    let until = Instant::now() + Duration::from_secs(8);
+    while !check() {
+        assert!(Instant::now() < until, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn http(sock: &Path, head: &str, body: &[u8]) -> (u16, serde_json::Value) {
+    let Ok(mut s) = UnixStream::connect(sock).await else {
+        return (0, serde_json::Value::Null);
+    };
+    let _ = s.write_all(head.as_bytes()).await;
+    let _ = s.write_all(body).await;
+    let mut raw = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(15), s.read_to_end(&mut raw)).await;
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (h, b) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = h
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    (status, serde_json::from_str(b).unwrap_or_default())
+}
+
+async fn health(home: &UtterHome) -> serde_json::Value {
+    http(
+        &home.socket(),
+        "GET /v1/health HTTP/1.1\r\nHost: u\r\n\r\n",
+        b"",
+    )
+    .await
+    .1
+}
+
+async fn wait_state(home: &UtterHome, state: &str) -> serde_json::Value {
+    let until = Instant::now() + Duration::from_secs(8);
+    loop {
+        let h = health(home).await;
+        if h["state"] == state {
+            return h;
+        }
+        assert!(Instant::now() < until, "never reached {state}: last {h}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+fn wav(samples: &[i16]) -> Vec<u8> {
+    let data: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let mut out = b"RIFF".to_vec();
+    out.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&16_000u32.to_le_bytes());
+    out.extend_from_slice(&32_000u32.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&data);
+    out
+}
+
+fn command_wav(cmd: i16, arg: i16) -> Vec<u8> {
+    let mut s = vec![0i16; 1600];
+    s[0] = MAGIC;
+    s[1] = cmd;
+    s[2] = arg;
+    wav(&s)
+}
+
+async fn transcribe(home: &UtterHome, token: &str, audio: &[u8]) -> (u16, serde_json::Value) {
+    let b = "dAEMONb";
+    let mut body = format!(
+        "--{b}\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"a.wav\"\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(audio);
+    body.extend_from_slice(format!("\r\n--{b}--\r\n").as_bytes());
+    let head = format!(
+        "POST /v1/transcribe HTTP/1.1\r\nHost: u\r\nAuthorization: Bearer {token}\r\nContent-Type: multipart/form-data; boundary={b}\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    http(&home.socket(), &head, &body).await
+}
+
+const GOOD: &str = "model = \"ok\"\nkeep_recordings = 3\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn starts_and_serves_health() {
+    let h = new_home(GOOD, true);
+    let d = launch(options(&h.home)).await;
+    let health = wait_state(&h.home, "ready").await;
+    assert_eq!(health["models"][0]["id"], "ok");
+    let (status, body) = transcribe(&h.home, &h.token, &wav(&[0; 16_000])).await;
+    assert_eq!(status, 200, "{body}");
+    d.handle.shutdown();
+    d.task.await.expect("join").expect("clean exit");
+    assert!(!h.home.socket().exists(), "socket removed at shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_model_set_is_error() {
+    let h = new_home("", false);
+    let d = launch(options(&h.home)).await;
+    let health = wait_state(&h.home, "error").await;
+    assert!(
+        health["detail"]
+            .as_str()
+            .is_some_and(|s| s.contains("no model")),
+        "{health}"
+    );
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn second_daemon_refused() {
+    let h = new_home(GOOD, true);
+    let d = launch(options(&h.home)).await;
+    let (_handle, ctl) = control();
+    let second = run(options(&h.home), ctl).await;
+    assert!(
+        matches!(second, Err(DaemonError::AlreadyRunning { .. })),
+        "{second:?}"
+    );
+    assert_eq!(wait_state(&h.home, "ready").await["state"], "ready");
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_socket_replaced() {
+    let h = new_home(GOOD, true);
+    std::fs::write(h.home.socket(), b"left over").expect("stale");
+    let d = launch(options(&h.home)).await;
+    wait_state(&h.home, "ready").await;
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bad_config_is_error_then_fixed_file_recovers() {
+    let h = new_home(GOOD, true);
+    let d = launch(options(&h.home)).await;
+    wait_state(&h.home, "ready").await;
+    std::fs::write(
+        h.home.config_file(),
+        "model = \"ok\"\nkeep_recordings = 11\n",
+    )
+    .expect("bad");
+    let err = wait_state(&h.home, "error").await;
+    assert_eq!(
+        err["detail"],
+        "config.toml line 2: keep_recordings must be 0 to 10"
+    );
+    let (status, _) = transcribe(&h.home, &h.token, &wav(&[0; 1600])).await;
+    assert_eq!(status, 503);
+    std::fs::write(h.home.config_file(), GOOD).expect("fixed");
+    wait_state(&h.home, "ready").await;
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn emptied_config_is_error_not_defaults() {
+    let h = new_home(GOOD, true);
+    let d = launch(options(&h.home)).await;
+    wait_state(&h.home, "ready").await;
+    std::fs::write(h.home.config_file(), "").expect("emptied");
+    let err = wait_state(&h.home, "error").await;
+    assert!(
+        err["detail"]
+            .as_str()
+            .is_some_and(|s| s.contains("emptied")),
+        "{err}"
+    );
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_reloads_clients() {
+    let h = new_home(GOOD, true);
+    let d = launch(options(&h.home)).await;
+    wait_state(&h.home, "ready").await;
+    let fresh = ClientStore::new(&h.home)
+        .add(&"second".parse().expect("name"))
+        .expect("add")
+        .as_str()
+        .to_owned();
+    d.handle.reload();
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (status, _) = transcribe(&h.home, &fresh, &wav(&[0; 1600])).await;
+        if status == 200 {
+            break;
+        }
+        assert!(Instant::now() < until, "new token never worked: {status}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleted_token_revoked_by_poll() {
+    let h = new_home(GOOD, true);
+    let d = launch(options(&h.home)).await;
+    wait_state(&h.home, "ready").await;
+    ClientStore::new(&h.home)
+        .revoke(&"cli".parse().expect("name"))
+        .expect("revoke");
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (status, _) = transcribe(&h.home, &h.token, &wav(&[0; 1600])).await;
+        if status == 401 {
+            break;
+        }
+        assert!(Instant::now() < until, "revoked token kept working");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unreadable_clients_dir_keeps_tokens() {
+    let h = new_home(GOOD, true);
+    let d = launch(options(&h.home)).await;
+    wait_state(&h.home, "ready").await;
+    let dir = h.home.clients_dir();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    d.handle.reload();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let (status, _) = transcribe(&h.home, &h.token, &wav(&[0; 1600])).await;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    assert_eq!(status, 200, "old tokens kept");
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_model_file_error_then_recovers() {
+    let h = new_home(GOOD, false);
+    let d = launch(options(&h.home)).await;
+    let err = wait_state(&h.home, "error").await;
+    assert!(
+        err["detail"]
+            .as_str()
+            .is_some_and(|s| s.contains("model file is missing")),
+        "{err}"
+    );
+    std::fs::write(h.home.models_dir().join("ok.gguf"), b"fake").expect("model");
+    wait_state(&h.home, "ready").await;
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_change_applies() {
+    let h = new_home(GOOD, true);
+    std::fs::write(h.home.models_dir().join("other.gguf"), b"fake").expect("model");
+    let d = launch(options(&h.home)).await;
+    wait_state(&h.home, "ready").await;
+    std::fs::write(h.home.config_file(), "model = \"other\"\n").expect("switch");
+    let until = Instant::now() + Duration::from_secs(5);
+    while health(&h.home).await["models"][0]["id"] != "other" {
+        assert!(Instant::now() < until, "model never switched");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_waits_for_job() {
+    let h = new_home(GOOD, true);
+    let d = launch(options(&h.home)).await;
+    wait_state(&h.home, "ready").await;
+    let job = tokio::spawn({
+        let home = h.home.clone();
+        let token = h.token.clone();
+        async move { transcribe(&home, &token, &command_wav(3, 50)).await }
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    d.handle.shutdown();
+    let (status, body) = job.await.expect("join");
+    assert_eq!(status, 200, "{body}");
+    d.task.await.expect("join").expect("clean exit");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_aborts_after_grace_with_503() {
+    let h = new_home(GOOD, true);
+    let mut o = options(&h.home);
+    o.shutdown_grace = Duration::from_millis(300);
+    let d = launch(o).await;
+    wait_state(&h.home, "ready").await;
+    let job = tokio::spawn({
+        let home = h.home.clone();
+        let token = h.token.clone();
+        async move { transcribe(&home, &token, &command_wav(2, 0)).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let started = Instant::now();
+    d.handle.shutdown();
+    let (status, body) = job.await.expect("join");
+    assert_eq!(status, 503, "{body}");
+    d.task.await.expect("join").expect("clean exit");
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_home_refused() {
+    let h = new_home(GOOD, true);
+    std::fs::set_permissions(h.home.root(), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let (_handle, ctl) = control();
+    let r = run(options(&h.home), ctl).await;
+    assert!(matches!(r, Err(DaemonError::Home(_))), "{r:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn socket_path_too_long_is_clear_error() {
+    let tmp = tempfile::tempdir_in("/tmp").expect("tempdir");
+    let deep: PathBuf = tmp.path().join("a".repeat(100));
+    let home = UtterHome::at(deep);
+    let (_handle, ctl) = control();
+    let r = run(options(&home), ctl).await;
+    assert!(
+        matches!(r, Err(DaemonError::SocketPathTooLong { .. })),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn real_sighup_and_sigterm() {
+    let h = new_home(GOOD, true);
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_utter-test-daemon"))
+        .arg(h.home.root())
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn test daemon");
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    rt.block_on(async {
+        wait_until("socket", || h.home.socket().exists()).await;
+        wait_state(&h.home, "ready").await;
+        let fresh = ClientStore::new(&h.home)
+            .add(&"second".parse().expect("name"))
+            .expect("add")
+            .as_str()
+            .to_owned();
+        let pid = rustix::process::Pid::from_raw(child.id() as i32).expect("pid");
+        rustix::process::kill_process(pid, rustix::process::Signal::HUP).expect("hup");
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (status, _) = transcribe(&h.home, &fresh, &wav(&[0; 1600])).await;
+            if status == 200 {
+                break;
+            }
+            assert!(Instant::now() < until, "SIGHUP did not reload: {status}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        rustix::process::kill_process(pid, rustix::process::Signal::TERM).expect("term");
+    });
+    let status = child.wait().expect("wait");
+    assert!(status.success(), "{status:?}");
+    assert!(!h.home.socket().exists());
+}
+
+#[test]
+fn curl_transcribes_through_fake_engine() {
+    let h = new_home(GOOD, true);
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_utter-test-daemon"))
+        .arg(h.home.root())
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn test daemon");
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    rt.block_on(async {
+        wait_until("socket", || h.home.socket().exists()).await;
+        wait_state(&h.home, "ready").await;
+    });
+    let clip = h.home.root().join("clip.wav");
+    std::fs::write(&clip, wav(&[0; 16_000])).expect("clip");
+    let out = std::process::Command::new("/usr/bin/curl")
+        .arg("--silent")
+        .arg("--unix-socket")
+        .arg(h.home.socket())
+        .arg("-H")
+        .arg(format!("Authorization: Bearer {}", h.token))
+        .arg("-F")
+        .arg(format!("audio=@{}", clip.display()))
+        .arg("http://utter/v1/transcribe")
+        .output()
+        .expect("curl");
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(body["raw"], "fake transcript of 1000 ms", "{body}");
+    let pid = rustix::process::Pid::from_raw(child.id() as i32).expect("pid");
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).expect("term");
+    assert!(child.wait().expect("wait").success());
+}

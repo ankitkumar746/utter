@@ -108,6 +108,8 @@ pub enum ConfigProblem {
     BadValue,
     /// The file exists but cannot be read.
     Unreadable,
+    /// The file was emptied or removed while utter was running.
+    Emptied,
 }
 
 impl ConfigError {
@@ -120,6 +122,10 @@ impl ConfigError {
         let known = self.key.as_deref().and_then(rule_of);
         let what = match (self.kind, known) {
             (ConfigProblem::Unreadable, _) => return "config.toml cannot be read".to_owned(),
+            (ConfigProblem::Emptied, _) => {
+                return "config.toml was emptied or removed; restore it, or restart utter to use the defaults"
+                    .to_owned();
+            }
             (ConfigProblem::Syntax, _) => "not valid TOML".to_owned(),
             (ConfigProblem::UnknownSetting, _) => "unknown setting".to_owned(),
             (ConfigProblem::WrongType, Some((key, _))) => format!("{key} has the wrong type"),

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 /// development). The contract's socket path is the default, `~/.utter/utter.sock`.
 pub const HOME_ENV: &str = "UTTER_HOME";
 
-const SUBFOLDERS: [&str; 5] = ["clients", "models", "history", "feedback", "logs"];
+const SUBFOLDERS: [&str; 6] = ["clients", "models", "history", "feedback", "logs", "state"];
 
 /// utter's home folder and the paths inside it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +129,11 @@ impl UtterHome {
         self.root.join("feedback")
     }
 
+    /// Small state files (learned speed, licence acceptances).
+    pub fn state_dir(&self) -> PathBuf {
+        self.root.join("state")
+    }
+
     /// The log files.
     pub fn logs_dir(&self) -> PathBuf {
         self.root.join("logs")
@@ -216,6 +221,7 @@ mod tests {
             home.history_dir(),
             home.feedback_dir(),
             home.logs_dir(),
+            home.state_dir(),
         ] {
             assert!(p.is_dir(), "{}", p.display());
             assert_eq!(mode(&p), 0o700, "{}", p.display());

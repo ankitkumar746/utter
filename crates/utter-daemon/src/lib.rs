@@ -2,6 +2,7 @@
 //! supervisor and API server that run in the daemon.
 
 pub mod api;
+pub mod daemon;
 pub mod health;
 pub mod history;
 pub mod limit;
