@@ -211,6 +211,9 @@ name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
+dependencies = [
+ "serde_core",
+]
 
 [[package]]
 name = "equivalent"
@@ -756,7 +759,11 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
  "thiserror",
+ "time",
  "tokio",
  "utter-core",
  "utter-engine",
