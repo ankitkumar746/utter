@@ -61,6 +61,8 @@ pub struct DaemonOptions {
     pub selftest: Option<Arc<Clips>>,
     /// How often memory is checked while a job runs (250 ms); idle, 8 times as long.
     pub memory_poll: Duration,
+    /// After a slow self-test, how long until it runs again (15 min).
+    pub self_test_retry: Duration,
 }
 
 impl DaemonOptions {
@@ -81,6 +83,7 @@ impl DaemonOptions {
             idle_minute: Duration::from_secs(60),
             selftest: None,
             memory_poll: Duration::from_millis(250),
+            self_test_retry: Duration::from_secs(15 * 60),
         }
     }
 }
@@ -645,6 +648,7 @@ impl Daemon {
             file,
             model_file,
             self.self_test_tried.clone(),
+            self.opts.self_test_retry,
         ));
     }
 
@@ -759,14 +763,16 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Runs the self-test and acts on it (M4-b): wrong text is `error`; slow is logged and
-/// planned for; a pass is saved so it does not run again for this build and file.
+/// Runs the self-test and acts on it (M4-b): wrong text is `error`; slow is logged, not
+/// saved (planning stays on the current numbers), and the test runs again after
+/// `retry`; a pass is saved so it does not run again for this build and file.
 async fn run_self_test(
     app: Arc<App>,
     clips: Arc<Clips>,
     file: std::path::PathBuf,
     model_file: String,
     tried: Arc<Mutex<Option<String>>>,
+    retry: Duration,
 ) {
     let done = |result: &'static str, rate: Option<f64>| {
         app.logger.log(
@@ -787,7 +793,21 @@ async fn run_self_test(
     };
     match app.supervisor.self_test(jobs).await {
         Ok(results) => match crate::selftest::judge(&clips, &results) {
-            Verdict::Passed { long_rate, slow } => {
+            Verdict::Passed {
+                long_rate,
+                slow: true,
+            } => {
+                done("slow", Some(long_rate));
+                let key = lock(&tried).clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(retry).await;
+                    let mut tried = lock(&tried);
+                    if *tried == key {
+                        *tried = None;
+                    }
+                });
+            }
+            Verdict::Passed { long_rate, .. } => {
                 let saved = app.speed.set_self_test(
                     &file,
                     crate::speed::SelfTestRecord {
@@ -800,7 +820,7 @@ async fn run_self_test(
                     let speed = app.speed.clone();
                     let _ = tokio::task::spawn_blocking(move || speed.save()).await;
                 }
-                done(if slow { "slow" } else { "passed" }, Some(long_rate));
+                done("passed", Some(long_rate));
             }
             Verdict::WrongText { .. } => {
                 app.supervisor.fail_self_test().await;

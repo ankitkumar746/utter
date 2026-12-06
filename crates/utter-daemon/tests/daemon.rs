@@ -721,18 +721,28 @@ async fn reload_retries_a_model_that_failed_to_load() {
 }
 
 fn self_test_clips(cmd: i16) -> std::sync::Arc<utter_daemon::selftest::Clips> {
+    self_test_clips_with(cmd, 0, 2, 3)
+}
+
+fn self_test_clips_with(
+    cmd: i16,
+    arg: i16,
+    short_s: usize,
+    long_s: usize,
+) -> std::sync::Arc<utter_daemon::selftest::Clips> {
     let clip = |seconds: usize| {
         let mut s = vec![0i16; seconds * 16_000];
         s[0] = MAGIC;
         s[1] = cmd;
+        s[2] = arg;
         utter_daemon::selftest::Clip {
             wav: wav(&s).into(),
             text: vec!["word"; seconds].join(" "),
         }
     };
     std::sync::Arc::new(utter_daemon::selftest::Clips {
-        short: clip(2),
-        long: clip(3),
+        short: clip(short_s),
+        long: clip(long_s),
     })
 }
 
@@ -861,6 +871,31 @@ async fn transcribe_done_carries_peak_memory_and_pressure() {
     };
     assert!(line.contains("\"peak_mb\":"), "{line}");
     assert!(line.contains("\"pressure\":\""), "{line}");
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_self_test_is_not_saved_and_runs_again_later() {
+    let h = new_home(GOOD, true);
+    let mut o = options(&h.home);
+    // 1 s clips, 1.4 s per job: the long run is 5 s of audio in 1.4 s, a rate of 0.28.
+    o.selftest = Some(self_test_clips_with(10, 140, 1, 1));
+    o.self_test_retry = Duration::from_millis(300);
+    let d = launch(o).await;
+    let until = Instant::now() + Duration::from_secs(20);
+    while log_count(&h.home, "\"result\":\"slow\"") < 2 {
+        assert!(Instant::now() < until, "slow self-test not retried");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let saved =
+        std::fs::read_to_string(h.home.state_dir().join("speed-ok.json")).unwrap_or_default();
+    assert!(!saved.contains(utter_core::BUILD_ID), "not saved: {saved}");
+    assert_eq!(
+        health(&h.home).await["state"],
+        "ready",
+        "slow is not an error"
+    );
     d.handle.shutdown();
     let _ = d.task.await;
 }

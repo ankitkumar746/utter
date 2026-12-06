@@ -7,7 +7,8 @@
 //!   (1 exit, 2 hang, 3 sleep `arg * 10` ms, 4 bad audio, 5 print to stdout,
 //!   6 allocate and keep `arg` MB, 7 start a `sleep` helper process and answer its pid,
 //!   8 answer the names of its environment variables, 9 answer text marked incomplete,
-//!   10 answer "word" once per second of audio, 11 answer the wrong words),
+//!   10 sleep `arg * 10` ms, then answer "word" once per second of audio, 11 answer the
+//!   wrong words),
 //!   where `arg` is the third sample;
 //! - a load spec with a `vad_path` acts as if a silence detector were installed;
 //! - `--hello-proto N` announces another protocol version, `--hello-build B` another build;
@@ -98,6 +99,7 @@ impl Engine for FakeEngine {
                     return Ok(text(format!("helper {}", helper.id())));
                 }
                 10 => {
+                    std::thread::sleep(Duration::from_millis(arg * 10));
                     let seconds = samples.len() / 16_000;
                     return Ok(text(vec!["word"; seconds].join(" ")));
                 }
