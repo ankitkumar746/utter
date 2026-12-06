@@ -867,3 +867,56 @@ async fn worker_from_another_build_is_updated_error() {
         Err(JobError::NotReady(NotReadyWhy::Error(ErrorReason::Updated)))
     ));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_model_is_unloaded_after_the_idle_time() {
+    let (s, _) = start("ok.gguf");
+    s.set_idle_unload(Some(Duration::from_millis(300)));
+    s.transcribe(plain()).await.expect("job");
+    assert!(s.snapshot().loaded);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(s.snapshot().loaded, "not before the idle time");
+    wait_for("unloaded", || {
+        !s.snapshot().loaded && s.snapshot().worker_pid.is_none()
+    })
+    .await;
+    assert_eq!(
+        s.snapshot().state,
+        State::Ready,
+        "still ready while unloaded"
+    );
+    s.transcribe(plain()).await.expect("loads again on demand");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_job_restarts_the_idle_time() {
+    let (s, _) = start("ok.gguf");
+    s.set_idle_unload(Some(Duration::from_millis(400)));
+    for _ in 0..4 {
+        s.transcribe(plain()).await.expect("job");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            s.snapshot().loaded,
+            "a job within the idle time keeps it loaded"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warm_without_a_job_is_still_unloaded_when_idle() {
+    let (s, _) = start("ok.gguf");
+    s.set_idle_unload(Some(Duration::from_millis(300)));
+    s.warm().await.expect("warm");
+    assert!(s.snapshot().loaded);
+    wait_for("unloaded", || !s.snapshot().loaded).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_idle_time_keeps_the_model_loaded() {
+    let (s, _) = start("ok.gguf");
+    s.set_idle_unload(Some(Duration::from_millis(200)));
+    s.set_idle_unload(None);
+    s.transcribe(plain()).await.expect("job");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(s.snapshot().loaded);
+}

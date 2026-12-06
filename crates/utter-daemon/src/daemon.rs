@@ -1,6 +1,7 @@
 //! The daemon: start-up, reloading and shutdown around the server and the supervisor.
 
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -51,6 +52,8 @@ pub struct DaemonOptions {
     pub body_window: Duration,
     /// Tests only: an upper bound on the job limit.
     pub limit_cap: Option<Duration>,
+    /// What one minute of `idle_unload_minutes` is (60 s; shorter in tests).
+    pub idle_minute: Duration,
 }
 
 impl DaemonOptions {
@@ -68,6 +71,7 @@ impl DaemonOptions {
             job_floor: crate::limit::JOB_FLOOR,
             body_window: Duration::from_secs(30),
             limit_cap: None,
+            idle_minute: Duration::from_secs(60),
         }
     }
 }
@@ -223,7 +227,13 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
         events: Some(events_tx),
         spawn_lock: Some(spawn_lock.clone()),
     }));
-    tokio::spawn(pump_events(events_rx, logger.clone()));
+    let keep_warm = Arc::new(AtomicBool::new(false));
+    tokio::spawn(pump_events(
+        events_rx,
+        logger.clone(),
+        supervisor.clone(),
+        keep_warm.clone(),
+    ));
     let history = History::start_waiting(home.history_dir(), logger.clone());
     let pools = Pools::new(
         Config::default().max_connections as usize,
@@ -272,6 +282,7 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
         applied: None,
         model_seen: None,
         warm_pending: false,
+        keep_warm,
     };
     let mut watcher = daemon
         .reload(Watcher::new(home.clone(), opts.settle), true)
@@ -469,6 +480,8 @@ struct Daemon {
     model_seen: Option<(Option<ModelId>, Signature, Signature)>,
     /// The model should be loaded ahead of requests once it is set (unload turned off).
     warm_pending: bool,
+    /// Unload is off: a worker ended by a cancel or a time-out is started again.
+    keep_warm: Arc<AtomicBool>,
 }
 
 impl Daemon {
@@ -513,7 +526,12 @@ impl Daemon {
                 .log(LogLevel::Info, LogEvent::ConfigReloaded);
         }
         self.app.pools.set_arriving(c.max_connections as usize);
+        self.app.supervisor.set_idle_unload(
+            (c.idle_unload_minutes > 0).then(|| self.opts.idle_minute * c.idle_unload_minutes),
+        );
         self.set_state(|s| s.settings_problem = None);
+        self.keep_warm
+            .store(c.idle_unload_minutes == 0, Ordering::Relaxed);
         let unload_turned_off = c.idle_unload_minutes == 0
             && previous.as_ref().is_none_or(|p| p.idle_unload_minutes != 0);
         if unload_turned_off {
@@ -618,9 +636,26 @@ impl Daemon {
     }
 }
 
-/// Writes the supervisor's events to the log.
-async fn pump_events(mut events: mpsc::UnboundedReceiver<Event>, logger: Logger) {
+/// Writes the supervisor's events to the log, and loads the model again after a cancel
+/// or a time-out ended its worker while unloading is off.
+async fn pump_events(
+    mut events: mpsc::UnboundedReceiver<Event>,
+    logger: Logger,
+    supervisor: Arc<Supervisor>,
+    keep_warm: Arc<AtomicBool>,
+) {
     while let Some(event) = events.recv().await {
+        if let Event::WorkerExited {
+            cause: ExitCause::Cancelled | ExitCause::Timeout,
+            ..
+        } = event
+            && keep_warm.load(Ordering::Relaxed)
+        {
+            let supervisor = supervisor.clone();
+            tokio::spawn(async move {
+                let _ = supervisor.warm().await;
+            });
+        }
         let (level, line) = match event {
             Event::WorkerStarted { pid } => (
                 LogLevel::Debug,

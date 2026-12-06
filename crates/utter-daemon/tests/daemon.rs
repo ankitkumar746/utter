@@ -653,3 +653,48 @@ async fn silence_detector_file_is_picked_up_and_dropped() {
     d.handle.shutdown();
     let _ = d.task.await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_unloads_after_the_configured_idle_minutes() {
+    let h = new_home(&format!("{GOOD}idle_unload_minutes = 2\n"), true);
+    let mut o = options(&h.home);
+    o.idle_minute = Duration::from_millis(150);
+    let d = launch(o).await;
+    wait_state(&h.home, "ready").await;
+    let (status, _) = transcribe(&h.home, &h.token, &wav(&[0; 16_000])).await;
+    assert_eq!(status, 200);
+    assert_eq!(health(&h.home).await["models"][0]["loaded"], true);
+    let until = Instant::now() + Duration::from_secs(5);
+    while health(&h.home).await["models"][0]["loaded"] != false {
+        assert!(Instant::now() < until, "never unloaded");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(health(&h.home).await["state"], "ready");
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unload_off_reloads_after_a_timed_out_job() {
+    let h = new_home(&format!("{GOOD}idle_unload_minutes = 0\n"), true);
+    let mut o = options(&h.home);
+    o.limit_cap = Some(Duration::from_millis(300));
+    let d = launch(o).await;
+    let until = Instant::now() + Duration::from_secs(5);
+    while health(&h.home).await["models"][0]["loaded"] != true {
+        assert!(Instant::now() < until, "never warmed at start");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (status, _) = transcribe(&h.home, &h.token, &command_wav(2, 0)).await;
+    assert_eq!(status, 504);
+    let until = Instant::now() + Duration::from_secs(5);
+    while health(&h.home).await["models"][0]["loaded"] != true {
+        assert!(
+            Instant::now() < until,
+            "not loaded again after the time-out"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    d.handle.shutdown();
+    let _ = d.task.await;
+}

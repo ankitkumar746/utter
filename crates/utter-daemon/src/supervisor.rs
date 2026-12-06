@@ -271,6 +271,7 @@ enum Request {
         reply: Reply<()>,
     },
     Unload,
+    SetIdle(Option<Duration>),
     SetModel(Option<LoadSpec>, Option<oneshot::Sender<()>>),
     Reset(oneshot::Sender<()>),
     Shutdown(oneshot::Sender<()>),
@@ -313,6 +314,8 @@ impl Supervisor {
             busy_until: None,
             loading: false,
             info: None,
+            idle_after: None,
+            idle_since: None,
         };
         tokio::spawn(owner.run());
         Supervisor {
@@ -366,6 +369,12 @@ impl Supervisor {
     /// Ends the worker to free its memory: now if idle, or right after the current job.
     pub fn request_unload(&self) {
         let _ = self.requests.send(Request::Unload);
+    }
+
+    /// Unloads the model once it has been idle (no job, load or warm-up) this long;
+    /// `None` keeps it loaded. Takes effect from the next idle moment.
+    pub fn set_idle_unload(&self, after: Option<Duration>) {
+        let _ = self.requests.send(Request::SetIdle(after));
     }
 
     /// Ends the worker with process ID `pid` at once, even mid-job or mid-load (the hard
@@ -476,6 +485,10 @@ struct Owner {
     events: Option<mpsc::UnboundedSender<Event>>,
     spawn_lock: Option<Arc<std::sync::Mutex<()>>>,
     info: Option<EngineInfo>,
+    /// Unload after this much idle time; `None` = never.
+    idle_after: Option<Duration>,
+    /// When the worker last finished something.
+    idle_since: Option<Instant>,
     requests: mpsc::UnboundedReceiver<Request>,
     urgent: mpsc::UnboundedReceiver<Urgent>,
     snapshot: Arc<ArcSwap<HealthSnapshot>>,
@@ -495,6 +508,7 @@ enum Wake {
     Urgent(Option<Urgent>),
     Exited(io::Result<ExitStatus>),
     CooldownOver,
+    IdleOver,
 }
 
 enum Outcome {
@@ -561,17 +575,25 @@ impl Owner {
     async fn run(mut self) {
         loop {
             self.publish();
+            let idle_deadline = self.idle_deadline();
             let wake = tokio::select! {
                 r = self.requests.recv() => Wake::Request(r),
                 u = self.urgent.recv() => Wake::Urgent(u),
                 s = wait_exit(&mut self.worker) => Wake::Exited(s),
                 () = sleep_until_opt(self.cooldown_until) => Wake::CooldownOver,
+                () = sleep_until_opt(idle_deadline) => Wake::IdleOver,
             };
             match wake {
                 Wake::Request(Some(request)) => {
                     if !self.handle(request).await {
                         return;
                     }
+                    // Whatever the request was, the idle time counts from now.
+                    self.idle_since = Some(Instant::now());
+                }
+                Wake::IdleOver => {
+                    self.idle_since = None;
+                    self.stop_worker().await;
                 }
                 Wake::Request(None) | Wake::Urgent(None) => {
                     self.stop_worker().await;
@@ -642,6 +664,7 @@ impl Owner {
                 let _ = reply.send(result);
             }
             Request::Unload => self.stop_worker().await,
+            Request::SetIdle(after) => self.idle_after = after,
             Request::SetModel(model, ack) => {
                 self.stop_worker().await;
                 self.model = model;
@@ -1032,6 +1055,14 @@ impl Owner {
             Waited::Got(Some(Ok(FromWorker::Failed { job_id: None, .. }))) => LoadStep::Refused,
             Waited::Got(Some(_)) => LoadStep::Unexpected,
         }
+    }
+
+    /// When the loaded model becomes idle long enough to unload, if ever.
+    fn idle_deadline(&self) -> Option<Instant> {
+        if !self.is_loaded() || self.busy {
+            return None;
+        }
+        Some(self.idle_since? + self.idle_after?)
     }
 
     fn is_loaded(&self) -> bool {
