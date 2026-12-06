@@ -10,5 +10,6 @@ pub mod logger;
 pub mod memory;
 pub mod pools;
 pub mod server;
+pub mod speed;
 pub mod supervisor;
 pub mod worker;
