@@ -1,0 +1,214 @@
+//! Real-model tests: the transcribe.cpp engine with the installed model.
+//!
+//! Run with `just test-model` (one at a time; they load a 731 MB model). The speech is
+//! made on this Mac with `say` at test time and never stored in the repo.
+//! `UTTER_TEST_MODEL` and `UTTER_TEST_VAD` override the model files.
+
+#![cfg(feature = "real-engine")]
+
+use std::path::PathBuf;
+use std::process::Command;
+
+use utter_engine::transcribe_cpp::TranscribeCpp;
+use utter_engine::{Engine, EngineError, JobOptions, LoadSpec};
+
+const SENTENCE: &str = "The quick brown fox jumps over the lazy dog near the river bank";
+
+fn models() -> PathBuf {
+    let home = std::env::var_os("HOME").expect("HOME");
+    PathBuf::from(home).join(".utter/models")
+}
+
+fn model_path() -> PathBuf {
+    std::env::var_os("UTTER_TEST_MODEL")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| models().join("parakeet-unified-en-0.6b-Q8_0.gguf"))
+}
+
+fn vad_path() -> Option<PathBuf> {
+    let path = std::env::var_os("UTTER_TEST_VAD")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| models().join("ggml-silero-v6.2.0.bin"));
+    path.exists().then_some(path)
+}
+
+fn spec(vad: Option<PathBuf>) -> LoadSpec {
+    let path = model_path();
+    assert!(
+        path.exists(),
+        "real-model tests need {}; see docs/development.md",
+        path.display()
+    );
+    LoadSpec {
+        model_id: "parakeet-unified-en-0.6b-Q8_0".parse().expect("id"),
+        model_path: path,
+        vad_path: vad,
+    }
+}
+
+/// Speaks `text` with `say` and returns 16 kHz mono 16-bit samples.
+fn speak(text: &str) -> Vec<i16> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let aiff = dir.path().join("s.aiff");
+    let wav = dir.path().join("s.wav");
+    let ok = Command::new("/usr/bin/say")
+        .args(["-o"])
+        .arg(&aiff)
+        .arg(text)
+        .status()
+        .expect("say");
+    assert!(ok.success());
+    let ok = Command::new("/usr/bin/afconvert")
+        .args(["-f", "WAVE", "-d", "LEI16@16000", "-c", "1"])
+        .arg(&aiff)
+        .arg(&wav)
+        .status()
+        .expect("afconvert");
+    assert!(ok.success());
+    let bytes = std::fs::read(&wav).expect("wav");
+    let range = utter_core::wav::parse_wav_range(&bytes).expect("parse").pcm;
+    bytes[range]
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]))
+        .collect()
+}
+
+fn words(s: &str) -> Vec<String> {
+    s.split_whitespace()
+        .map(|w| {
+            w.chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect::<String>()
+                .to_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Word error rate of `hyp` against `reference` (edit distance over words).
+fn wer(reference: &str, hyp: &str) -> f64 {
+    let r = words(reference);
+    let h = words(hyp);
+    let mut prev: Vec<usize> = (0..=h.len()).collect();
+    for (i, rw) in r.iter().enumerate() {
+        let mut cur = vec![i + 1; h.len() + 1];
+        for (j, hw) in h.iter().enumerate() {
+            let sub = prev[j] + usize::from(rw != hw);
+            cur[j + 1] = sub.min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        prev = cur;
+    }
+    prev[h.len()] as f64 / r.len().max(1) as f64
+}
+
+/// Loads, showing the engine's own message on failure (tests only; never shown by utter).
+fn load(engine: &mut TranscribeCpp, spec: &LoadSpec) -> utter_engine::EngineInfo {
+    engine
+        .load(spec)
+        .unwrap_or_else(|e| panic!("load failed: {}", e.text().as_str()))
+}
+
+fn opts(trim: bool) -> JobOptions {
+    JobOptions {
+        trim_silence: trim,
+        ..JobOptions::default()
+    }
+}
+
+#[test]
+#[ignore = "needs the installed model; run with `just test-model`"]
+fn real_engine_transcribes_on_metal() {
+    let mut engine = TranscribeCpp::new();
+    let info = load(&mut engine, &spec(None));
+    assert_eq!(info.languages, vec!["en".to_owned()]);
+    let backend = engine.backend().unwrap_or_default().to_lowercase();
+    assert!(
+        backend.starts_with("mtl") || backend == "metal",
+        "the GPU must be used, got {backend:?}"
+    );
+    let t = engine
+        .transcribe(&speak(SENTENCE), &opts(false))
+        .expect("transcribe");
+    let e = wer(SENTENCE, &t.raw);
+    assert!(e <= 0.15, "WER {e:.2} for {:?}", t.raw);
+    assert_eq!(t.lang, "en");
+    assert_eq!(t.speech_ms, None, "not trimmed");
+    assert!(!t.incomplete);
+}
+
+#[test]
+#[ignore = "needs the installed model; run with `just test-model`"]
+fn silence_gives_empty_text() {
+    let mut engine = TranscribeCpp::new();
+    load(&mut engine, &spec(vad_path()));
+    let t = engine
+        .transcribe(&vec![0i16; 16_000 * 5], &opts(true))
+        .expect("transcribe");
+    assert_eq!(t.raw.trim(), "");
+}
+
+#[test]
+#[ignore = "needs the installed model; run with `just test-model`"]
+fn language_hints_the_model_does_not_list_are_not_errors() {
+    let mut engine = TranscribeCpp::new();
+    load(&mut engine, &spec(None));
+    let audio = speak("hello there");
+    for lang in ["en", "en-US", "de"] {
+        let o = JobOptions {
+            lang: Some(lang.into()),
+            ..JobOptions::default()
+        };
+        let t = engine.transcribe(&audio, &o).expect(lang);
+        assert_eq!(t.lang, "en", "{lang}");
+    }
+}
+
+#[test]
+#[ignore = "needs the installed model; run with `just test-model`"]
+fn not_a_model_file_fails_to_load() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bogus = dir.path().join("bogus.gguf");
+    std::fs::write(&bogus, b"not a model").expect("write");
+    let mut engine = TranscribeCpp::new();
+    let mut s = spec(None);
+    s.model_path = bogus;
+    assert!(matches!(engine.load(&s), Err(EngineError::Load(_))));
+}
+
+#[test]
+#[ignore = "needs the installed model and the silence detector; run with `just test-model`"]
+fn trimming_removes_leading_silence_and_keeps_the_words() {
+    let Some(vad) = vad_path() else {
+        panic!("needs ~/.utter/models/ggml-silero-v6.2.0.bin");
+    };
+    let mut engine = TranscribeCpp::new();
+    load(&mut engine, &spec(Some(vad)));
+    assert!(engine.has_silence_detector());
+    let speech = speak(SENTENCE);
+    let mut padded = vec![0i16; 16_000 * 5];
+    padded.extend_from_slice(&speech);
+    let t = engine.transcribe(&padded, &opts(true)).expect("transcribe");
+    let speech_ms = t.speech_ms.expect("trimmed");
+    assert!(speech_ms < 5_000 + speech.len() as u64 / 16, "{speech_ms}");
+    let e = wer(SENTENCE, &t.raw);
+    assert!(e <= 0.15, "WER {e:.2} for {:?}", t.raw);
+}
+
+#[test]
+#[ignore = "needs the installed model; run with `just test-model`"]
+fn missing_silence_detector_means_untrimmed_not_an_error() {
+    let mut engine = TranscribeCpp::new();
+    load(&mut engine, &spec(Some("/nonexistent/vad.bin".into())));
+    assert!(!engine.has_silence_detector());
+    let t = engine
+        .transcribe(&speak("hello there"), &opts(true))
+        .expect("transcribe");
+    assert_eq!(t.speech_ms, None);
+    assert!(!t.raw.is_empty());
+}
+
+#[test]
+fn wer_helper_counts_edits() {
+    assert!(wer("a b c", "a b c") < f64::EPSILON);
+    assert!((wer("a b c d", "a x c") - 0.5).abs() < f64::EPSILON);
+}

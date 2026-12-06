@@ -33,10 +33,9 @@ fn main() -> ExitCode {
     }
 }
 
-/// The speech worker. The real engine arrives with the engine milestone.
+/// The speech worker: the real engine behind the daemon's pipe.
 fn run_worker() -> ExitCode {
-    eprintln!("utter: this utter was built without a speech engine");
-    ExitCode::from(2)
+    utter_daemon::worker::worker_main(utter_engine::transcribe_cpp::TranscribeCpp::new)
 }
 
 /// The daemon, in the foreground, until SIGTERM or SIGINT.

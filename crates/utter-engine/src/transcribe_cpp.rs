@@ -1,0 +1,193 @@
+//! The real engine: transcribe.cpp (feature `real-engine`).
+//!
+//! One speech model and, when installed, the Silero silence detector. The model's
+//! weights are memory-mapped, so most of them sit in the file cache, which macOS can
+//! drop without swapping.
+
+use transcribe_cpp::{
+    ErrorKind, Feature, Model, ModelOptions, RunOptions, Session, TimestampKind, VadOptions,
+    VadSession,
+};
+
+use crate::prep::{pick_language, reply_language, trim};
+use crate::{Engine, EngineError, EngineInfo, JobOptions, LoadSpec, Transcript, WorkerText};
+
+/// Samples per millisecond at 16 kHz.
+const PER_MS: usize = 16;
+/// Pauses shorter than this are left inside a speech segment.
+const MIN_SILENCE_MS: i32 = 500;
+/// Padding kept on both sides of each speech segment, so edge words are not clipped.
+const SPEECH_PAD_MS: i32 = 200;
+/// A longer pause is shortened to this.
+const MAX_GAP_MS: usize = 400;
+
+/// The transcribe.cpp engine.
+#[derive(Default)]
+pub struct TranscribeCpp {
+    loaded: Option<Loaded>,
+}
+
+struct Loaded {
+    session: Session,
+    vad: Option<VadSession>,
+    languages: Vec<String>,
+    vocabulary: bool,
+    backend: String,
+}
+
+impl std::fmt::Debug for TranscribeCpp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TranscribeCpp")
+            .field("loaded", &self.loaded.is_some())
+            .finish()
+    }
+}
+
+impl TranscribeCpp {
+    /// An engine with nothing loaded. Switches the engine's own logging off (its
+    /// messages would go to stderr, which the daemon discards anyway).
+    pub fn new() -> TranscribeCpp {
+        transcribe_cpp::disable_logging();
+        TranscribeCpp::default()
+    }
+
+    /// The compute backend of the loaded model ("metal" normally; "cpu" means the GPU
+    /// was not used).
+    pub fn backend(&self) -> Option<&str> {
+        self.loaded.as_ref().map(|l| l.backend.as_str())
+    }
+
+    /// Whether a silence detector is loaded.
+    pub fn has_silence_detector(&self) -> bool {
+        self.loaded.as_ref().is_some_and(|l| l.vad.is_some())
+    }
+}
+
+fn text(e: &transcribe_cpp::Error) -> WorkerText {
+    WorkerText::new(e.to_string())
+}
+
+impl Engine for TranscribeCpp {
+    fn load(&mut self, spec: &LoadSpec) -> Result<EngineInfo, EngineError> {
+        self.loaded = None;
+        let model = Model::load_with(&spec.model_path, &ModelOptions::default())
+            .map_err(|e| EngineError::Load(text(&e)))?;
+        let caps = model
+            .capabilities()
+            .map_err(|e| EngineError::Load(text(&e)))?;
+        let session = model.session().map_err(|e| EngineError::Load(text(&e)))?;
+        // A missing or broken silence detector is not fatal: jobs then run untrimmed and
+        // say so (`speech_ms: None`).
+        let vad = spec
+            .vad_path
+            .as_ref()
+            .and_then(|path| Model::load(path).ok())
+            .and_then(|vad| vad.vad_session().ok());
+        let vocabulary = model.supports(Feature::Vocabulary);
+        let info = EngineInfo {
+            model_id: spec.model_id.clone(),
+            languages: caps.languages.clone(),
+            supports_hints: vocabulary,
+            supports_streaming: caps.supports_streaming,
+        };
+        self.loaded = Some(Loaded {
+            session,
+            vad,
+            languages: caps.languages,
+            vocabulary,
+            backend: model.backend(),
+        });
+        Ok(info)
+    }
+
+    fn transcribe(
+        &mut self,
+        samples: &[i16],
+        opts: &JobOptions,
+    ) -> Result<Transcript, EngineError> {
+        let Some(loaded) = self.loaded.as_mut() else {
+            return Err(EngineError::Internal(WorkerText::new("no model loaded")));
+        };
+        let pcm: Vec<f32> = samples.iter().map(|&s| f32::from(s) / 32768.0).collect();
+        let language = pick_language(opts.lang.as_deref(), &loaded.languages);
+
+        let mut speech_ms = None;
+        let mut audio = pcm;
+        if opts.trim_silence
+            && let Some(vad) = loaded.vad.as_mut()
+        {
+            let vad_opts = VadOptions {
+                min_silence_ms: MIN_SILENCE_MS,
+                speech_pad_ms: SPEECH_PAD_MS,
+                ..VadOptions::default()
+            };
+            if let Ok(found) = vad.run(&audio, &vad_opts) {
+                let segments: Vec<(usize, usize)> = found
+                    .segments
+                    .iter()
+                    .map(|s| {
+                        (
+                            usize::try_from(s.start_sample).unwrap_or(0),
+                            usize::try_from(s.end_sample).unwrap_or(0),
+                        )
+                    })
+                    .collect();
+                let (trimmed, speech) = trim(&audio, &segments, MAX_GAP_MS * PER_MS);
+                speech_ms = Some((speech / PER_MS) as u64);
+                audio = trimmed;
+            }
+        }
+        if speech_ms == Some(0) || audio.is_empty() {
+            return Ok(Transcript {
+                raw: String::new(),
+                lang: reply_language(None, language.as_deref(), &loaded.languages),
+                hints_used: false,
+                speech_ms: speech_ms.or(Some(0)),
+                incomplete: false,
+            });
+        }
+
+        let vocabulary = if loaded.vocabulary {
+            opts.hints.clone()
+        } else {
+            Vec::new()
+        };
+        let hints_used = !vocabulary.is_empty();
+        let run = RunOptions {
+            language: language.clone(),
+            vocabulary,
+            timestamps: TimestampKind::None,
+            ..RunOptions::default()
+        };
+        let (result, incomplete) = match loaded.session.run(&audio, &run) {
+            Ok(t) => (t, false),
+            Err(e) => match (e.kind(), e.partial()) {
+                (ErrorKind::OutputTruncated | ErrorKind::OutputRepetition, Some(partial)) => {
+                    (partial.clone(), true)
+                }
+                (
+                    ErrorKind::InputTooLong | ErrorKind::InputTooShort | ErrorKind::InvalidArgument,
+                    _,
+                ) => {
+                    return Err(EngineError::BadAudio(text(&e)));
+                }
+                _ => return Err(EngineError::Internal(text(&e))),
+            },
+        };
+        Ok(Transcript {
+            raw: result.text,
+            lang: reply_language(
+                result.language.as_deref(),
+                language.as_deref(),
+                &loaded.languages,
+            ),
+            hints_used,
+            speech_ms,
+            incomplete,
+        })
+    }
+
+    fn unload(&mut self) {
+        self.loaded = None;
+    }
+}
