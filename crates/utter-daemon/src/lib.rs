@@ -7,6 +7,7 @@ pub mod health;
 pub mod history;
 pub mod limit;
 pub mod logger;
+pub mod memory;
 pub mod pools;
 pub mod server;
 pub mod supervisor;

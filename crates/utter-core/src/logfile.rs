@@ -81,6 +81,16 @@ pub enum LogEvent {
         /// The signal that ended it, if any.
         signal: Option<i32>,
     },
+    /// macOS's memory pressure level changed.
+    PressureChanged {
+        /// The new level, as a fixed name.
+        level: &'static str,
+    },
+    /// The worker went over the memory target (once per worker).
+    MemoryOverTarget {
+        /// Its footprint in MB.
+        mb: u64,
+    },
     /// The model was loaded.
     ModelLoaded {
         /// Time the load took.
@@ -151,6 +161,8 @@ impl LogEvent {
             LogEvent::ConfigInvalid { .. } => "config_invalid",
             LogEvent::WorkerStarted { .. } => "worker_started",
             LogEvent::WorkerExited { .. } => "worker_exited",
+            LogEvent::PressureChanged { .. } => "pressure_changed",
+            LogEvent::MemoryOverTarget { .. } => "memory_over_target",
             LogEvent::ModelLoaded { .. } => "model_loaded",
             LogEvent::SpawnFailed { .. } => "spawn_failed",
             LogEvent::EnteredError { .. } => "entered_error",
@@ -192,6 +204,8 @@ impl LogEvent {
                 ("ms", Value::Num(*ms)),
                 ("model", Value::Str(model.as_str())),
             ],
+            LogEvent::PressureChanged { level } => vec![("level", Value::Str(level))],
+            LogEvent::MemoryOverTarget { mb } => vec![("mb", Value::Num(*mb))],
             LogEvent::TranscribeFailed { client, id, code } => vec![
                 ("client", Value::Str(client.as_str())),
                 ("id", Value::Str(id.as_str())),

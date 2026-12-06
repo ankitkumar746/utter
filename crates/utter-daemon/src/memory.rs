@@ -1,0 +1,383 @@
+//! Memory readings and the memory policy.
+//!
+//! Readings: the worker's physical footprint (`proc_pid_rusage`) and macOS's memory
+//! pressure (`kern.memorystatus_vm_pressure_level`). This is the only module with
+//! `unsafe`; each call has a SAFETY note.
+//!
+//! Policy (product design §8 and §17c, Q14 and M4-e):
+//! - over the hard limit: end the worker at once, even mid-job (runaway protection);
+//! - over the target: one log line per worker, nothing else;
+//! - critical pressure: unload now if idle, after the job if busy; also with unloading
+//!   off. Once pressure drops below critical and unloading is off, load again, once;
+//! - warning (this Mac's normal state): only logged.
+
+#![allow(unsafe_code)]
+
+use utter_core::logfile::LogEvent;
+
+/// macOS's memory pressure level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pressure {
+    /// Level 1.
+    Normal,
+    /// Level 2.
+    Warning,
+    /// Level 4.
+    Critical,
+    /// Could not be read, or a level not known to utter.
+    Unknown,
+}
+
+impl Pressure {
+    fn from_level(level: i32) -> Pressure {
+        match level {
+            1 => Pressure::Normal,
+            2 => Pressure::Warning,
+            4 => Pressure::Critical,
+            _ => Pressure::Unknown,
+        }
+    }
+
+    /// The level's fixed name, for the log and health.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Pressure::Normal => "normal",
+            Pressure::Warning => "warning",
+            Pressure::Critical => "critical",
+            Pressure::Unknown => "unknown",
+        }
+    }
+}
+
+/// Reads macOS's memory pressure level.
+pub fn pressure() -> Pressure {
+    #[cfg(target_os = "macos")]
+    {
+        let mut level: libc::c_int = 0;
+        let mut len: libc::size_t = std::mem::size_of::<libc::c_int>();
+        // SAFETY: the name is a NUL-terminated literal; `level` and `len` are valid,
+        // writable and live for the call, and `len` holds `level`'s size, so the kernel
+        // writes at most that many bytes. No new value is set (null, 0).
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"kern.memorystatus_vm_pressure_level".as_ptr(),
+                (&raw mut level).cast(),
+                &raw mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 && len == std::mem::size_of::<libc::c_int>() {
+            return Pressure::from_level(level);
+        }
+        Pressure::Unknown
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Pressure::Unknown
+    }
+}
+
+/// A process's physical footprint, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Footprint {
+    /// Now.
+    pub now: u64,
+    /// The highest since the process started.
+    pub peak: u64,
+}
+
+/// Reads the physical footprint of process `pid` (same user only); `None` if it is gone
+/// or cannot be read.
+pub fn footprint(pid: u32) -> Option<Footprint> {
+    #[cfg(target_os = "macos")]
+    {
+        let pid = libc::c_int::try_from(pid).ok()?;
+        let mut info = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
+        // SAFETY: `info` is a zeroed `rusage_info_v4`, valid and writable for the call;
+        // the V4 flavour tells the kernel to write exactly that struct. The API takes it
+        // as `*mut rusage_info_t` (a `*mut c_void`), hence the casts.
+        let rc =
+            unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, info.as_mut_ptr().cast()) };
+        if rc != 0 {
+            return None;
+        }
+        // SAFETY: zeroed is a valid value for this plain-integer struct, and the call
+        // succeeded, so it is fully written.
+        let info = unsafe { info.assume_init() };
+        Some(Footprint {
+            now: info.ri_phys_footprint,
+            peak: info.ri_lifetime_max_phys_footprint,
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// The memory settings in force.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// The worker's normal peak (`memory_target_mb`), in bytes.
+    pub target: u64,
+    /// Runaway protection (`memory_limit_mb`), in bytes.
+    pub limit: u64,
+    /// `idle_unload_minutes = 0`: the model is kept loaded.
+    pub unload_off: bool,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            target: 450 << 20,
+            limit: 1536 << 20,
+            unload_off: false,
+        }
+    }
+}
+
+/// One look at memory.
+#[derive(Debug, Clone, Copy)]
+pub struct Reading {
+    /// macOS's pressure.
+    pub pressure: Pressure,
+    /// The worker, if one runs: its process ID and footprint.
+    pub worker: Option<(u32, Footprint)>,
+    /// A model is loaded.
+    pub loaded: bool,
+}
+
+/// What the policy asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Act {
+    /// End this worker now (over the hard limit).
+    EndWorker(u32),
+    /// Unload now if idle, else after the current job.
+    Unload,
+    /// Load the model ahead of requests.
+    Warm,
+    /// Write this line to the log.
+    Log(LogEvent),
+}
+
+/// The policy, with what it remembers between readings so each thing happens once.
+#[derive(Debug, Default)]
+pub struct Policy {
+    last_pressure: Option<Pressure>,
+    /// The worker already ended for the limit.
+    ended: Option<u32>,
+    /// The worker already noted as over the target.
+    noted: Option<u32>,
+    /// The worker already asked to unload for critical pressure.
+    unloading: Option<u32>,
+    /// Critical pressure unloaded the model while unloading was off.
+    owe_warm: bool,
+}
+
+impl Policy {
+    /// Decides on one reading.
+    pub fn step(&mut self, r: &Reading, limits: &Limits) -> Vec<Act> {
+        let mut acts = Vec::new();
+        if self.last_pressure != Some(r.pressure) {
+            acts.push(Act::Log(LogEvent::PressureChanged {
+                level: r.pressure.as_str(),
+            }));
+            if self.last_pressure == Some(Pressure::Critical)
+                && r.pressure != Pressure::Unknown
+                && std::mem::take(&mut self.owe_warm)
+                && limits.unload_off
+                && !r.loaded
+            {
+                acts.push(Act::Warm);
+            }
+            self.last_pressure = Some(r.pressure);
+        }
+        if let Some((pid, fp)) = r.worker {
+            if fp.now > limits.limit {
+                if self.ended != Some(pid) {
+                    self.ended = Some(pid);
+                    acts.push(Act::EndWorker(pid));
+                }
+                return acts;
+            }
+            if fp.now > limits.target && self.noted != Some(pid) {
+                self.noted = Some(pid);
+                acts.push(Act::Log(LogEvent::MemoryOverTarget { mb: fp.now >> 20 }));
+            }
+            if r.pressure == Pressure::Critical && r.loaded && self.unloading != Some(pid) {
+                self.unloading = Some(pid);
+                self.owe_warm = limits.unload_off;
+                acts.push(Act::Unload);
+            }
+        }
+        acts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MB: u64 = 1 << 20;
+
+    fn limits(unload_off: bool) -> Limits {
+        Limits {
+            target: 450 * MB,
+            limit: 1536 * MB,
+            unload_off,
+        }
+    }
+
+    fn reading(pressure: Pressure, now_mb: Option<u64>, loaded: bool) -> Reading {
+        Reading {
+            pressure,
+            worker: now_mb.map(|mb| {
+                (
+                    42,
+                    Footprint {
+                        now: mb * MB,
+                        peak: mb * MB,
+                    },
+                )
+            }),
+            loaded,
+        }
+    }
+
+    fn actions(acts: &[Act]) -> Vec<&Act> {
+        acts.iter().filter(|a| !matches!(a, Act::Log(_))).collect()
+    }
+
+    #[test]
+    fn levels_map_to_pressure() {
+        assert_eq!(Pressure::from_level(1), Pressure::Normal);
+        assert_eq!(Pressure::from_level(2), Pressure::Warning);
+        assert_eq!(Pressure::from_level(4), Pressure::Critical);
+        assert_eq!(Pressure::from_level(0), Pressure::Unknown);
+        assert_eq!(Pressure::from_level(3), Pressure::Unknown);
+    }
+
+    #[test]
+    fn policy_table() {
+        // (pressure, footprint MB, loaded) -> actions, on a fresh policy.
+        let cases: &[(Pressure, Option<u64>, bool, &[Act])] = &[
+            (Pressure::Normal, Some(200), true, &[]),
+            (Pressure::Normal, Some(600), true, &[]),
+            (Pressure::Warning, Some(200), true, &[]),
+            (Pressure::Unknown, Some(200), true, &[]),
+            (Pressure::Critical, Some(200), true, &[Act::Unload]),
+            (Pressure::Critical, None, false, &[]),
+            (Pressure::Normal, Some(2000), true, &[Act::EndWorker(42)]),
+            (Pressure::Critical, Some(2000), true, &[Act::EndWorker(42)]),
+            (Pressure::Unknown, Some(2000), true, &[Act::EndWorker(42)]),
+        ];
+        for (p, mb, loaded, want) in cases {
+            let acts = Policy::default().step(&reading(*p, *mb, *loaded), &limits(false));
+            let want: Vec<&Act> = want.iter().collect();
+            assert_eq!(actions(&acts), want, "{p:?} {mb:?} {loaded}");
+        }
+    }
+
+    #[test]
+    fn each_thing_happens_once_per_worker() {
+        let mut p = Policy::default();
+        let l = limits(false);
+        let over = reading(Pressure::Normal, Some(600), true);
+        assert!(matches!(
+            p.step(&over, &l)[..],
+            [
+                Act::Log(LogEvent::PressureChanged { .. }),
+                Act::Log(LogEvent::MemoryOverTarget { mb: 600 })
+            ]
+        ));
+        assert!(p.step(&over, &l).is_empty(), "noted once");
+        let crit = reading(Pressure::Critical, Some(200), true);
+        assert_eq!(actions(&p.step(&crit, &l)), vec![&Act::Unload]);
+        assert!(
+            p.step(&crit, &l).is_empty(),
+            "asked once while the job runs"
+        );
+        let mut next = crit;
+        next.worker = Some((
+            43,
+            Footprint {
+                now: 200 * MB,
+                peak: 200 * MB,
+            },
+        ));
+        assert_eq!(
+            actions(&p.step(&next, &l)),
+            vec![&Act::Unload],
+            "a request served during critical pressure is unloaded right after"
+        );
+        let runaway = reading(Pressure::Critical, Some(2000), true);
+        assert_eq!(actions(&p.step(&runaway, &l)), vec![&Act::EndWorker(42)]);
+        assert!(p.step(&runaway, &l).is_empty(), "ended once");
+    }
+
+    #[test]
+    fn unload_off_warms_once_after_critical_passes() {
+        let mut p = Policy::default();
+        let l = limits(true);
+        p.step(&reading(Pressure::Warning, Some(200), true), &l);
+        assert_eq!(
+            actions(&p.step(&reading(Pressure::Critical, Some(200), true), &l)),
+            vec![&Act::Unload],
+            "unloaded even with unloading off"
+        );
+        assert!(actions(&p.step(&reading(Pressure::Critical, None, false), &l)).is_empty());
+        assert_eq!(
+            actions(&p.step(&reading(Pressure::Warning, None, false), &l)),
+            vec![&Act::Warm]
+        );
+        assert!(
+            actions(&p.step(&reading(Pressure::Critical, None, false), &l)).is_empty(),
+            "nothing loaded, nothing to unload"
+        );
+        assert!(
+            actions(&p.step(&reading(Pressure::Warning, None, false), &l)).is_empty(),
+            "no reload loop: only after an unload of ours"
+        );
+    }
+
+    #[test]
+    fn unload_on_never_warms() {
+        let mut p = Policy::default();
+        let l = limits(false);
+        p.step(&reading(Pressure::Critical, Some(200), true), &l);
+        assert!(actions(&p.step(&reading(Pressure::Normal, None, false), &l)).is_empty());
+    }
+
+    #[test]
+    fn pressure_changes_are_logged() {
+        let mut p = Policy::default();
+        let l = limits(false);
+        let logged = |acts: Vec<Act>| {
+            acts.into_iter()
+                .filter_map(|a| match a {
+                    Act::Log(LogEvent::PressureChanged { level }) => Some(level),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            logged(p.step(&reading(Pressure::Warning, None, false), &l)),
+            ["warning"]
+        );
+        assert!(logged(p.step(&reading(Pressure::Warning, None, false), &l)).is_empty());
+        assert_eq!(
+            logged(p.step(&reading(Pressure::Normal, None, false), &l)),
+            ["normal"]
+        );
+    }
+
+    #[test]
+    fn own_footprint_and_pressure_can_be_read() {
+        let fp = footprint(std::process::id()).expect("own footprint");
+        assert!(fp.now > 0 && fp.peak >= fp.now, "{fp:?}");
+        assert_ne!(pressure(), Pressure::Unknown);
+        assert!(footprint(u32::MAX).is_none());
+    }
+}
