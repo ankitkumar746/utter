@@ -617,3 +617,39 @@ async fn half_saved_config_never_shows_error() {
     d.handle.shutdown();
     let _ = d.task.await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn silence_detector_file_is_picked_up_and_dropped() {
+    let h = new_home(GOOD, true);
+    let d = launch(options(&h.home)).await;
+    wait_state(&h.home, "ready").await;
+    let (status, body) = transcribe(&h.home, &h.token, &wav(&[0; 16_000])).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["trimmed"], false, "no detector yet: {body}");
+
+    let vad = h.home.models_dir().join("ggml-silero-v6.2.0.bin");
+    std::fs::write(&vad, b"fake vad").expect("vad");
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, body) = transcribe(&h.home, &h.token, &wav(&[0; 16_000])).await;
+        if body["trimmed"] == true {
+            break;
+        }
+        assert!(Instant::now() < until, "detector never picked up: {body}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    std::fs::remove_file(&vad).expect("remove");
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, body) = transcribe(&h.home, &h.token, &wav(&[0; 16_000])).await;
+        if body["trimmed"] == false {
+            break;
+        }
+        assert!(Instant::now() < until, "removal never noticed: {body}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(wait_state(&h.home, "ready").await["state"], "ready");
+    d.handle.shutdown();
+    let _ = d.task.await;
+}

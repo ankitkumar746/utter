@@ -22,6 +22,10 @@ use crate::pools::Pools;
 use crate::server::ServerOptions;
 use crate::supervisor::{Event, ExitCause, Supervisor, SupervisorConfig, WorkerSpawn};
 
+/// The silence detector's file in `models/` (until M5's model list names it). Loaded
+/// whenever it is there; a job runs untrimmed without it.
+pub const VAD_FILE: &str = "ggml-silero-v6.2.0.bin";
+
 /// How the daemon runs. Every time is a field so tests can shorten it.
 #[derive(Debug, Clone)]
 pub struct DaemonOptions {
@@ -460,8 +464,9 @@ struct Daemon {
     store: ClientStore,
     /// The settings in force.
     applied: Option<Config>,
-    /// The active model and its file's signature, as last given to the supervisor.
-    model_seen: Option<(Option<ModelId>, Signature)>,
+    /// The active model, its file's signature and the silence detector's, as last
+    /// given to the supervisor.
+    model_seen: Option<(Option<ModelId>, Signature, Signature)>,
     /// The model should be loaded ahead of requests once it is set (unload turned off).
     warm_pending: bool,
 }
@@ -523,13 +528,16 @@ impl Daemon {
         let path = wanted
             .as_ref()
             .map(|id| self.opts.home.models_dir().join(format!("{id}.gguf")));
-        let sig = {
+        let vad = self.opts.home.models_dir().join(VAD_FILE);
+        let (sig, vad_sig) = {
             let path = path.clone();
-            blocking(move || path.as_deref().and_then(signature)).await
+            let vad = vad.clone();
+            blocking(move || (path.as_deref().and_then(signature), signature(&vad))).await
         };
         let missing = wanted.is_some() && sig.is_none();
         self.set_state(|s| s.model_missing = missing);
-        let now = (wanted.clone(), sig);
+        let vad_path = vad_sig.is_some().then_some(vad);
+        let now = (wanted.clone(), sig, vad_sig);
         let changed = self.model_seen.as_ref() != Some(&now);
         if changed {
             self.model_seen = Some(now);
@@ -537,7 +545,7 @@ impl Daemon {
                 (Some(model_id), Some(model_path)) => Some(LoadSpec {
                     model_id,
                     model_path,
-                    vad_path: None,
+                    vad_path,
                 }),
                 _ => None,
             };
