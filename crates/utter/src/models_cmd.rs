@@ -29,15 +29,7 @@ pub struct Ctx<'a> {
     pub engine: &'a str,
 }
 
-/// A failed command: the message for people.
-#[derive(Debug)]
-pub struct CmdError(pub String);
-
-impl<E: std::fmt::Display> From<E> for CmdError {
-    fn from(e: E) -> Self {
-        CmdError(e.to_string())
-    }
-}
+pub use crate::cmd::CmdError;
 
 fn find<'a>(list: &'a [Entry], id: &str) -> Result<&'a Entry, CmdError> {
     list.iter().find(|e| e.id == id).ok_or_else(|| {
@@ -381,6 +373,7 @@ mod tests {
             languages: &["en"],
             hints: false,
             memory_mb: 9,
+            graphics_mb: 0,
             engines: &["e"],
             accuracy_measured: false,
         };

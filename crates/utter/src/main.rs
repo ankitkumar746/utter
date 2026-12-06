@@ -4,7 +4,11 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+mod client;
+mod clients_cmd;
+mod cmd;
 mod models_cmd;
+mod running;
 
 #[derive(Debug, Parser)]
 #[command(name = "utter", version, about = "Local speech-to-text for the Mac")]
@@ -21,10 +25,66 @@ enum Cmd {
     /// Runs the daemon in the foreground (launchd starts it; `utter start` arrives later).
     #[command(hide = true)]
     Daemon,
+    /// Shows whether utter is running, its state, model, memory and speed.
+    Status {
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Transcribes a WAV file (16 kHz, mono, 16-bit) through the running utter.
+    Transcribe {
+        /// The WAV file.
+        file: std::path::PathBuf,
+        /// Language code, such as `en`.
+        #[arg(long)]
+        lang: Option<String>,
+        /// Do not trim silence for this file.
+        #[arg(long)]
+        no_trim: bool,
+        /// Do not keep this recording in utter's history.
+        #[arg(long)]
+        no_keep: bool,
+        /// Print the whole reply as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manages the apps allowed to use utter (one token each).
+    Clients {
+        #[command(subcommand)]
+        cmd: ClientsCmd,
+    },
     /// Lists, downloads, activates and removes speech models.
     Models {
         #[command(subcommand)]
         cmd: ModelsCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ClientsCmd {
+    /// Adds an app and makes its token file.
+    Add {
+        /// The app's name: lower-case letters, digits and `-`.
+        name: String,
+    },
+    /// Lists the apps.
+    List {
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Removes an app's token; utter refuses it from then on.
+    Revoke {
+        /// The app's name.
+        name: String,
+        /// Needed to revoke `cli`, the `utter` command's own token.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Gives an app a new token; the old one stops working.
+    Rotate {
+        /// The app's name.
+        name: String,
     },
 }
 
@@ -62,6 +122,32 @@ fn main() -> ExitCode {
         Some(Cmd::Worker) => run_worker(),
         Some(Cmd::Daemon) => run_daemon(),
         Some(Cmd::Models { cmd }) => run_models(cmd),
+        Some(Cmd::Clients { cmd }) => run(|home, io| match cmd {
+            ClientsCmd::Add { name } => clients_cmd::add(home, &name, io),
+            ClientsCmd::List { json } => clients_cmd::list(home, io, json),
+            ClientsCmd::Revoke { name, force } => clients_cmd::revoke(home, &name, force, io),
+            ClientsCmd::Rotate { name } => clients_cmd::rotate(home, &name, io),
+        }),
+        Some(Cmd::Status { json }) => run(|home, io| {
+            let client = client::Client::for_home(home);
+            running::status(home, &client, utter_core::models::LIST, io, json)
+        }),
+        Some(Cmd::Transcribe {
+            file,
+            lang,
+            no_trim,
+            no_keep,
+            json,
+        }) => run(|home, io| {
+            let client = client::Client::for_home(home);
+            let opts = running::TranscribeOpts {
+                lang,
+                no_trim,
+                no_keep,
+                json,
+            };
+            running::transcribe(&client, &file, &opts, io)
+        }),
         None => {
             eprintln!("utter: no command given; run `utter --help`");
             ExitCode::from(2)
@@ -69,23 +155,50 @@ fn main() -> ExitCode {
     }
 }
 
+/// utter's home; an existing one must be safe (a fresh Mac has none yet).
+fn home() -> Result<utter_core::paths::UtterHome, cmd::CmdError> {
+    let home = utter_core::paths::UtterHome::resolve()?;
+    if home.root().exists() {
+        home.check()?;
+    }
+    Ok(home)
+}
+
+/// Runs a command with the home, stdout and stderr; prints its error and sets the exit
+/// code.
+fn run(
+    f: impl FnOnce(&utter_core::paths::UtterHome, &mut cmd::Out<'_>) -> Result<(), cmd::CmdError>,
+) -> ExitCode {
+    let result = home().and_then(|home| {
+        let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
+        f(
+            &home,
+            &mut cmd::Out {
+                out: &mut out,
+                err: &mut err,
+            },
+        )
+    });
+    finish(result)
+}
+
+fn finish(result: Result<(), cmd::CmdError>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(cmd::CmdError(message)) => {
+            eprintln!("utter: {message}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 /// `utter models ...`.
 fn run_models(cmd: ModelsCmd) -> ExitCode {
     use std::io::IsTerminal;
-    let home = match utter_core::paths::UtterHome::resolve() {
+    let home = match home() {
         Ok(home) => home,
-        Err(e) => {
-            eprintln!("utter: {e}");
-            return ExitCode::from(1);
-        }
+        Err(e) => return finish(Err(e)),
     };
-    // A fresh Mac has no home yet (`download` creates it); an existing one must be safe.
-    if home.root().exists()
-        && let Err(e) = home.check()
-    {
-        eprintln!("utter: {e}");
-        return ExitCode::from(1);
-    }
     let stdin = std::io::stdin();
     let interactive = stdin.is_terminal() && std::io::stderr().is_terminal();
     let mut input = stdin.lock();
@@ -107,13 +220,7 @@ fn run_models(cmd: ModelsCmd) -> ExitCode {
         ModelsCmd::Use { id } => models_cmd::use_model(&mut ctx, &id),
         ModelsCmd::Remove { id } => models_cmd::remove(&mut ctx, &id),
     };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(models_cmd::CmdError(message)) => {
-            eprintln!("utter: {message}");
-            ExitCode::from(1)
-        }
-    }
+    finish(result)
 }
 
 /// The speech worker: the real engine behind the daemon's pipe.

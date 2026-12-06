@@ -210,6 +210,17 @@ impl ClientStore {
         Ok(table)
     }
 
+    /// Reads one client's token, as the daemon would (no links, private, well-formed).
+    /// `None` when it is missing or not usable.
+    pub fn read(&self, name: &ClientName) -> Option<Token> {
+        read_token_file(&self.path_of(name)).ok().map(Token)
+    }
+
+    /// The file holding a client's token.
+    pub fn token_path(&self, name: &ClientName) -> PathBuf {
+        self.path_of(name)
+    }
+
     /// Waits for, then holds until dropped, the lock that makes add, rotate and revoke
     /// run one at a time (so a revoke can never be undone by a rotate running at the same
     /// moment). The daemon only reads and does not take it.
@@ -574,6 +585,15 @@ mod tests {
         assert_eq!(table.verify(t.as_str()), None);
         assert_eq!(table.skipped().len(), 1);
         assert_eq!(table.skipped()[0].0, path);
+    }
+
+    #[test]
+    fn read_gives_back_the_token_add_made() {
+        let (_d, _home, store) = store();
+        let token = store.add(&name("cli")).expect("add");
+        let back = store.read(&name("cli")).expect("read");
+        assert_eq!(back.as_str(), token.as_str());
+        assert!(store.read(&name("nobody")).is_none());
     }
 
     #[test]

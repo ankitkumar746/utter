@@ -45,6 +45,9 @@ pub struct Entry {
     /// memory it holds (macOS counts it as wired, not in the worker's footprint) plus the
     /// worker's peak footprint. Measured 2026-12-06 (blueprints research note).
     pub memory_mb: u32,
+    /// The part of `memory_mb` the graphics processor holds while loaded (wired memory,
+    /// not in the worker's footprint), in MB. Measured 2026-12-06.
+    pub graphics_mb: u32,
     /// Engine versions it was tested with (`utter_engine::ENGINE_VERSION`).
     pub engines: &'static [&'static str],
     /// Whether its accuracy has been measured on the golden set (M7).
@@ -88,6 +91,7 @@ pub const LIST: &[Entry] = &[
         languages: &["en"],
         hints: true,
         memory_mb: 1000,
+        graphics_mb: 740,
         engines: ENGINES,
         accuracy_measured: false,
     },
@@ -105,6 +109,7 @@ pub const LIST: &[Entry] = &[
         languages: &["en"],
         hints: true,
         memory_mb: 720,
+        graphics_mb: 460,
         engines: ENGINES,
         accuracy_measured: false,
     },
@@ -122,6 +127,7 @@ pub const LIST: &[Entry] = &[
         languages: &[],
         hints: false,
         memory_mb: 0,
+        graphics_mb: 0,
         engines: ENGINES,
         accuracy_measured: true,
     },

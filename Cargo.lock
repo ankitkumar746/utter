@@ -1050,8 +1050,10 @@ name = "utter"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "getrandom",
  "serde_json",
  "tempfile",
+ "thiserror",
  "tokio",
  "utter-core",
  "utter-daemon",

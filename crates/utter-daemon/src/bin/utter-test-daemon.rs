@@ -61,6 +61,7 @@ fn test_entry(id: &'static str, kind: Kind) -> Entry {
         languages: &["en"],
         hints: true,
         memory_mb: 1,
+        graphics_mb: 0,
         engines: &["test-engine"],
         accuracy_measured: false,
     }
