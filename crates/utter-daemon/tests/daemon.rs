@@ -816,3 +816,51 @@ async fn wrong_self_test_text_is_an_error_and_is_not_saved() {
     d.handle.shutdown();
     let _ = d.task.await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_over_the_memory_limit_is_ended() {
+    let h = new_home(
+        &format!("{GOOD}memory_target_mb = 60\nmemory_limit_mb = 120\n"),
+        true,
+    );
+    let mut o = options(&h.home);
+    o.memory_poll = Duration::from_millis(50);
+    let d = launch(o).await;
+    wait_state(&h.home, "ready").await;
+    let (status, body) = transcribe(&h.home, &h.token, &command_wav(6, 300)).await;
+    // Ended mid-job (a clean 500) or right after it.
+    assert!(status == 500 || status == 200, "{status} {body}");
+    let err = wait_state(&h.home, "error").await;
+    assert!(
+        err["detail"]
+            .as_str()
+            .is_some_and(|s| s.contains("memory limit")),
+        "{err}"
+    );
+    assert!(log_count(&h.home, "\"memory_limit\"") >= 1);
+    assert!(log_count(&h.home, "\"pressure_changed\"") >= 1);
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transcribe_done_carries_peak_memory_and_pressure() {
+    let h = new_home(GOOD, true);
+    let d = launch(options(&h.home)).await;
+    wait_state(&h.home, "ready").await;
+    let (status, _) = transcribe(&h.home, &h.token, &wav(&[0; 16_000])).await;
+    assert_eq!(status, 200);
+    let until = Instant::now() + Duration::from_secs(5);
+    let line = loop {
+        let text = std::fs::read_to_string(h.home.logs_dir().join("utter.log")).unwrap_or_default();
+        if let Some(l) = text.lines().find(|l| l.contains("\"transcribe_done\"")) {
+            break l.to_owned();
+        }
+        assert!(Instant::now() < until, "no transcribe_done");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(line.contains("\"peak_mb\":"), "{line}");
+    assert!(line.contains("\"pressure\":\""), "{line}");
+    d.handle.shutdown();
+    let _ = d.task.await;
+}

@@ -93,6 +93,41 @@ fn speak(text: &str) -> Vec<u8> {
     std::fs::read(wav).expect("wav")
 }
 
+fn transcribe_request(token: &str, audio: &[u8]) -> Vec<u8> {
+    let boundary = "utterE2Eboundary";
+    let mut body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(audio);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let mut req = format!(
+        "POST /v1/transcribe HTTP/1.1\r\nHost: utter\r\nAuthorization: Bearer {token}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    req.extend_from_slice(&body);
+    req
+}
+
+/// A WAV file around `samples` (16 kHz mono 16-bit little-endian bytes).
+fn wav(samples: &[u8]) -> Vec<u8> {
+    let mut out = b"RIFF".to_vec();
+    out.extend_from_slice(&(36 + samples.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&16_000u32.to_le_bytes());
+    out.extend_from_slice(&32_000u32.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+    out.extend_from_slice(samples);
+    out
+}
+
 fn words(s: &str) -> Vec<String> {
     s.split_whitespace()
         .map(|w| {
@@ -168,26 +203,10 @@ fn real_daemon_self_tests_then_transcribes_with_trimming() {
     let mut samples = vec![0u8; 64_000];
     samples.extend_from_slice(&speech[pcm_at..]);
     samples.extend_from_slice(&[0u8; 64_000]);
-    let mut audio = speech[..pcm_at].to_vec();
-    audio[pcm_at - 4..pcm_at].copy_from_slice(&(samples.len() as u32).to_le_bytes());
-    let riff = (audio.len() - 8 + samples.len()) as u32;
-    audio[4..8].copy_from_slice(&riff.to_le_bytes());
-    audio.extend_from_slice(&samples);
+    let audio = wav(&samples);
 
-    let boundary = "utterE2Eboundary";
-    let mut body = format!(
-        "--{boundary}\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
-    )
-    .into_bytes();
-    body.extend_from_slice(&audio);
-    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    let mut req = format!(
-        "POST /v1/transcribe HTTP/1.1\r\nHost: utter\r\nAuthorization: Bearer {token}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\n\r\n",
-        body.len()
-    )
-    .into_bytes();
-    req.extend_from_slice(&body);
-    let (status, reply) = http(&sock, &req);
+    let (status, reply) = http(&sock, &transcribe_request(&token, &audio));
+
     assert_eq!(status, 200, "{reply}");
     assert_eq!(
         words(reply["text"].as_str().unwrap_or_default()),
@@ -203,4 +222,33 @@ fn real_daemon_self_tests_then_transcribes_with_trimming() {
     );
     assert_eq!(reply["incomplete"], false);
     eprintln!("self-test {self_test_s:.1} s: {self_test}\nreply: {reply}");
+
+    // About 4.7 minutes of the sentence with 1 s pauses, trimmed: the memory peak of a
+    // near-maximum job with trimming on.
+    let one: Vec<u8> = [&speech[pcm_at..], &[0u8; 32_000][..]].concat();
+    let long: Vec<u8> = one.repeat(280 * 32_000 / one.len());
+    let (status, reply) = http(&sock, &transcribe_request(&token, &wav(&long)));
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["trimmed"], true, "{reply}");
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    let last = text
+        .lines()
+        .rev()
+        .find(|l| l.contains("\"transcribe_done\""))
+        .expect("transcribe_done")
+        .to_owned();
+    let peak: u64 = last
+        .split("\"peak_mb\":")
+        .nth(1)
+        .and_then(|r| r.split([',', '}']).next())
+        .and_then(|n| n.parse().ok())
+        .expect("peak_mb");
+    eprintln!(
+        "long trimmed job: audio {} ms, speech {} ms, {} ms; worker peak {peak} MB",
+        reply["audio_ms"], reply["speech_ms"], reply["ms"]
+    );
+    assert!(
+        peak < 450,
+        "the worker's peak ({peak} MB) is over the 450 MB target"
+    );
 }

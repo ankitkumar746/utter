@@ -363,6 +363,13 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
                     audio_ms: info.duration_ms,
                     ms,
                     model: done.model.clone(),
+                    peak_mb: app
+                        .supervisor
+                        .snapshot()
+                        .worker_pid
+                        .and_then(crate::memory::footprint)
+                        .map(|f| f.peak >> 20),
+                    pressure: crate::memory::pressure().as_str(),
                 },
             );
             let reply = json!({

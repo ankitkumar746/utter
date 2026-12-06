@@ -59,6 +59,8 @@ pub struct DaemonOptions {
     pub idle_minute: Duration,
     /// The self-test's clips; `None` skips the self-test (tests).
     pub selftest: Option<Arc<Clips>>,
+    /// How often memory is checked while a job runs (250 ms); idle, 8 times as long.
+    pub memory_poll: Duration,
 }
 
 impl DaemonOptions {
@@ -78,6 +80,7 @@ impl DaemonOptions {
             limit_cap: None,
             idle_minute: Duration::from_secs(60),
             selftest: None,
+            memory_poll: Duration::from_millis(250),
         }
     }
 }
@@ -260,6 +263,14 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
         logger: logger.clone(),
         speed: Arc::new(crate::speed::Active::default()),
     });
+    let memory = Arc::new(ArcSwap::from_pointee(crate::memory::Limits::default()));
+    let (memory_stop, memory_stopped) = watch::channel(false);
+    tokio::spawn(watch_memory(
+        app.clone(),
+        memory.clone(),
+        opts.memory_poll,
+        memory_stopped,
+    ));
     let listener = {
         // No worker may inherit the listener before its close-on-exec flag is set.
         let _no_spawn = spawn_lock
@@ -291,6 +302,7 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
         warm_pending: false,
         keep_warm,
         self_test_tried: Arc::new(Mutex::new(None)),
+        memory: memory.clone(),
     };
     let mut watcher = daemon
         .reload(Watcher::new(home.clone(), opts.settle), true)
@@ -315,6 +327,7 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
     daemon.set_phase(Phase::Stopping);
     logger.log(LogLevel::Info, LogEvent::DaemonStopping);
     let _ = stop_tx.send(true);
+    let _ = memory_stop.send(true);
     let _ = std::fs::remove_file(&sock);
     let deadline = tokio::time::Instant::now() + opts.shutdown_grace;
     while pools.working_busy() || supervisor.snapshot().busy {
@@ -493,6 +506,8 @@ struct Daemon {
     /// The build and model file the self-test last started for (running or done), so it
     /// runs once each; cleared by `utter reload`, or when it could not start.
     self_test_tried: Arc<Mutex<Option<String>>>,
+    /// The memory settings, read by the memory watch.
+    memory: Arc<ArcSwap<crate::memory::Limits>>,
 }
 
 impl Daemon {
@@ -531,6 +546,11 @@ impl Daemon {
             .logger
             .set_limits(c.log_max_files, u64::from(c.log_max_size_mb) << 20);
         self.app.history.set_keep(c.keep_recordings);
+        self.memory.store(Arc::new(crate::memory::Limits {
+            target: u64::from(c.memory_target_mb) << 20,
+            limit: u64::from(c.memory_limit_mb) << 20,
+            unload_off: c.idle_unload_minutes == 0,
+        }));
         if previous.is_some() {
             self.app
                 .logger
@@ -690,6 +710,57 @@ impl Daemon {
         self.set_state(|s| s.home_unsafe = !home_ok);
         self.sync_model().await;
         watcher
+    }
+}
+
+/// Checks memory every `poll` while a job runs (8 times as rarely otherwise) and acts
+/// on the policy in [`crate::memory`].
+async fn watch_memory(
+    app: Arc<App>,
+    limits: Arc<ArcSwap<crate::memory::Limits>>,
+    poll: Duration,
+    mut stop: watch::Receiver<bool>,
+) {
+    use crate::memory::{Act, Policy, Reading, footprint, pressure};
+    let mut policy = Policy::default();
+    loop {
+        let snap = app.supervisor.snapshot();
+        let pid = snap.worker_pid;
+        let loaded = snap.loaded;
+        let reading = blocking(move || Reading {
+            pressure: pressure(),
+            worker: pid.and_then(|p| footprint(p).map(|f| (p, f))),
+            loaded,
+        })
+        .await;
+        for act in policy.step(&reading, &limits.load()) {
+            match act {
+                Act::EndWorker(pid) => app.supervisor.end_worker(pid),
+                Act::Unload => app.supervisor.request_unload(),
+                Act::Warm => {
+                    let supervisor = app.supervisor.clone();
+                    tokio::spawn(async move {
+                        let _ = supervisor.warm().await;
+                    });
+                }
+                Act::Log(event) => {
+                    let level = match event {
+                        LogEvent::PressureChanged { level: "critical" } => LogLevel::Warn,
+                        _ => LogLevel::Info,
+                    };
+                    app.logger.log(level, event);
+                }
+            }
+        }
+        let wait = if snap.busy || snap.state == crate::health::State::Loading {
+            poll
+        } else {
+            poll * 8
+        };
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            _ = stop.changed() => return,
+        }
     }
 }
 
