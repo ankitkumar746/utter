@@ -8,6 +8,7 @@ mod client;
 mod clients_cmd;
 mod cmd;
 mod config_cmd;
+mod history_cmd;
 mod log_cmd;
 mod models_cmd;
 mod running;
@@ -67,6 +68,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ConfigCmd,
     },
+    /// Lists or deletes the recordings utter kept.
+    History {
+        #[command(subcommand)]
+        cmd: HistoryCmd,
+    },
     /// Manages the apps allowed to use utter (one token each).
     Clients {
         #[command(subcommand)]
@@ -98,6 +104,22 @@ enum ConfigCmd {
         /// Machine-readable output.
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum HistoryCmd {
+    /// Lists the kept recordings, oldest first.
+    List {
+        /// Machine-readable output, with the full text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Deletes every kept recording and its text.
+    Clear {
+        /// Do not ask first.
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -172,6 +194,15 @@ fn main() -> ExitCode {
                 config_cmd::set(home, utter_core::models::LIST, &key, &value, io)
             }
             ConfigCmd::List { json } => config_cmd::list(home, io, json),
+        }),
+        Some(Cmd::History { cmd }) => run(|home, io| match cmd {
+            HistoryCmd::List { json } => history_cmd::list(home, io, json),
+            HistoryCmd::Clear { yes } => {
+                use std::io::IsTerminal;
+                let stdin = std::io::stdin();
+                let interactive = stdin.is_terminal() && std::io::stderr().is_terminal();
+                history_cmd::clear(home, yes, interactive, &mut stdin.lock(), io)
+            }
         }),
         Some(Cmd::Clients { cmd }) => run(|home, io| match cmd {
             ClientsCmd::Add { name } => clients_cmd::add(home, &name, io),
