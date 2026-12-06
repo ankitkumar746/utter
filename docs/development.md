@@ -36,10 +36,11 @@ the repository.
 
 ## Downloads in tests
 
-The download tests serve files from a local HTTP server on `127.0.0.1`. The
-`UTTER_TEST_DOWNLOAD_BASE` environment variable points `utter models download` at such a
-server (`http://127.0.0.1:<port>` only); the expected size and checksum still come from
-the model list, so it cannot make utter accept a different file.
+The download tests serve files from a local HTTP server and call
+`utter_core::download::fetch_from` with its plain `http://127.0.0.1:<port>/` address
+(the only non-https address it accepts). The expected size and checksum still come from
+the model list. The `utter` program itself always downloads from the pinned https
+address.
 
 The daemon tests use their own small model list (`DaemonOptions::models`), whose files
 hold the four bytes `fake`, and record them as verified the way `utter models download`

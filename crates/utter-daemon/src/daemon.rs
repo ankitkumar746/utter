@@ -8,7 +8,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use tokio::sync::{mpsc, watch};
 use utter_core::clients::{ClientStore, TokenTable};
-use utter_core::config::{Config, ConfigError, ConfigProblem, parse_config};
+use utter_core::config::{Config, ConfigError, ConfigProblem, MAX_SETTINGS_BYTES, parse_config};
 use utter_core::download;
 use utter_core::lock::{DaemonLock, LockError};
 use utter_core::logfile::{LogEvent, LogLevel, LogWriter};
@@ -187,8 +187,6 @@ pub fn wire_signals(handle: ControlHandle) -> io::Result<()> {
     Ok(())
 }
 
-/// Longest settings file read.
-const MAX_SETTINGS_BYTES: u64 = 65_536;
 /// Longest socket path macOS accepts (`sun_path` is 104 bytes with its terminator).
 const MAX_SOCKET_PATH: usize = 103;
 
@@ -305,6 +303,7 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
         store: ClientStore::new(&home),
         applied: None,
         model_seen: None,
+        model_refused: None,
         warm_pending: false,
         keep_warm,
         self_test_tried: Arc::new(Mutex::new(None)),
@@ -380,8 +379,9 @@ struct Files {
     vad_path: Option<std::path::PathBuf>,
     /// Its signature (`None` when not verified).
     vad_sig: Signature,
-    /// Why the chosen model cannot load, for health's `detail`.
-    problem: Option<String>,
+    /// Why the chosen model cannot load: a fixed name for the log, and health's
+    /// `detail`.
+    problem: Option<(&'static str, String)>,
 }
 
 /// Checks the chosen model and the silence detector against the model list and
@@ -391,7 +391,7 @@ fn check_files(home: &UtterHome, list: &[Entry], engine: &str, wanted: Option<&M
     let vad = list
         .iter()
         .find(|e| e.kind == Kind::SilenceDetector)
-        .filter(|e| download::is_verified(home, e))
+        .filter(|e| e.engines.contains(&engine) && download::is_verified(home, e))
         .map(|e| home.models_dir().join(e.file));
     let vad_sig = vad.as_deref().and_then(signature);
     let mut files = Files {
@@ -404,27 +404,33 @@ fn check_files(home: &UtterHome, list: &[Entry], engine: &str, wanted: Option<&M
     let Some(id) = wanted else { return files };
     let id = id.as_str();
     let Some(entry) = list.iter().find(|e| e.kind == Kind::Speech && e.id == id) else {
-        files.problem = Some(format!(
-            "'{id}' is not a model utter knows; run `utter models list`"
+        files.problem = Some((
+            "not_listed",
+            format!("'{id}' is not a model utter knows; run `utter models list`"),
         ));
         return files;
     };
     if !entry.engines.contains(&engine) {
-        files.problem = Some(format!(
-            "'{id}' was not tested with this version of utter; run `utter models list`"
+        files.problem = Some((
+            "other_engine",
+            format!(
+                "'{id}' needs another version of utter; choose another with `utter models use`"
+            ),
         ));
         return files;
     }
     let path = home.models_dir().join(entry.file);
     if path.symlink_metadata().is_err() {
-        files.problem = Some(format!(
-            "the model file is missing; run `utter models download {id}`"
+        files.problem = Some((
+            "missing",
+            format!("the model file is missing; run `utter models download {id}`"),
         ));
         return files;
     }
     if !download::is_verified(home, entry) {
-        files.problem = Some(format!(
-            "the model file was changed or not checked; run `utter models download {id}`"
+        files.problem = Some((
+            "not_verified",
+            format!("the model file was changed or not checked; run `utter models download {id}`"),
         ));
         return files;
     }
@@ -569,6 +575,8 @@ struct Daemon {
     /// The active model, its file's signature and the silence detector's, as last
     /// given to the supervisor.
     model_seen: Option<(Option<ModelId>, Signature, Signature)>,
+    /// The last reason the chosen model was refused, logged once per change.
+    model_refused: Option<&'static str>,
     /// The model should be loaded ahead of requests once it is set (unload turned off).
     warm_pending: bool,
     /// Unload is off: a worker ended by a cancel or a time-out is started again.
@@ -658,7 +666,16 @@ impl Daemon {
             problem,
         } = files;
         let unusable = problem.is_some();
-        self.set_state(|s| s.model_problem = problem);
+        let reason = problem.as_ref().map(|(name, _)| *name);
+        if reason != self.model_refused {
+            self.model_refused = reason;
+            if let Some(reason) = reason {
+                self.app
+                    .logger
+                    .log(LogLevel::Warn, LogEvent::ModelRefused { reason });
+            }
+        }
+        self.set_state(|s| s.model_problem = problem.map(|(_, detail)| detail));
         let now = (wanted.clone(), sig, vad_sig);
         let changed = self.model_seen.as_ref() != Some(&now);
         let model_changed = self

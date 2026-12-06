@@ -1,7 +1,7 @@
-//! What utter has verified in `models/`: for each file, its size, change time, inode and
-//! SHA-256 at the moment it was checked (`state/models.json`). Before a load, the cheap
-//! part (size, change time, inode) is compared again; the hash is computed only when a
-//! file is verified.
+//! What utter has verified in `models/`: for each file, its size, modification time,
+//! inode and SHA-256 at the moment it was checked (`state/models.json`). Before a load,
+//! the cheap part (size, modification time, inode) is compared again; the hash is
+//! computed only when a file is verified.
 
 use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -183,6 +183,37 @@ mod tests {
         assert!(!still_matches(&r, &p), "a link");
         std::fs::remove_file(&p).expect("rm");
         assert!(!still_matches(&r, &p), "missing");
+    }
+
+    #[test]
+    fn another_file_with_the_same_size_and_time_does_not_match() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().expect("dir");
+        let p = dir.path().join("m.gguf");
+        std::fs::write(&p, b"model").expect("write");
+        let r = hash_file(&p, |_| {}).expect("hash");
+        let other = dir.path().join("other");
+        std::fs::write(&other, b"evil!").expect("write");
+        let meta = std::fs::metadata(&p).expect("meta");
+        let time = rustix::fs::Timestamps {
+            last_access: rustix::fs::Timespec {
+                tv_sec: meta.atime(),
+                tv_nsec: meta.atime_nsec() as _,
+            },
+            last_modification: rustix::fs::Timespec {
+                tv_sec: meta.mtime(),
+                tv_nsec: meta.mtime_nsec() as _,
+            },
+        };
+        rustix::fs::utimensat(rustix::fs::CWD, &other, &time, rustix::fs::AtFlags::empty())
+            .expect("set time");
+        std::fs::rename(&other, &p).expect("swap in");
+        let now = std::fs::metadata(&p).expect("meta");
+        assert_eq!(
+            (now.size(), now.mtime(), now.mtime_nsec()),
+            (r.size, r.mtime, r.mtime_nsec)
+        );
+        assert!(!still_matches(&r, &p), "only the inode tells them apart");
     }
 
     #[test]

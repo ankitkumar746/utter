@@ -3,11 +3,15 @@
 
 use std::fmt;
 use std::io;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use serde::Deserialize;
 
 use crate::types::ModelId;
+
+/// The largest settings file utter reads.
+pub const MAX_SETTINGS_BYTES: u64 = 65_536;
 
 /// All settings. A missing setting takes its default.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -193,22 +197,42 @@ pub fn load_config(path: &Path) -> Result<Config, ConfigError> {
 /// `text` with the `model` setting set to `id`: an existing `model = ...` line is
 /// replaced, otherwise the setting is added at the top. Comments and every other line are
 /// kept. A file that is not valid settings is refused rather than rewritten.
-pub fn with_model(text: &str, id: &ModelId) -> Result<String, ConfigError> {
-    parse_config(text)?;
+pub fn with_model(text: &str, id: &ModelId) -> Result<String, SetError> {
+    let before = parse_config(text)?;
     let setting = format!("model = \"{id}\"");
     let is_model = |line: &str| {
-        line.trim_start()
-            .strip_prefix("model")
-            .is_some_and(|rest| rest.trim_start().starts_with('='))
+        let line = line.trim_start();
+        ["model", "\"model\"", "'model'"].iter().any(|key| {
+            line.strip_prefix(key)
+                .is_some_and(|rest| rest.trim_start().starts_with('='))
+        })
     };
-    let mut lines: Vec<&str> = text.lines().collect();
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     match lines.iter().position(|l| is_model(l)) {
-        Some(at) => lines[at] = &setting,
-        None => lines.insert(0, &setting),
+        Some(at) => {
+            // The old value is a valid model ID, which has no `#`: one after the `=`
+            // starts a comment, kept.
+            let old = &lines[at];
+            let comment = old
+                .find('=')
+                .and_then(|eq| old[eq..].find('#').map(|h| old[eq + h..].to_owned()));
+            lines[at] = match comment {
+                Some(c) => format!("{setting} {c}"),
+                None => setting,
+            };
+        }
+        None => lines.insert(0, setting),
     }
     let mut out = lines.join("\n");
     out.push('\n');
-    parse_config(&out)?;
+    let after = parse_config(&out)?;
+    let expected = Config {
+        model: Some(id.clone()),
+        ..before
+    };
+    if after != expected {
+        return Err(SetError::NotOnlyModel);
+    }
     Ok(out)
 }
 
@@ -224,10 +248,15 @@ pub fn set_model(path: &Path, id: &ModelId) -> Result<(), SetError> {
         .write(true)
         .create(true)
         .truncate(false)
+        .mode(0o600)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
         .open(path.with_file_name(format!(".{name}.lock")))?;
     lock.lock()?;
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
+    // Not following a link, not waiting on a FIFO, size-capped: as the daemon reads it.
+    let text = match crate::statefile::read_capped(path, MAX_SETTINGS_BYTES) {
+        Ok(bytes) => {
+            String::from_utf8(bytes).map_err(|_| SetError::Io(io::ErrorKind::InvalidData.into()))?
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e.into()),
     };
@@ -245,6 +274,9 @@ pub enum SetError {
     /// Reading or writing failed.
     #[error("{0}")]
     Io(#[from] io::Error),
+    /// The edit would have changed more than the model; the file is left alone.
+    #[error("config.toml is laid out in a way utter cannot edit safely; set `model` by hand")]
+    NotOnlyModel,
 }
 
 /// Parses and checks settings text.
@@ -380,8 +412,19 @@ mod tests {
         let out = with_model(text, &id("new-1")).expect("edit");
         assert_eq!(
             out,
-            "# my settings\nkeep_recordings = 5\nmodel = \"new-1\"\n# model = \"x\"\nlog_level = \"debug\"\n"
+            "# my settings\nkeep_recordings = 5\nmodel = \"new-1\" # was\n# model = \"x\"\nlog_level = \"debug\"\n"
         );
+        for quoted in [
+            "\"model\" = \"old\"\n",
+            "'model'=\"old\"\n",
+            "  model=\"old\"\n",
+        ] {
+            assert_eq!(
+                with_model(quoted, &id("m")).expect(quoted),
+                "model = \"m\"\n",
+                "{quoted}"
+            );
+        }
         assert_eq!(parse_config(&out).expect("valid").keep_recordings, 5);
     }
 
@@ -392,11 +435,14 @@ mod tests {
             with_model("trim_silence = false", &id("m")).expect("no newline"),
             "model = \"m\"\ntrim_silence = false\n"
         );
-        assert_eq!(
-            with_model("models_x_is_not_it = 1\n", &id("m"))
-                .err()
-                .map(|e| e.kind),
-            Some(ConfigProblem::UnknownSetting),
+        assert!(
+            matches!(
+                with_model("models_x_is_not_it = 1\n", &id("m")),
+                Err(SetError::Invalid(ConfigError {
+                    kind: ConfigProblem::UnknownSetting,
+                    ..
+                }))
+            ),
             "an invalid file is refused, not rewritten"
         );
     }

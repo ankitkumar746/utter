@@ -80,8 +80,15 @@ fn run_models(cmd: ModelsCmd) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    // A fresh Mac has no home yet (`download` creates it); an existing one must be safe.
+    if home.root().exists()
+        && let Err(e) = home.check()
+    {
+        eprintln!("utter: {e}");
+        return ExitCode::from(1);
+    }
     let stdin = std::io::stdin();
-    let interactive = stdin.is_terminal();
+    let interactive = stdin.is_terminal() && std::io::stderr().is_terminal();
     let mut input = stdin.lock();
     let mut out = std::io::stdout();
     let mut err = std::io::stderr();
@@ -93,6 +100,7 @@ fn run_models(cmd: ModelsCmd) -> ExitCode {
         input: &mut input,
         interactive,
         base: None,
+        engine: utter_engine::ENGINE_VERSION,
     };
     let result = match cmd {
         ModelsCmd::List { json } => models_cmd::list(&mut ctx, json),
@@ -186,6 +194,20 @@ fn self_test_clips() -> utter_daemon::selftest::Clips {
 
 #[cfg(test)]
 mod tests {
+    /// An engine update must come with a model list tested against it.
+    #[test]
+    fn every_listed_model_was_tested_with_this_engine() {
+        for e in utter_core::models::LIST {
+            assert!(
+                e.engines.contains(&utter_engine::ENGINE_VERSION),
+                "{} lists {:?}, this build has {}",
+                e.id,
+                e.engines,
+                utter_engine::ENGINE_VERSION
+            );
+        }
+    }
+
     #[test]
     fn built_in_self_test_clips_make_jobs() {
         let clips = super::self_test_clips();

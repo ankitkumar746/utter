@@ -4,7 +4,8 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use utter_core::download::{Done, DownloadError, fetch_from, is_verified, remove};
 use utter_core::models::{Entry, Kind};
@@ -50,6 +51,8 @@ fn entry(path: &'static str, sha256: &'static str) -> Entry {
 struct Server {
     base: String,
     hits: Arc<AtomicUsize>,
+    /// Bytes the endless route managed to send.
+    endless_sent: Arc<AtomicU64>,
 }
 
 fn server() -> Server {
@@ -60,6 +63,8 @@ fn server() -> Server {
     );
     let hits = Arc::new(AtomicUsize::new(0));
     let counter = hits.clone();
+    let endless_sent = Arc::new(AtomicU64::new(0));
+    let sent = endless_sent.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut s) = stream else { continue };
@@ -85,6 +90,18 @@ fn server() -> Server {
                 "long-unannounced" => ok(&mut s, &[b'x'; 4096], None),
                 "long-announced" => ok(&mut s, &[b'x'; 4096], Some(4096)),
                 "wrong" => ok(&mut s, &vec![b'y'; BODY.len()], Some(BODY.len())),
+                "endless" => {
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+                    let chunk = [b'z'; 16 * 1024];
+                    while s.write_all(&chunk).is_ok() {
+                        sent.fetch_add(chunk.len() as u64, Ordering::SeqCst);
+                    }
+                }
+                "redirect-ftp" => {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: ftp://127.0.0.1:9/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
                 "redirect" => {
                     let target = path.replace("redirect", "good");
                     let _ = s.write_all(
@@ -100,7 +117,11 @@ fn server() -> Server {
             }
         }
     });
-    Server { base, hits }
+    Server {
+        base,
+        hits,
+        endless_sent,
+    }
 }
 
 fn home() -> (tempfile::TempDir, UtterHome) {
@@ -260,4 +281,106 @@ fn remove_deletes_the_file_and_the_record() {
     assert!(!is_verified(&home, &e));
     assert!(!home.models_dir().join(e.file).exists());
     remove(&home, &e).expect("removing again is fine");
+}
+
+#[test]
+fn an_endless_download_is_cut_at_the_listed_size() {
+    let srv = server();
+    let (_d, home) = home();
+    let e = entry("endless", leak(sha(BODY)));
+    let started = Instant::now();
+    let r = fetch_from(&home, &e, &url(&srv, &e), |_| {});
+    assert!(r.is_err(), "{r:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "stopped promptly"
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    let sent = srv.endless_sent.load(Ordering::SeqCst);
+    assert!(sent < 32 << 20, "the server was cut off: {sent} bytes");
+    assert!(leftovers(&home).is_empty(), "{:?}", leftovers(&home));
+}
+
+#[test]
+fn a_redirect_to_another_protocol_is_refused() {
+    let srv = server();
+    let (_d, home) = home();
+    let e = entry("redirect-ftp", leak(sha(BODY)));
+    match fetch_from(&home, &e, &url(&srv, &e), |_| {}) {
+        Err(DownloadError::Fetch(m)) => assert!(m.contains("disabled"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn only_a_plain_local_test_address() {
+    let (_d, home) = home();
+    let e = entry("good", leak(sha(BODY)));
+    for bad in [
+        "http://127.0.0.1:x@localhost:9/x",
+        "http://127.0.0.1:9@example.com/x",
+        "http://127.0.0.1:/x",
+    ] {
+        assert!(
+            matches!(
+                fetch_from(&home, &e, bad, |_| {}),
+                Err(DownloadError::BadTestBase)
+            ),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn leftover_partial_downloads_are_cleared() {
+    let srv = server();
+    let (_d, home) = home();
+    let stale = home.models_dir().join(".other-model.gguf.12345.part");
+    std::fs::write(&stale, b"half").expect("stale");
+    let e = entry("missing", leak(sha(BODY)));
+    assert!(fetch_from(&home, &e, &url(&srv, &e), |_| {}).is_err());
+    assert!(!stale.exists(), "cleared even when the download fails");
+
+    std::fs::write(&stale, b"half").expect("stale");
+    remove(&home, &e).expect("remove");
+    assert!(!stale.exists(), "cleared by remove too");
+}
+
+#[test]
+fn downloaded_models_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let srv = server();
+    let (_d, home) = home();
+    let e = entry("good", leak(sha(BODY)));
+    fetch_from(&home, &e, &url(&srv, &e), |_| {}).expect("fetch");
+    let mode = std::fs::metadata(home.models_dir().join(e.file))
+        .expect("file")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
+fn removing_from_a_home_without_models_is_not_a_busy_error() {
+    let dir = tempfile::tempdir().expect("dir");
+    let home = UtterHome::at(dir.path().join("none"));
+    let e = entry("good", "x");
+    let r = remove(&home, &e);
+    assert!(
+        !matches!(r, Err(DownloadError::Busy)),
+        "a missing folder is not a running download: {r:?}"
+    );
+}
+
+#[test]
+fn a_record_with_another_hash_is_not_verified() {
+    let srv = server();
+    let (_d, home) = home();
+    let e = entry("good", leak(sha(BODY)));
+    fetch_from(&home, &e, &url(&srv, &e), |_| {}).expect("fetch");
+    let other = Entry {
+        sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        ..e
+    };
+    assert!(!is_verified(&home, &other));
 }

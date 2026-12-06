@@ -121,6 +121,12 @@ pub enum LogEvent {
     },
     /// utter left the `error` state.
     LeftError,
+    /// The chosen model will not be loaded (spec 17d, M5-b).
+    ModelRefused {
+        /// Why, as a fixed name from code: `not_listed`, `other_engine`, `missing` or
+        /// `not_verified`.
+        reason: &'static str,
+    },
     /// A recording could not be saved to history.
     HistoryWriteFailed {
         /// The transcription's ID.
@@ -181,6 +187,7 @@ impl LogEvent {
             LogEvent::SpawnFailed { .. } => "spawn_failed",
             LogEvent::EnteredError { .. } => "entered_error",
             LogEvent::LeftError => "left_error",
+            LogEvent::ModelRefused { .. } => "model_refused",
             LogEvent::HistoryWriteFailed { .. } => "history_write_failed",
             LogEvent::HistorySkipped { .. } => "history_skipped",
             LogEvent::ClientsLoaded { .. } => "clients_loaded",
@@ -253,7 +260,9 @@ impl LogEvent {
             ],
             LogEvent::ModelLoaded { load_ms } => vec![("load_ms", Value::Num(*load_ms))],
             LogEvent::SpawnFailed { kind } => vec![("kind", Value::Str(kind))],
-            LogEvent::EnteredError { reason } => vec![("reason", Value::Str(reason))],
+            LogEvent::EnteredError { reason } | LogEvent::ModelRefused { reason } => {
+                vec![("reason", Value::Str(reason))]
+            }
             LogEvent::LeftError | LogEvent::ConfigReloaded | LogEvent::SilenceTrimUnavailable => {
                 vec![]
             }

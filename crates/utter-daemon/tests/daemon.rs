@@ -1008,6 +1008,11 @@ async fn only_a_listed_verified_model_loads() {
             .is_some_and(|s| s.contains("not checked; run `utter models download ok`")),
         "{err}"
     );
+    assert_eq!(
+        log_count(&h.home, "\"reason\":\"not_verified\""),
+        1,
+        "the refusal is logged once"
+    );
     let (status, _) = transcribe(&h.home, &h.token, &wav(&[0; 16_000])).await;
     assert_eq!(status, 503, "an unverified file is never loaded");
     std::fs::remove_file(h.home.models_dir().join("ok.gguf")).expect("remove");
@@ -1051,7 +1056,7 @@ async fn a_model_not_tested_with_this_engine_is_refused() {
     assert!(
         err["detail"]
             .as_str()
-            .is_some_and(|s| s.contains("not tested with this version")),
+            .is_some_and(|s| s.contains("needs another version of utter")),
         "{err}"
     );
     d.handle.shutdown();
