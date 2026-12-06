@@ -12,7 +12,7 @@ use std::process::Command;
 use utter_engine::transcribe_cpp::TranscribeCpp;
 use utter_engine::{Engine, EngineError, JobOptions, LoadSpec};
 
-const SENTENCE: &str = "The quick brown fox jumps over the lazy dog near the river bank";
+const SENTENCE: &str = "The quick brown fox jumps over the lazy dog near the old stone bridge";
 
 fn models() -> PathBuf {
     let home = std::env::var_os("HOME").expect("HOME");
