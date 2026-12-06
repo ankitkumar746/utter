@@ -965,6 +965,9 @@ impl Owner {
         };
         let payload = &job.audio[job.pcm.clone()];
         let deadline = deadline_after(job.limit);
+        // The job's time is utter's own measure (sending, transcribing, answering), never
+        // the worker's claim, so a misbehaving worker cannot shorten later time limits.
+        let started = Instant::now();
         let pid = w.pid;
         let stdin = &mut w.stdin;
         let write = async {
@@ -1007,12 +1010,10 @@ impl Owner {
         match frame {
             None => Outcome::Crashed,
             Some(Ok(FromWorker::Done {
-                job_id,
-                transcript,
-                compute_ms,
+                job_id, transcript, ..
             })) if job_id == job.id => Outcome::Done {
                 transcript,
-                compute_ms,
+                compute_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             },
             Some(Ok(FromWorker::Failed {
                 job_id: Some(id),
