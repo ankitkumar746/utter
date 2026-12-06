@@ -1160,3 +1160,90 @@ async fn jobs_with_enough_speech_teach_the_speed() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+// ---------- POST /v1/warm and GET /v1/status ----------
+
+async fn warm(env: &Env, token: Option<&str>) -> Reply {
+    let auth = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
+    send_raw(
+        env,
+        &format!("POST /v1/warm HTTP/1.1\r\nHost: utter\r\n{auth}Content-Length: 0\r\n\r\n"),
+        b"",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warm_needs_a_token() {
+    let env = start("ok.gguf").await;
+    assert_error(&warm(&env, None).await, 401, "unauthorized");
+    assert_error(&warm(&env, Some("nope")).await, 401, "unauthorized");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warm_starts_loading_and_is_a_no_op_when_loaded() {
+    let env = start("slow-load-300.gguf").await;
+    let token = env.token.clone();
+    let r = warm(&env, Some(&token)).await;
+    assert_eq!(r.status, 202, "{r:?}");
+    assert_eq!(r.body["state"], "loading", "{r:?}");
+    wait_for("loaded", || env.app.supervisor.snapshot().loaded).await;
+    let r = warm(&env, Some(&token)).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    assert_eq!(r.body["state"], "ready", "{r:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warm_in_error_is_not_ready() {
+    let env = start("ok.gguf").await;
+    env.app.supervisor.set_model(None);
+    wait_for("error", || {
+        matches!(
+            env.app.supervisor.snapshot().state,
+            utter_daemon::health::State::Error(_)
+        )
+    })
+    .await;
+    let token = env.token.clone();
+    assert_error(&warm(&env, Some(&token)).await, 503, "not_ready");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warm_wrong_method_is_405() {
+    let env = start("ok.gguf").await;
+    assert_error(&get(&env, "/v1/warm", "").await, 405, "method_not_allowed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_needs_a_token() {
+    let env = start("ok.gguf").await;
+    assert_error(&get(&env, "/v1/status", "").await, 401, "unauthorized");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_shows_memory_speed_and_model() {
+    let env = start("ok.gguf").await;
+    transcribe(&env, &plain_wav()).await;
+    let auth = format!("Authorization: Bearer {}\r\n", env.token);
+    let r = get(&env, "/v1/status", &auth).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    let b = &r.body;
+    assert_eq!(b["state"], "ready", "{b}");
+    assert_eq!(b["version"], utter_core::FULL_VERSION);
+    assert_eq!(b["model"]["id"], "m-1", "{b}");
+    assert_eq!(b["model"]["loaded"], true, "{b}");
+    assert!(
+        b["memory"]["daemon_mb"].as_u64().is_some_and(|m| m > 0),
+        "{b}"
+    );
+    assert!(b["memory"]["worker_mb"].as_u64().is_some(), "{b}");
+    assert!(b["memory"]["worker_peak_mb"].as_u64().is_some(), "{b}");
+    assert_eq!(b["memory"]["target_mb"], 450, "{b}");
+    assert_eq!(b["memory"]["limit_mb"], 1536, "{b}");
+    assert!(b["memory"]["pressure"].is_string(), "{b}");
+    assert!(b["speed"]["ms_per_s"].as_u64().is_some(), "{b}");
+    assert_eq!(b["speed"]["samples"], 0, "{b}");
+    assert!(b["speed"]["self_test"].is_null(), "{b}");
+    assert_eq!(b["trim_silence"], true, "{b}");
+    assert_eq!(b["busy"], false, "{b}");
+}

@@ -263,14 +263,8 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
         logger: logger.clone(),
         speed: Arc::new(crate::speed::Active::default()),
     });
-    let memory = Arc::new(ArcSwap::from_pointee(crate::memory::Limits::default()));
     let (memory_stop, memory_stopped) = watch::channel(false);
-    tokio::spawn(watch_memory(
-        app.clone(),
-        memory.clone(),
-        opts.memory_poll,
-        memory_stopped,
-    ));
+    tokio::spawn(watch_memory(app.clone(), opts.memory_poll, memory_stopped));
     let listener = {
         // No worker may inherit the listener before its close-on-exec flag is set.
         let _no_spawn = spawn_lock
@@ -302,7 +296,6 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
         warm_pending: false,
         keep_warm,
         self_test_tried: Arc::new(Mutex::new(None)),
-        memory: memory.clone(),
     };
     let mut watcher = daemon
         .reload(Watcher::new(home.clone(), opts.settle), true)
@@ -506,8 +499,6 @@ struct Daemon {
     /// The build and model file the self-test last started for (running or done), so it
     /// runs once each; cleared by `utter reload`, or when it could not start.
     self_test_tried: Arc<Mutex<Option<String>>>,
-    /// The memory settings, read by the memory watch.
-    memory: Arc<ArcSwap<crate::memory::Limits>>,
 }
 
 impl Daemon {
@@ -535,6 +526,11 @@ impl Daemon {
         self.app.settings.store(Arc::new(ApiSettings {
             trim_silence: c.trim_silence,
             use_hints: c.use_hints,
+            memory: crate::memory::Limits {
+                target: u64::from(c.memory_target_mb) << 20,
+                limit: u64::from(c.memory_limit_mb) << 20,
+                unload_off: c.idle_unload_minutes == 0,
+            },
             keep_recordings: c.keep_recordings,
             job_floor: self.opts.job_floor,
             body_window: self.opts.body_window,
@@ -546,11 +542,7 @@ impl Daemon {
             .logger
             .set_limits(c.log_max_files, u64::from(c.log_max_size_mb) << 20);
         self.app.history.set_keep(c.keep_recordings);
-        self.memory.store(Arc::new(crate::memory::Limits {
-            target: u64::from(c.memory_target_mb) << 20,
-            limit: u64::from(c.memory_limit_mb) << 20,
-            unload_off: c.idle_unload_minutes == 0,
-        }));
+
         if previous.is_some() {
             self.app
                 .logger
@@ -715,12 +707,7 @@ impl Daemon {
 
 /// Checks memory every `poll` while a job runs (8 times as rarely otherwise) and acts
 /// on the policy in [`crate::memory`].
-async fn watch_memory(
-    app: Arc<App>,
-    limits: Arc<ArcSwap<crate::memory::Limits>>,
-    poll: Duration,
-    mut stop: watch::Receiver<bool>,
-) {
+async fn watch_memory(app: Arc<App>, poll: Duration, mut stop: watch::Receiver<bool>) {
     use crate::memory::{Act, Policy, Reading, footprint, pressure};
     let mut policy = Policy::default();
     loop {
@@ -733,7 +720,8 @@ async fn watch_memory(
             loaded,
         })
         .await;
-        for act in policy.step(&reading, &limits.load()) {
+        let limits = app.settings.load().memory;
+        for act in policy.step(&reading, &limits) {
             match act {
                 Act::EndWorker(pid) => app.supervisor.end_worker(pid),
                 Act::Unload => app.supervisor.request_unload(),

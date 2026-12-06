@@ -62,6 +62,8 @@ pub struct ApiSettings {
     pub trim_silence: bool,
     /// Whether apps' vocabulary hints reach the model.
     pub use_hints: bool,
+    /// The memory target, limit and unload setting.
+    pub memory: crate::memory::Limits,
     /// How many recordings are kept.
     pub keep_recordings: u8,
     /// The job limit's floor (30 s).
@@ -79,6 +81,7 @@ impl Default for ApiSettings {
         ApiSettings {
             trim_silence: true,
             use_hints: false,
+            memory: crate::memory::Limits::default(),
             keep_recordings: 3,
             job_floor: crate::limit::JOB_FLOOR,
             body_window: Duration::from_secs(30),
@@ -126,6 +129,10 @@ async fn route(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp {
         ("/v1/health", _) => method_not_allowed(app, "GET"),
         ("/v1/transcribe", &Method::POST) => transcribe(app, req, conn).await,
         ("/v1/transcribe", _) => method_not_allowed(app, "POST"),
+        ("/v1/warm", &Method::POST) => warm(app, &req),
+        ("/v1/warm", _) => method_not_allowed(app, "POST"),
+        ("/v1/status", &Method::GET) => status(app, &req),
+        ("/v1/status", _) => method_not_allowed(app, "GET"),
         _ => reject(app, 404, ErrorCode::NotFound, "no such endpoint"),
     }
 }
@@ -194,22 +201,106 @@ fn daemon_reason(daemon: &DaemonState) -> Option<String> {
         .then(|| "the model file is missing; run `utter models download`".into())
 }
 
+/// The client named by the request's token, if it is valid.
+fn authorize(app: &App, req: &Request<Incoming>) -> Option<ClientName> {
+    bearer(req).and_then(|t| app.tokens.load().verify(t))
+}
+
+/// The 401 answer.
+fn unauthorized(app: &App) -> Resp {
+    let mut r = reject(
+        app,
+        401,
+        ErrorCode::Unauthorized,
+        "a valid client token is required",
+    );
+    r.headers_mut().insert(
+        "www-authenticate",
+        hyper::header::HeaderValue::from_static("Bearer"),
+    );
+    r
+}
+
+/// `POST /v1/warm`: starts loading the model so the next transcription does not wait
+/// for it. 202 when a load was started (or is under way), 200 when already loaded.
+fn warm(app: &App, req: &Request<Incoming>) -> Resp {
+    if let Some(why) = daemon_reason(&app.state.load()) {
+        return reject(app, 503, ErrorCode::NotReady, &why);
+    }
+    if authorize(app, req).is_none() {
+        return unauthorized(app);
+    }
+    let snap = app.supervisor.snapshot();
+    match snap.state {
+        State::Error(reason) => return reject(app, 503, ErrorCode::NotReady, reason.detail()),
+        State::Loading => return respond(202, &json!({"state": "loading"})),
+        State::Ready if snap.loaded || snap.busy => {
+            return respond(200, &json!({"state": "ready"}));
+        }
+        State::Ready => {}
+    }
+    let supervisor = app.supervisor.clone();
+    tokio::spawn(async move {
+        let _ = supervisor.warm().await;
+    });
+    respond(202, &json!({"state": "loading"}))
+}
+
+/// `GET /v1/status`: live numbers for `utter status`.
+fn status(app: &App, req: &Request<Incoming>) -> Resp {
+    if authorize(app, req).is_none() {
+        return unauthorized(app);
+    }
+    let health = health(app);
+    let snap = app.supervisor.snapshot();
+    let settings = app.settings.load();
+    let mb = |b: u64| b >> 20;
+    let daemon = crate::memory::footprint(std::process::id());
+    let worker = snap.worker_pid.and_then(crate::memory::footprint);
+    let (_, record) = app.speed.current();
+    let ms_per_s = |rate: f64| (rate * 1000.0).round() as u64;
+    let model = health["models"]
+        .as_array()
+        .and_then(|m| m.first())
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mut out = json!({
+        "state": health["state"],
+        "version": utter_core::FULL_VERSION,
+        "model": model,
+        "busy": health["busy"],
+        "memory": {
+            "daemon_mb": daemon.map(|f| mb(f.now)),
+            "daemon_peak_mb": daemon.map(|f| mb(f.peak)),
+            "worker_mb": worker.map(|f| mb(f.now)),
+            "worker_peak_mb": worker.map(|f| mb(f.peak)),
+            "target_mb": mb(settings.memory.target),
+            "limit_mb": mb(settings.memory.limit),
+            "pressure": crate::memory::pressure().as_str(),
+        },
+        "speed": {
+            "ms_per_s": ms_per_s(record.speed()),
+            "samples": record.samples.len(),
+            "self_test": record.self_test.as_ref().map(|t| json!({
+                "ms_per_s": ms_per_s(t.long_rate),
+                "build": t.build,
+            })),
+        },
+        "trim_silence": settings.trim_silence,
+        "use_hints": settings.use_hints,
+    });
+    if let Some(detail) = health.get("detail") {
+        out["detail"] = detail.clone();
+    }
+    respond(200, &out)
+}
+
 async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp {
     if let Some(why) = daemon_reason(&app.state.load()) {
         return reject(app, 503, ErrorCode::NotReady, &why);
     }
-    let Some(client) = bearer(&req).and_then(|t| app.tokens.load().verify(t)) else {
-        let mut r = reject(
-            app,
-            401,
-            ErrorCode::Unauthorized,
-            "a valid client token is required",
-        );
-        r.headers_mut().insert(
-            "www-authenticate",
-            hyper::header::HeaderValue::from_static("Bearer"),
-        );
-        return r;
+    let Some(client) = authorize(app, &req) else {
+        return unauthorized(app);
     };
     let snap = app.supervisor.snapshot();
     match snap.state {
