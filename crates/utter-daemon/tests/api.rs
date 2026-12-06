@@ -91,6 +91,7 @@ async fn start_with(model: Option<&str>, settings: ApiSettings) -> Env {
         history,
         logger: logger.clone(),
         speed: Default::default(),
+        bad: Default::default(),
     });
     let sock = home.socket();
     let listener = server::bind(&sock).expect("bind");
@@ -1246,4 +1247,46 @@ async fn status_shows_memory_speed_and_model() {
     assert!(b["speed"]["self_test"].is_null(), "{b}");
     assert_eq!(b["trim_silence"], true, "{b}");
     assert_eq!(b["busy"], false, "{b}");
+}
+
+// ---------- recordings that keep failing (M4-c) ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recording_that_crashes_twice_is_refused_at_once() {
+    let env = start("ok.gguf").await;
+    let crash = command_wav(1, 0);
+    let first = transcribe(&env, &crash).await;
+    assert_eq!(first.status, 500, "{first:?}");
+    assert_eq!(transcribe(&env, &crash).await.status, 500);
+    let third = transcribe(&env, &crash).await;
+    assert_eq!(third.status, first.status, "{third:?}");
+    assert_eq!(third.body["error"], first.body["error"]);
+    // Had the third run, it would be the third crash in a row: the crash-loop error.
+    let other = transcribe(&env, &plain_wav()).await;
+    assert_eq!(
+        other.status, 200,
+        "not run again, and others are served: {other:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recording_that_times_out_twice_is_refused_with_the_timeout() {
+    let env = start_with(
+        Some("ok.gguf"),
+        ApiSettings {
+            limit_cap: Some(Duration::from_millis(300)),
+            ..test_settings()
+        },
+    )
+    .await;
+    let hang = command_wav(2, 0);
+    assert_eq!(transcribe(&env, &hang).await.status, 504);
+    assert_eq!(transcribe(&env, &hang).await.status, 504);
+    let started = Instant::now();
+    let third = transcribe(&env, &hang).await;
+    assert_error(&third, 504, "timeout");
+    assert!(
+        started.elapsed() < Duration::from_millis(250),
+        "answered at once"
+    );
 }

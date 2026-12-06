@@ -533,7 +533,7 @@ async fn end_worker_mid_job_fails_job_and_cools_down() {
     s.end_worker(pid);
     assert!(matches!(
         task.await.expect("join"),
-        Err(JobError::Failed(FailCause::Crashed))
+        Err(JobError::Failed(FailCause::MemoryLimit))
     ));
     assert_eq!(s.snapshot().state, State::Error(ErrorReason::MemoryLimit));
     assert!(!pid_alive(pid));
@@ -653,7 +653,7 @@ async fn spawn_failure_is_reported() {
     let s = Supervisor::new(cfg);
     assert!(matches!(
         s.transcribe(plain()).await,
-        Err(JobError::Failed(FailCause::Crashed))
+        Err(JobError::Failed(FailCause::LoadCrashed))
     ));
     let mut saw = false;
     while let Ok(e) = events.try_recv() {
@@ -688,7 +688,7 @@ async fn crash_during_load_then_next_works() {
     let (s, _) = start("crash-load.gguf");
     assert!(matches!(
         s.transcribe(plain()).await,
-        Err(JobError::Failed(FailCause::Crashed))
+        Err(JobError::Failed(FailCause::LoadCrashed))
     ));
     s.set_model(Some(spec("ok.gguf", "m-1")));
     s.transcribe(plain()).await.expect("job");

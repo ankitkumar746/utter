@@ -262,6 +262,7 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
         history,
         logger: logger.clone(),
         speed: Arc::new(crate::speed::Active::default()),
+        bad: crate::badjobs::BadJobs::default(),
     });
     let (memory_stop, memory_stopped) = watch::channel(false);
     tokio::spawn(watch_memory(app.clone(), opts.memory_poll, memory_stopped));

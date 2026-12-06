@@ -126,8 +126,15 @@ pub struct JobResult {
 /// Why a job failed inside utter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailCause {
-    /// The worker died.
+    /// The worker died while working on the job.
     Crashed,
+    /// The worker died, or could not be started, before the job began (while loading).
+    LoadCrashed,
+    /// The worker went over the memory limit while working on the job and was ended.
+    MemoryLimit,
+    /// The job was ended from outside: shutdown, a memory kill during the load, or the
+    /// supervisor stopping.
+    Aborted,
     /// The worker did not finish loading within the load limit.
     LoadTimeout,
     /// The worker sent something unexpected.
@@ -359,7 +366,7 @@ impl Supervisor {
         self.send(Request::Job { job, permit, reply })?;
         answer
             .await
-            .unwrap_or(Err(JobError::Failed(FailCause::Crashed)))
+            .unwrap_or(Err(JobError::Failed(FailCause::Aborted)))
     }
 
     /// Loads the model with no job (unload off, the self-test). State `loading` meanwhile,
@@ -370,7 +377,7 @@ impl Supervisor {
         self.send(Request::Warm { permit, reply })?;
         answer
             .await
-            .unwrap_or(Err(JobError::Failed(FailCause::Crashed)))
+            .unwrap_or(Err(JobError::Failed(FailCause::Aborted)))
     }
 
     /// Ends the worker to free its memory: now if idle, or right after the current job.
@@ -430,7 +437,7 @@ impl Supervisor {
         })?;
         answer
             .await
-            .unwrap_or(Err(JobError::Failed(FailCause::Crashed)))
+            .unwrap_or(Err(JobError::Failed(FailCause::Aborted)))
     }
 
     /// Enters `error` because the model gave wrong text in the self-test. Left by a model
@@ -492,7 +499,7 @@ impl Supervisor {
     fn send(&self, request: Request) -> Result<(), JobError> {
         self.requests
             .send(request)
-            .map_err(|_| JobError::Failed(FailCause::Crashed))
+            .map_err(|_| JobError::Failed(FailCause::Aborted))
     }
 }
 
@@ -809,7 +816,7 @@ impl Owner {
             return None;
         }
         let Some(model) = self.worker.as_ref().and_then(|w| w.loaded.clone()) else {
-            return Some(Err(JobError::Failed(FailCause::Crashed)));
+            return Some(Err(JobError::Failed(FailCause::LoadCrashed)));
         };
         Some(match self.exchange(job, reply).await {
             Outcome::Done {
@@ -850,9 +857,13 @@ impl Owner {
                 Err(JobError::Failed(FailCause::Protocol))
             }
             Outcome::Urgent(urgent) => {
+                let cause = match urgent {
+                    Urgent::EndWorker(_) => FailCause::MemoryLimit,
+                    Urgent::Abort(_) => FailCause::Aborted,
+                };
                 self.on_urgent(urgent).await;
                 self.kill_worker(ExitCause::Unloaded).await;
-                Err(JobError::Failed(FailCause::Crashed))
+                Err(JobError::Failed(cause))
             }
         })
     }
@@ -1018,7 +1029,7 @@ impl Owner {
             LoadStep::Died => {
                 self.reap_worker(ExitCause::Crashed).await;
                 self.count_crash();
-                Err(JobError::Failed(FailCause::Crashed))
+                Err(JobError::Failed(FailCause::LoadCrashed))
             }
             LoadStep::WrongVersion => {
                 self.kill_worker(ExitCause::Protocol).await;
@@ -1040,7 +1051,7 @@ impl Owner {
             LoadStep::Urgent(urgent) => {
                 self.on_urgent(urgent).await;
                 self.kill_worker(ExitCause::Unloaded).await;
-                Err(JobError::Failed(FailCause::Crashed))
+                Err(JobError::Failed(FailCause::Aborted))
             }
         }
     }
@@ -1085,7 +1096,7 @@ impl Owner {
             Err(e) => {
                 self.event(Event::SpawnFailed { kind: e.kind() });
                 self.count_crash();
-                return Err(JobError::Failed(FailCause::Crashed));
+                return Err(JobError::Failed(FailCause::LoadCrashed));
             }
         };
         let (frames_tx, frames) = mpsc::channel(4);

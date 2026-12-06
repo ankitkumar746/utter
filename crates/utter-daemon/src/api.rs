@@ -110,6 +110,8 @@ pub struct App {
     pub logger: Logger,
     /// The learned speed of the active model.
     pub speed: Arc<crate::speed::Active>,
+    /// Recordings that keep failing.
+    pub bad: crate::badjobs::BadJobs,
 }
 
 /// The request handler for the server.
@@ -424,13 +426,22 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
         id: id.clone(),
     };
     let started = Instant::now();
-    let result = tokio::select! {
-        result = app.supervisor.transcribe(job) => result,
+    let fingerprint = crate::badjobs::fingerprint(&audio[info.pcm.clone()]);
+    let result = if let Some(before) = app.bad.refuse(&fingerprint) {
+        // Failed twice already: answered at once with the error it got (M4-c).
+        Err(before)
+    } else {
+        tokio::select! {
+            result = app.supervisor.transcribe(job) => result,
         () = conn.hung_up() => {
-            // The client is gone; `gone` logs the cancellation when dropped.
-            return close_silently();
+                // The client is gone; `gone` logs the cancellation when dropped.
+                return close_silently();
+            }
         }
     };
+    if let Err(e) = &result {
+        app.bad.failed(fingerprint, e);
+    }
     gone.logger = None;
     let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     match result {
