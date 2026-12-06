@@ -1,6 +1,7 @@
 /target/
 *.wav
 !tests/golden/**/*.wav
+!crates/utter/assets/selftest/*.wav
 .DS_Store
 /spikes/**/target/
 /.superpowers/

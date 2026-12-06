@@ -985,6 +985,8 @@ name = "utter"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "serde_json",
+ "tempfile",
  "tokio",
  "utter-core",
  "utter-daemon",
