@@ -76,6 +76,8 @@ pub struct ApiSettings {
     pub load_estimate: Duration,
     /// Tests only: an upper bound on the job limit. `None` in production.
     pub limit_cap: Option<Duration>,
+    /// Whether utter shows a notification when it enters `error`.
+    pub notifications: bool,
 }
 
 impl Default for ApiSettings {
@@ -89,6 +91,7 @@ impl Default for ApiSettings {
             body_window: Duration::from_secs(30),
             load_estimate: crate::limit::DEFAULT_LOAD_ESTIMATE,
             limit_cap: None,
+            notifications: true,
         }
     }
 }

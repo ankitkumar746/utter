@@ -424,6 +424,17 @@ fn run_daemon() -> ExitCode {
         opts.selftest = Some(std::sync::Arc::new(self_test_clips()));
         match run(opts, ctl).await {
             Ok(()) => ExitCode::SUCCESS,
+            // Starting again would fail the same way: say so once, and exit 0 so launchd
+            // does not restart utter in a loop (its KeepAlive restarts failures only).
+            Err(e) if e.is_permanent() => {
+                eprintln!("utter: {e}");
+                let text = format!("utter could not start: {e}");
+                let _ = tokio::task::spawn_blocking(move || {
+                    utter_daemon::notify::Notifier::Osascript.show(&text, None);
+                })
+                .await;
+                ExitCode::SUCCESS
+            }
             Err(e) => {
                 eprintln!("utter: {e}");
                 ExitCode::from(1)

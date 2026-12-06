@@ -3,6 +3,7 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -113,6 +114,7 @@ fn options(home: &UtterHome) -> DaemonOptions {
     o.limit_cap = Some(Duration::from_secs(5));
     o.models = test_models();
     o.engine = ENGINE;
+    o.notifier = utter_daemon::notify::Notifier::Off;
     o
 }
 
@@ -1002,6 +1004,46 @@ async fn a_slow_self_test_is_not_saved_and_runs_again_later() {
         "ready",
         "slow is not an error"
     );
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+/// Entering `error` shows one notification (here: a broken settings file); staying in
+/// it, or the same problem again soon, shows none; `notifications = false` silences it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn entering_error_notifies_once() {
+    let h = new_home(GOOD, true);
+    let shown = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let mut o = options(&h.home);
+    o.notifier = utter_daemon::notify::Notifier::Custom({
+        let shown = shown.clone();
+        Arc::new(move |t: &str| shown.lock().expect("lock").push(t.to_owned()))
+    });
+    o.notify_every = Duration::from_millis(50);
+    let d = launch(o).await;
+    wait_state(&h.home, "ready").await;
+    std::fs::write(h.home.config_file(), "keep_recordings = 99\n").expect("bad");
+    wait_state(&h.home, "error").await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    std::fs::write(h.home.config_file(), GOOD).expect("good");
+    wait_state(&h.home, "ready").await;
+    std::fs::write(h.home.config_file(), "keep_recordings = 99\n").expect("bad again");
+    wait_state(&h.home, "error").await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let texts = shown.lock().expect("lock").clone();
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains("keep_recordings"), "{texts:?}");
+    std::fs::write(
+        h.home.config_file(),
+        format!("{GOOD}notifications = false\n"),
+    )
+    .expect("off");
+    wait_state(&h.home, "ready").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    std::fs::remove_file(h.home.models_dir().join("ok.gguf")).expect("model gone");
+    wait_state(&h.home, "error").await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(shown.lock().expect("lock").len(), 1, "the setting is off");
     d.handle.shutdown();
     let _ = d.task.await;
 }

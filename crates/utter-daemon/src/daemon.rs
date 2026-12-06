@@ -67,6 +67,10 @@ pub struct DaemonOptions {
     pub models: Vec<Entry>,
     /// This build's engine, checked against each model's tested engines.
     pub engine: &'static str,
+    /// How problems are shown to the person (macOS notifications).
+    pub notifier: crate::notify::Notifier,
+    /// How often the state is checked for notifications (1 s).
+    pub notify_every: Duration,
 }
 
 impl DaemonOptions {
@@ -90,6 +94,8 @@ impl DaemonOptions {
             self_test_retry: Duration::from_secs(15 * 60),
             models: utter_core::models::LIST.to_vec(),
             engine: utter_engine::ENGINE_VERSION,
+            notifier: crate::notify::Notifier::Osascript,
+            notify_every: Duration::from_secs(1),
         }
     }
 }
@@ -120,6 +126,39 @@ pub enum DaemonError {
         /// The cause.
         source: io::Error,
     },
+}
+
+impl DaemonError {
+    /// A failure that starting again cannot fix (the home, the socket path, another
+    /// daemon). Under launchd the daemon exits 0 after one notification for these, so
+    /// launchd does not start it again and again (I4).
+    pub fn is_permanent(&self) -> bool {
+        matches!(
+            self,
+            DaemonError::Home(_)
+                | DaemonError::AlreadyRunning { .. }
+                | DaemonError::SocketPathTooLong { .. }
+        )
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::*;
+
+    #[test]
+    fn only_failures_a_restart_cannot_fix_are_permanent() {
+        assert!(DaemonError::AlreadyRunning { pid: Some(1) }.is_permanent());
+        assert!(DaemonError::SocketPathTooLong { len: 200 }.is_permanent());
+        assert!(DaemonError::Home(HomeError::NoHome).is_permanent());
+        assert!(
+            !DaemonError::Io {
+                what: "x",
+                source: io::Error::other("disk"),
+            }
+            .is_permanent()
+        );
+    }
 }
 
 /// Receives reload and shutdown requests. Only the binaries connect these to signals.
@@ -306,6 +345,12 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
             }
         }
     });
+    tokio::spawn(watch_for_notifications(
+        app.clone(),
+        opts.notifier.clone(),
+        opts.notify_every,
+        spawn_lock.clone(),
+    ));
     let (memory_stop, memory_stopped) = watch::channel(false);
     tokio::spawn(watch_memory(app.clone(), opts.memory_poll, memory_stopped));
     let listener = {
@@ -663,6 +708,7 @@ impl Daemon {
             job_floor: self.opts.job_floor,
             body_window: self.opts.body_window,
             limit_cap: self.opts.limit_cap,
+            notifications: c.notifications,
             ..ApiSettings::default()
         }));
         self.app.logger.set_level(c.log_level);
@@ -982,6 +1028,35 @@ async fn run_self_test(
             retry_later(&tried, retry);
         }
         Err(_) => done("error", None),
+    }
+}
+
+/// Shows a notification when utter enters `error` (see [`crate::notify::Gate`]). Runs
+/// until the process ends; reads health only, so it never waits on a job.
+async fn watch_for_notifications(
+    app: Arc<App>,
+    notifier: crate::notify::Notifier,
+    every: Duration,
+    spawn_lock: Arc<Mutex<()>>,
+) {
+    if matches!(notifier, crate::notify::Notifier::Off) {
+        return;
+    }
+    let mut gate = crate::notify::Gate::new(crate::notify::QUIET_FOR);
+    loop {
+        tokio::time::sleep(every).await;
+        let health = crate::api::health(&app);
+        let enabled = app.settings.load().notifications;
+        let text = gate.observe(
+            health["state"].as_str().unwrap_or(""),
+            health["detail"].as_str(),
+            enabled,
+            std::time::Instant::now(),
+        );
+        if let Some(text) = text {
+            let (notifier, lock) = (notifier.clone(), spawn_lock.clone());
+            tokio::task::spawn_blocking(move || notifier.show(&text, Some(&lock)));
+        }
     }
 }
 

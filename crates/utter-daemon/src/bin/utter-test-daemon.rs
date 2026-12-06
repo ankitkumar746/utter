@@ -34,6 +34,7 @@ fn main() -> ExitCode {
         opts.poll = std::time::Duration::from_millis(200);
         opts.models = vec![test_entry("ok", Kind::Speech)];
         opts.engine = "test-engine";
+        opts.notifier = utter_daemon::notify::Notifier::Off;
         match run(opts, ctl).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
