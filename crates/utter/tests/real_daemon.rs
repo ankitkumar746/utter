@@ -239,6 +239,43 @@ fn real_daemon_self_tests_then_transcribes_with_trimming() {
     assert_eq!(reply["incomplete"], false);
     eprintln!("self-test {self_test_s:.1} s: {self_test}\nreply: {reply}");
 
+    // The same through the `utter` command, with its own `cli` client.
+    let cli = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_utter"))
+            .args(args)
+            .env("UTTER_HOME", home.root())
+            .output()
+            .expect("run utter");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (ok, out, err) = cli(&["clients", "add", "cli"]);
+    assert!(ok, "{err}");
+    assert!(!out.contains(&token), "no token printed");
+    let file = tmp.path().join("clip.wav");
+    std::fs::write(&file, &audio).expect("clip");
+    let until = Instant::now() + Duration::from_secs(10);
+    let text = loop {
+        // The daemon rereads the clients folder every 2 s.
+        let (ok, out, err) = cli(&["transcribe", file.to_str().expect("path")]);
+        if ok {
+            break out;
+        }
+        assert!(Instant::now() < until && err.contains("cli"), "{err}");
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    assert_eq!(words(&text), words(SENTENCE), "{text}");
+    let (ok, out, err) = cli(&["status"]);
+    assert!(ok, "{err}");
+    assert!(out.contains(": ready") && out.contains(MODEL), "{out}");
+    assert!(out.contains("graphics about"), "{out}");
+    let (ok, out, err) = cli(&["log", "--tail", "3"]);
+    assert!(ok && out.contains("transcribe_done"), "{out}{err}");
+    eprintln!("status:\n{}", cli(&["status"]).1);
+
     // About 4.7 minutes of the sentence with 1 s pauses, trimmed: the memory peak of a
     // near-maximum job with trimming on.
     let one: Vec<u8> = [&speech[pcm_at..], &[0u8; 32_000][..]].concat();
@@ -267,4 +304,9 @@ fn real_daemon_self_tests_then_transcribes_with_trimming() {
         peak < 450,
         "the worker's peak ({peak} MB) is over the 450 MB target"
     );
+
+    let (ok, _, err) = cli(&["clients", "revoke", "e2e"]);
+    assert!(ok, "revoke confirmed by the daemon: {err}");
+    let (status, _) = http(&sock, &transcribe_request(&token, &audio));
+    assert_eq!(status, 401, "the revoked token is refused");
 }
