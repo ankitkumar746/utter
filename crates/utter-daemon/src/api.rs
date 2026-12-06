@@ -25,7 +25,7 @@ use crate::limit::{estimate, job_limit};
 use crate::logger::Logger;
 use crate::pools::Pools;
 use crate::server::{Conn, Handler, close_silently};
-use crate::supervisor::{Job, JobError, NotReadyWhy, Supervisor, retry_after};
+use crate::supervisor::{FailCause, Job, JobError, NotReadyWhy, Supervisor, retry_after};
 
 /// Largest `options` part.
 pub const MAX_OPTIONS_BYTES: u64 = 65_536;
@@ -698,6 +698,12 @@ fn job_error(e: &JobError) -> (u16, ErrorCode, String, Option<u32>) {
             400,
             ErrorCode::BadOptions,
             "the options are too large".into(),
+            None,
+        ),
+        JobError::Failed(FailCause::Stopped) => (
+            500,
+            ErrorCode::Internal,
+            "the job was stopped from the command line".into(),
             None,
         ),
         JobError::Failed(_) => (

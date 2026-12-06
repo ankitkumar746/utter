@@ -26,7 +26,7 @@ use crate::pools::Pools;
 use crate::selftest::{Clips, Verdict};
 use crate::server::ServerOptions;
 use crate::supervisor::{
-    Event, ExitCause, JobError, NotReadyWhy, Supervisor, SupervisorConfig, WorkerSpawn,
+    Event, ExitCause, FailCause, JobError, NotReadyWhy, Supervisor, SupervisorConfig, WorkerSpawn,
 };
 
 /// How the daemon runs. Every time is a field so tests can shorten it.
@@ -127,6 +127,7 @@ pub enum DaemonError {
 pub struct Control {
     reload: mpsc::UnboundedReceiver<()>,
     shutdown: mpsc::UnboundedReceiver<()>,
+    stop_job: mpsc::UnboundedReceiver<()>,
 }
 
 /// Sends reload and shutdown requests to a running daemon.
@@ -134,6 +135,7 @@ pub struct Control {
 pub struct ControlHandle {
     reload: mpsc::UnboundedSender<()>,
     shutdown: mpsc::UnboundedSender<()>,
+    stop_job: mpsc::UnboundedSender<()>,
 }
 
 impl ControlHandle {
@@ -147,29 +149,49 @@ impl ControlHandle {
     pub fn shutdown(&self) {
         let _ = self.shutdown.send(());
     }
+
+    /// Stops the running job and the worker (`utter cancel`). Handled by its own task,
+    /// so it works while the main loop waits for a job (a model switch).
+    pub fn stop_job(&self) {
+        let _ = self.stop_job.send(());
+    }
 }
 
 /// A connected pair.
 pub fn control() -> (ControlHandle, Control) {
     let (reload_tx, reload) = mpsc::unbounded_channel();
     let (shutdown_tx, shutdown) = mpsc::unbounded_channel();
+    let (stop_job_tx, stop_job) = mpsc::unbounded_channel();
     (
         ControlHandle {
             reload: reload_tx,
             shutdown: shutdown_tx,
+            stop_job: stop_job_tx,
         },
-        Control { reload, shutdown },
+        Control {
+            reload,
+            shutdown,
+            stop_job,
+        },
     )
 }
 
-/// Connects SIGHUP to reload and SIGTERM and SIGINT to shutdown. Call before anything
-/// records the process ID, since SIGHUP's default action ends the process. Must run
+/// Connects SIGHUP to reload, SIGTERM and SIGINT to shutdown, and SIGUSR1 to stopping
+/// the running job (`utter cancel`, sent by launchd). Call before anything records the
+/// process ID, since SIGHUP's and SIGUSR1's default action ends the process. Must run
 /// inside the tokio runtime.
 pub fn wire_signals(handle: ControlHandle) -> io::Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut hup = signal(SignalKind::hangup())?;
     let mut term = signal(SignalKind::terminate())?;
     let mut int = signal(SignalKind::interrupt())?;
+    let mut usr1 = signal(SignalKind::user_defined1())?;
+    let stop_job = handle.clone();
+    tokio::spawn(async move {
+        while usr1.recv().await.is_some() {
+            stop_job.stop_job();
+        }
+    });
     let reload = handle.clone();
     tokio::spawn(async move {
         while hup.recv().await.is_some() {
@@ -273,6 +295,16 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
         bad: crate::badjobs::BadJobs::default(),
         draining: std::sync::atomic::AtomicBool::new(false),
         last_job: Mutex::new(None),
+    });
+    tokio::spawn({
+        let (supervisor, logger) = (supervisor.clone(), logger.clone());
+        let mut requests = control.stop_job;
+        async move {
+            while requests.recv().await.is_some() {
+                logger.log(LogLevel::Info, LogEvent::JobStopRequested);
+                supervisor.stop_job();
+            }
+        }
     });
     let (memory_stop, memory_stopped) = watch::channel(false);
     tokio::spawn(watch_memory(app.clone(), opts.memory_poll, memory_stopped));
@@ -917,14 +949,7 @@ async fn run_self_test(
                 slow: true,
             } => {
                 done("slow", Some(long_rate));
-                let key = lock(&tried).clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(retry).await;
-                    let mut tried = lock(&tried);
-                    if *tried == key {
-                        *tried = None;
-                    }
-                });
+                retry_later(&tried, retry);
             }
             Verdict::Passed { long_rate, .. } => {
                 let saved = app.speed.set_self_test(
@@ -950,8 +975,27 @@ async fn run_self_test(
         Err(JobError::Busy { .. } | JobError::NotReady(NotReadyWhy::Loading)) => {
             *lock(&tried) = None;
         }
+        // Stopped from the command line, which also freed the model's memory: not an
+        // error, and not again at once.
+        Err(JobError::Failed(FailCause::Stopped)) => {
+            done("stopped", None);
+            retry_later(&tried, retry);
+        }
         Err(_) => done("error", None),
     }
+}
+
+/// Lets the self-test run again after `retry`, unless another model or file took over.
+fn retry_later(tried: &Arc<Mutex<Option<String>>>, retry: Duration) {
+    let key = lock(tried).clone();
+    let tried = tried.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(retry).await;
+        let mut tried = lock(&tried);
+        if *tried == key {
+            *tried = None;
+        }
+    });
 }
 
 /// Writes the supervisor's events to the log, and loads the model again after a cancel
@@ -1020,6 +1064,7 @@ fn exit_name(cause: ExitCause) -> &'static str {
         ExitCause::LoadFailed => "load_failed",
         ExitCause::Protocol => "protocol",
         ExitCause::MemoryLimit => "memory_limit",
+        ExitCause::Stopped => "stopped",
     }
 }
 

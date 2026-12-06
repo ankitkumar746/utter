@@ -89,7 +89,7 @@ pub enum LogEvent {
     },
     /// The self-test finished.
     SelfTestDone {
-        /// "passed", "slow", "wrong_text", "error" or "bad_clip".
+        /// "passed", "slow", "wrong_text", "stopped", "error" or "bad_clip".
         result: &'static str,
         /// Milliseconds of compute per second of audio on the long run, when measured.
         ms_per_s: Option<u64>,
@@ -123,6 +123,8 @@ pub enum LogEvent {
     LeftError,
     /// The clients folder could not be read; the tokens already loaded stay in force.
     ClientsUnreadable,
+    /// `utter cancel` asked to stop the running job and the worker.
+    JobStopRequested,
     /// The chosen model will not be loaded (spec 17d, M5-b).
     ModelRefused {
         /// Why, as a fixed name from code: `not_listed`, `other_engine`, `missing` or
@@ -191,6 +193,7 @@ impl LogEvent {
             LogEvent::LeftError => "left_error",
             LogEvent::ModelRefused { .. } => "model_refused",
             LogEvent::ClientsUnreadable => "clients_unreadable",
+            LogEvent::JobStopRequested => "job_stop_requested",
             LogEvent::HistoryWriteFailed { .. } => "history_write_failed",
             LogEvent::HistorySkipped { .. } => "history_skipped",
             LogEvent::ClientsLoaded { .. } => "clients_loaded",
@@ -269,7 +272,8 @@ impl LogEvent {
             LogEvent::LeftError
             | LogEvent::ConfigReloaded
             | LogEvent::SilenceTrimUnavailable
-            | LogEvent::ClientsUnreadable => {
+            | LogEvent::ClientsUnreadable
+            | LogEvent::JobStopRequested => {
                 vec![]
             }
             LogEvent::HistoryWriteFailed { id, kind } => {

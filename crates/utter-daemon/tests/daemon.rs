@@ -503,6 +503,48 @@ fn real_sighup_and_sigterm() {
 }
 
 #[test]
+fn sigusr1_stops_the_running_job_and_utter_carries_on() {
+    let h = new_home(GOOD, true);
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_utter-test-daemon"))
+        .arg(h.home.root())
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn test daemon");
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    rt.block_on(async {
+        wait_until("socket", || h.home.socket().exists()).await;
+        wait_state(&h.home, "ready").await;
+        let job = tokio::spawn({
+            let home = h.home.clone();
+            let token = h.token.clone();
+            async move { transcribe(&home, &token, &command_wav(3, 1000)).await }
+        });
+        // The job sleeps 10 s in the fake engine; give it time to start.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let pid = rustix::process::Pid::from_raw(child.id() as i32).expect("pid");
+        let sent = Instant::now();
+        rustix::process::kill_process(pid, rustix::process::Signal::USR1).expect("usr1");
+        let (status, body) = job.await.expect("join");
+        assert!(sent.elapsed() < Duration::from_secs(3), "stopped at once");
+        assert_eq!(status, 500, "{body}");
+        assert_eq!(body["error"], "internal");
+        assert!(
+            body["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("stopped from the command line")),
+            "{body}"
+        );
+        assert_eq!(health(&h.home).await["state"], "ready");
+        let (status, _) = transcribe(&h.home, &h.token, &wav(&[0; 1600])).await;
+        assert_eq!(status, 200, "the next request works");
+        let log = std::fs::read_to_string(h.home.logs_dir().join("utter.log")).unwrap_or_default();
+        assert!(log.contains("\"job_stop_requested\""), "{log}");
+        rustix::process::kill_process(pid, rustix::process::Signal::TERM).expect("term");
+    });
+    assert!(child.wait().expect("wait").success());
+}
+
+#[test]
 fn curl_transcribes_through_fake_engine() {
     let h = new_home(GOOD, true);
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_utter-test-daemon"))
@@ -960,6 +1002,39 @@ async fn a_slow_self_test_is_not_saved_and_runs_again_later() {
         "ready",
         "slow is not an error"
     );
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+/// A self-test stopped from the command line is not an error and runs again later (not
+/// at once: the stop freed the model's memory on purpose).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_self_test_runs_again_later() {
+    let h = new_home(GOOD, true);
+    let mut o = options(&h.home);
+    o.selftest = Some(self_test_clips_with(10, 140, 1, 1));
+    o.self_test_retry = Duration::from_millis(1500);
+    let d = launch(o).await;
+    wait_state(&h.home, "loading").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    d.handle.stop_job();
+    let until = Instant::now() + Duration::from_secs(10);
+    while log_count(&h.home, "\"result\":\"stopped\"") < 1 {
+        assert!(Instant::now() < until, "no stopped self-test");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(health(&h.home).await["state"], "ready", "not an error");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        log_count(&h.home, "\"self_test_done\""),
+        1,
+        "not again at once"
+    );
+    let until = Instant::now() + Duration::from_secs(20);
+    while log_count(&h.home, "\"self_test_done\"") < 2 {
+        assert!(Instant::now() < until, "stopped self-test not retried");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     d.handle.shutdown();
     let _ = d.task.await;
 }
