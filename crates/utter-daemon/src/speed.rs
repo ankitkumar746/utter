@@ -206,8 +206,10 @@ mod tests {
     fn speed_is_clamped() {
         assert!((tested(0.0001).speed() - MIN_SPEED).abs() < 1e-9);
         assert!((tested(5.0).speed() - MAX_SPEED).abs() < 1e-9);
-        let mut r = SpeedRecord::default();
-        r.samples = vec![9.0; 10];
+        let mut r = SpeedRecord {
+            samples: vec![9.0; 10],
+            ..SpeedRecord::default()
+        };
         assert!((r.speed() - MAX_SPEED).abs() < 1e-9);
         r.samples = vec![0.0; 10];
         assert!((r.speed() - MIN_SPEED).abs() < 1e-9);

@@ -23,6 +23,8 @@ pub enum ErrorReason {
     Updated,
     /// The worker went over the hard memory limit.
     MemoryLimit,
+    /// The model gave wrong or empty text for utter's built-in clips.
+    SelfTestFailed,
 }
 
 impl ErrorReason {
@@ -45,6 +47,7 @@ impl ErrorReason {
             ErrorReason::MemoryLimit => {
                 "the speech worker went over its memory limit; utter will try again in a minute"
             }
+            ErrorReason::SelfTestFailed => "the model failed its self-test; run `utter doctor`",
         }
     }
 }

@@ -937,3 +937,41 @@ async fn retry_load_leaves_only_a_load_failure() {
     s.retry_load().await;
     assert_eq!(s.snapshot().state, State::Error(ErrorReason::NoModel));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn self_test_runs_its_jobs_while_loading_and_refuses_others() {
+    let (s, _) = start("ok.gguf");
+    let s = Arc::new(s);
+    let task = tokio::spawn({
+        let s = s.clone();
+        async move { s.self_test(vec![command(3, 30), plain()]).await }
+    });
+    wait_for("loading", || s.snapshot().state == State::Loading).await;
+    assert!(matches!(
+        s.transcribe(plain()).await,
+        Err(JobError::NotReady(NotReadyWhy::Loading))
+    ));
+    let results = task.await.expect("join").expect("self-test");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[1].transcript.raw, "fake transcript of 1000 ms");
+    assert!(results[0].compute_ms >= 300, "{}", results[0].compute_ms);
+    assert_eq!(s.snapshot().state, State::Ready);
+    assert!(s.snapshot().loaded);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn self_test_failure_is_reported_and_failed_self_test_is_an_error() {
+    let (s, _) = start("ok.gguf");
+    assert!(matches!(
+        s.self_test(vec![command(1, 0)]).await,
+        Err(JobError::Failed(FailCause::Crashed))
+    ));
+    assert_eq!(s.snapshot().state, State::Ready);
+    s.fail_self_test().await;
+    assert_eq!(
+        s.snapshot().state,
+        State::Error(ErrorReason::SelfTestFailed)
+    );
+    s.retry_load().await;
+    assert_eq!(s.snapshot().state, State::Ready, "utter reload tries again");
+}

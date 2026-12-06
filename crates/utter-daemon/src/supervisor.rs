@@ -275,6 +275,12 @@ enum Request {
     SetModel(Option<LoadSpec>, Option<oneshot::Sender<()>>),
     Reset(oneshot::Sender<()>),
     RetryLoad(oneshot::Sender<()>),
+    SelfTest {
+        jobs: Vec<Job>,
+        permit: OwnedSemaphorePermit,
+        reply: Reply<Vec<JobResult>>,
+    },
+    FailSelfTest(oneshot::Sender<()>),
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -408,6 +414,30 @@ impl Supervisor {
             .send(Request::SetModel(model, Some(ack)))
             .is_ok()
         {
+            let _ = done.await;
+        }
+    }
+
+    /// Runs the self-test's jobs one after another with the model loaded first, while
+    /// health says `loading` and other jobs are refused with `NotReady(Loading)`.
+    pub async fn self_test(&self, jobs: Vec<Job>) -> Result<Vec<JobResult>, JobError> {
+        let permit = self.admit()?;
+        let (reply, answer) = oneshot::channel();
+        self.send(Request::SelfTest {
+            jobs,
+            permit,
+            reply,
+        })?;
+        answer
+            .await
+            .unwrap_or(Err(JobError::Failed(FailCause::Crashed)))
+    }
+
+    /// Enters `error` because the model gave wrong text in the self-test. Left by a model
+    /// change or [`Supervisor::retry_load`].
+    pub async fn fail_self_test(&self) {
+        let (ack, done) = oneshot::channel();
+        if self.requests.send(Request::FailSelfTest(ack)).is_ok() {
             let _ = done.await;
         }
     }
@@ -684,7 +714,11 @@ impl Owner {
                     Some(_) => {
                         if matches!(
                             self.error,
-                            Some(ErrorReason::NoModel | ErrorReason::ModelLoadFailed)
+                            Some(
+                                ErrorReason::NoModel
+                                    | ErrorReason::ModelLoadFailed
+                                    | ErrorReason::SelfTestFailed
+                            )
                         ) {
                             self.leave_error();
                         }
@@ -694,8 +728,25 @@ impl Owner {
                     let _ = ack.send(());
                 }
             }
+            Request::SelfTest {
+                jobs,
+                permit,
+                reply,
+            } => {
+                let result = self.self_test(&jobs).await;
+                self.publish();
+                drop(permit);
+                let _ = reply.send(result);
+            }
+            Request::FailSelfTest(ack) => {
+                self.enter_error(ErrorReason::SelfTestFailed);
+                let _ = ack.send(());
+            }
             Request::RetryLoad(ack) => {
-                if self.error == Some(ErrorReason::ModelLoadFailed) {
+                if matches!(
+                    self.error,
+                    Some(ErrorReason::ModelLoadFailed | ErrorReason::SelfTestFailed)
+                ) {
                     self.leave_error();
                 }
                 let _ = ack.send(());
@@ -909,6 +960,35 @@ impl Owner {
         self.loading = false;
         self.publish();
         result
+    }
+
+    /// The self-test: each job in turn, state `loading` throughout.
+    async fn self_test(&mut self, jobs: &[Job]) -> Result<Vec<JobResult>, JobError> {
+        if let Some(reason) = self.error {
+            return Err(JobError::NotReady(NotReadyWhy::Error(reason)));
+        }
+        self.loading = true;
+        self.publish();
+        let mut results = Vec::with_capacity(jobs.len());
+        let mut outcome = Ok(());
+        for job in jobs {
+            // Nobody waits on this reply; keeping its receiver means "not cancelled".
+            let (mut reply, _keep) = oneshot::channel();
+            match self.serve(job, &mut reply).await {
+                Some(Ok(result)) => results.push(result),
+                Some(Err(e)) => {
+                    outcome = Err(e);
+                    break;
+                }
+                None => {
+                    outcome = Err(JobError::Failed(FailCause::Crashed));
+                    break;
+                }
+            }
+        }
+        self.loading = false;
+        self.publish();
+        outcome.map(|()| results)
     }
 
     /// Starts a worker if none runs, then loads the model. Returns the load time.

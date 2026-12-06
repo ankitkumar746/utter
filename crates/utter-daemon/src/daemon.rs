@@ -718,5 +718,6 @@ fn reason_name(reason: ErrorReason) -> &'static str {
         ErrorReason::CrashLoopStuck => "crash_loop_stuck",
         ErrorReason::Updated => "updated",
         ErrorReason::MemoryLimit => "memory_limit",
+        ErrorReason::SelfTestFailed => "self_test_failed",
     }
 }
