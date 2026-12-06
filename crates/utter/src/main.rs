@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 mod client;
 mod clients_cmd;
 mod cmd;
+mod log_cmd;
 mod models_cmd;
 mod running;
 
@@ -45,6 +46,18 @@ enum Cmd {
         #[arg(long)]
         no_keep: bool,
         /// Print the whole reply as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Shows utter's log (newest last).
+    Log {
+        /// How many lines to show.
+        #[arg(long, default_value_t = 20)]
+        tail: usize,
+        /// Keep showing new lines as they come (Ctrl-C to stop).
+        #[arg(short, long)]
+        follow: bool,
+        /// The raw JSON lines.
         #[arg(long)]
         json: bool,
     },
@@ -122,6 +135,9 @@ fn main() -> ExitCode {
         Some(Cmd::Worker) => run_worker(),
         Some(Cmd::Daemon) => run_daemon(),
         Some(Cmd::Models { cmd }) => run_models(cmd),
+        Some(Cmd::Log { tail, follow, json }) => {
+            run(|home, io| log_cmd::log(home, tail, follow, json, io, &|| false))
+        }
         Some(Cmd::Clients { cmd }) => run(|home, io| match cmd {
             ClientsCmd::Add { name } => clients_cmd::add(home, &name, io),
             ClientsCmd::List { json } => clients_cmd::list(home, io, json),
