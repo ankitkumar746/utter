@@ -241,6 +241,7 @@ fn warm(app: &App, req: &Request<Incoming>) -> Resp {
     match snap.state {
         State::Error(reason) => return reject(app, 503, ErrorCode::NotReady, reason.detail()),
         State::Loading => return respond(202, &json!({"state": "loading"})),
+        State::Ready if snap.warming => return respond(202, &json!({"state": "loading"})),
         State::Ready if snap.loaded || snap.busy => {
             return respond(200, &json!({"state": "ready"}));
         }
@@ -594,14 +595,12 @@ async fn drain(app: &App, req: Request<Incoming>) {
     let Some(len) = content_length(&req).filter(|n| *n > 0 && *n <= MAX_BODY_BYTES) else {
         return;
     };
-    if asks_first
-        || app
-            .draining
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-    {
+    if asks_first {
         return;
     }
+    let Some(_claim) = Claim::take(&app.draining) else {
+        return;
+    };
     let mut body = req.into_body();
     let mut read = 0u64;
     let window = tokio::time::sleep(DRAIN_WINDOW);
@@ -617,7 +616,38 @@ async fn drain(app: &App, req: Request<Incoming>) {
             () = &mut window => break,
         }
     }
-    app.draining.store(false, Ordering::Release);
+}
+
+/// Holds a one-at-a-time flag; dropping it (also when the drain is dropped part-way)
+/// frees it.
+struct Claim<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl<'a> Claim<'a> {
+    fn take(flag: &'a std::sync::atomic::AtomicBool) -> Option<Claim<'a>> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Claim(flag))
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod claim_tests {
+    use super::*;
+
+    #[test]
+    fn one_claim_at_a_time_and_dropping_frees_it() {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let first = Claim::take(&flag).expect("free");
+        assert!(Claim::take(&flag).is_none(), "one at a time");
+        drop(first);
+        assert!(Claim::take(&flag).is_some(), "freed when dropped");
+    }
 }
 
 const LOADING: &str = "utter is loading the model; try again shortly";

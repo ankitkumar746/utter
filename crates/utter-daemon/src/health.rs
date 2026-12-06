@@ -83,4 +83,7 @@ pub struct HealthSnapshot {
     pub info: Option<EngineInfo>,
     /// When the idle model will be unloaded, if a timer is running.
     pub unload_at: Option<Instant>,
+    /// The model is being loaded ahead of requests (`POST /v1/warm` or a re-warm). The
+    /// state stays `ready`; a job that arrives waits for it.
+    pub warming: bool,
 }

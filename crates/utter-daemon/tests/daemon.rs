@@ -899,3 +899,39 @@ async fn a_slow_self_test_is_not_saved_and_runs_again_later() {
     d.handle.shutdown();
     let _ = d.task.await;
 }
+
+/// A model that failed its self-test stays in `error` when only the silence detector
+/// changes (the self-test runs untrimmed, so its verdict stands); a replaced model file
+/// is tested again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_self_test_stays_until_the_model_file_changes() {
+    let h = new_home(GOOD, true);
+    let mut o = options(&h.home);
+    o.selftest = Some(self_test_clips(11));
+    let d = launch(o).await;
+    wait_state(&h.home, "error").await;
+    std::fs::write(
+        h.home.models_dir().join(utter_daemon::daemon::VAD_FILE),
+        b"vad",
+    )
+    .expect("vad");
+    let until = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < until {
+        assert_eq!(
+            health(&h.home).await["state"],
+            "error",
+            "a failed model must not be served"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(log_count(&h.home, "\"result\":\"wrong_text\""), 1);
+    std::fs::write(h.home.models_dir().join("ok.gguf"), b"a new model").expect("model");
+    let until = Instant::now() + Duration::from_secs(10);
+    while log_count(&h.home, "\"result\":\"wrong_text\"") < 2 {
+        assert!(Instant::now() < until, "a new model file is tested");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    wait_state(&h.home, "error").await;
+    d.handle.shutdown();
+    let _ = d.task.await;
+}

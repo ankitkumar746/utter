@@ -86,6 +86,7 @@ mod tests {
         ];
         let no = [
             JobError::Failed(FailCause::LoadCrashed),
+            JobError::Failed(FailCause::Killed),
             JobError::Failed(FailCause::Aborted),
             JobError::Failed(FailCause::LoadTimeout),
             JobError::Failed(FailCause::Protocol),

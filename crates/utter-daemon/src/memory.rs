@@ -13,6 +13,8 @@
 
 #![allow(unsafe_code)]
 
+use std::time::{Duration, Instant};
+
 use utter_core::logfile::LogEvent;
 
 /// macOS's memory pressure level.
@@ -147,7 +149,13 @@ pub struct Reading {
     pub worker: Option<(u32, Footprint)>,
     /// A model is loaded.
     pub loaded: bool,
+    /// When the reading was taken.
+    pub at: Instant,
 }
+
+/// After a warm that followed a critical-pressure unload, the next such unload brings no
+/// warm for this long: the model then waits for a request (M4-e, never a loop).
+pub const REWARM_GAP: Duration = Duration::from_secs(10 * 60);
 
 /// What the policy asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,8 +180,11 @@ pub struct Policy {
     noted: Option<u32>,
     /// The worker already asked to unload for critical pressure.
     unloading: Option<u32>,
-    /// Critical pressure unloaded the model while unloading was off.
+    /// Critical pressure unloaded the model while unloading was off; warm it once the
+    /// unload has happened and pressure is below critical.
     owe_warm: bool,
+    /// When the last such warm was asked for.
+    last_warm: Option<Instant>,
 }
 
 impl Policy {
@@ -184,15 +195,22 @@ impl Policy {
             acts.push(Act::Log(LogEvent::PressureChanged {
                 level: r.pressure.as_str(),
             }));
-            if self.last_pressure == Some(Pressure::Critical)
-                && r.pressure != Pressure::Unknown
-                && std::mem::take(&mut self.owe_warm)
-                && limits.unload_off
-                && !r.loaded
-            {
+            self.last_pressure = Some(r.pressure);
+        }
+        if !limits.unload_off {
+            self.owe_warm = false;
+        }
+        if self.owe_warm {
+            let other_loaded =
+                r.loaded && matches!(r.worker, Some((pid, _)) if Some(pid) != self.unloading);
+            if other_loaded {
+                // A request loaded the model again; nothing is owed.
+                self.owe_warm = false;
+            } else if !r.loaded && matches!(r.pressure, Pressure::Normal | Pressure::Warning) {
+                self.owe_warm = false;
+                self.last_warm = Some(r.at);
                 acts.push(Act::Warm);
             }
-            self.last_pressure = Some(r.pressure);
         }
         if let Some((pid, fp)) = r.worker {
             if fp.now > limits.limit {
@@ -208,7 +226,10 @@ impl Policy {
             }
             if r.pressure == Pressure::Critical && r.loaded && self.unloading != Some(pid) {
                 self.unloading = Some(pid);
-                self.owe_warm = limits.unload_off;
+                self.owe_warm = limits.unload_off
+                    && self
+                        .last_warm
+                        .is_none_or(|t| r.at.saturating_duration_since(t) >= REWARM_GAP);
                 acts.push(Act::Unload);
             }
         }
@@ -243,7 +264,25 @@ mod tests {
                 )
             }),
             loaded,
+            at: base(),
         }
+    }
+
+    fn base() -> Instant {
+        static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        *BASE.get_or_init(Instant::now)
+    }
+
+    fn later(mut r: Reading, minutes: u64) -> Reading {
+        r.at = base() + Duration::from_secs(minutes * 60);
+        r
+    }
+
+    fn with_pid(mut r: Reading, pid: u32) -> Reading {
+        if let Some((p, _)) = r.worker.as_mut() {
+            *p = pid;
+        }
+        r
     }
 
     fn actions(acts: &[Act]) -> Vec<&Act> {
@@ -340,6 +379,68 @@ mod tests {
             actions(&p.step(&reading(Pressure::Warning, None, false), &l)).is_empty(),
             "no reload loop: only after an unload of ours"
         );
+    }
+
+    /// A warmed model that brings critical pressure back is unloaded again but not
+    /// warmed again within [`REWARM_GAP`]: never a load-unload loop.
+    #[test]
+    fn rewarms_at_most_once_per_gap() {
+        let mut p = Policy::default();
+        let l = limits(true);
+        let cycle = |p: &mut Policy, pid: u32, minutes: u64| {
+            let mut acts = Vec::new();
+            for r in [
+                with_pid(reading(Pressure::Warning, Some(200), true), pid),
+                with_pid(reading(Pressure::Critical, Some(200), true), pid),
+                reading(Pressure::Critical, None, false),
+                reading(Pressure::Warning, None, false),
+            ] {
+                acts.extend(p.step(&later(r, minutes), &l));
+            }
+            acts.retain(|a| !matches!(a, Act::Log(_)));
+            acts
+        };
+        assert_eq!(cycle(&mut p, 1, 0), vec![Act::Unload, Act::Warm]);
+        assert_eq!(
+            cycle(&mut p, 2, 1),
+            vec![Act::Unload],
+            "no second warm soon"
+        );
+        assert_eq!(cycle(&mut p, 3, 11), vec![Act::Unload, Act::Warm]);
+    }
+
+    /// The unload waited for a job and pressure eased meanwhile: the warm comes once the
+    /// model is actually unloaded. Also across an unknown reading.
+    #[test]
+    fn warm_waits_for_the_unload_that_waited_for_a_job() {
+        let mut p = Policy::default();
+        let l = limits(true);
+        assert_eq!(
+            actions(&p.step(&reading(Pressure::Critical, Some(200), true), &l)),
+            vec![&Act::Unload]
+        );
+        assert!(actions(&p.step(&reading(Pressure::Unknown, Some(200), true), &l)).is_empty());
+        assert!(actions(&p.step(&reading(Pressure::Normal, Some(200), true), &l)).is_empty());
+        assert_eq!(
+            actions(&p.step(&reading(Pressure::Normal, None, false), &l)),
+            vec![&Act::Warm]
+        );
+        assert!(actions(&p.step(&reading(Pressure::Normal, None, false), &l)).is_empty());
+    }
+
+    /// A request loaded the model before the warm was due: nothing more to do.
+    #[test]
+    fn a_request_that_reloads_pays_the_warm() {
+        let mut p = Policy::default();
+        let l = limits(true);
+        p.step(&reading(Pressure::Critical, Some(200), true), &l);
+        p.step(&reading(Pressure::Critical, None, false), &l);
+        let reloaded = with_pid(reading(Pressure::Critical, Some(200), true), 77);
+        assert_eq!(actions(&p.step(&reloaded, &l)), vec![&Act::Unload]);
+        p.step(&reading(Pressure::Critical, None, false), &l);
+        let again = with_pid(reading(Pressure::Warning, Some(200), true), 78);
+        assert!(actions(&p.step(&again, &l)).is_empty(), "already loaded");
+        assert!(actions(&p.step(&reading(Pressure::Warning, None, false), &l)).is_empty());
     }
 
     #[test]

@@ -188,6 +188,10 @@ token, no body. `202 {"state": "loading"}` when a load was started (or is alread
 way), `200 {"state": "ready"}` when the model is already loaded, 503 `not_ready` in
 `error`. It returns at once; it never waits for the load.
 
+While a warm-up loads, health stays `ready` (`loaded: false`). A transcription sent
+meanwhile waits for the load and is then served; a second one sent at the same time
+gets 429 `busy`, as usual.
+
 ## Live numbers: `GET /v1/status`
 
 Needs a token. Gives what `utter status` shows: state, model, memory (utter's and the

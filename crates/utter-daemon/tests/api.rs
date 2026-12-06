@@ -385,8 +385,7 @@ async fn health_fast_in_every_state() {
         best_of(&env, 20).await < Duration::from_millis(100),
         "ready"
     );
-    let sup = env.app.supervisor.clone();
-    tokio::spawn(async move { sup.warm().await });
+    start_self_test(&env);
     wait_for("loading", || {
         env.app.supervisor.snapshot().state == utter_daemon::health::State::Loading
     })
@@ -716,13 +715,41 @@ async fn starting_and_loading_503() {
         model_missing: false,
         home_unsafe: false,
     }));
-    let sup = env.app.supervisor.clone();
-    tokio::spawn(async move { sup.warm().await });
+    start_self_test(&env);
     wait_for("loading", || {
         env.app.supervisor.snapshot().state == utter_daemon::health::State::Loading
     })
     .await;
     assert_error(&transcribe(&env, &plain_wav()).await, 503, "not_ready");
+}
+
+/// A request sent while `POST /v1/warm`'s load runs waits for it and is served; health
+/// stays `ready` meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_during_a_warm_up_is_served() {
+    let env = start("slow-load-800.gguf").await;
+    let sup = env.app.supervisor.clone();
+    tokio::spawn(async move { sup.warm().await });
+    wait_for("warming", || env.app.supervisor.snapshot().warming).await;
+    assert_eq!(health(&env).await.body["state"], "ready");
+    let r = transcribe(&env, &plain_wav()).await;
+    assert_eq!(r.status, 200, "{r:?}");
+}
+
+/// Starts the self-test (state `loading` while the slow model loads).
+fn start_self_test(env: &Env) {
+    use utter_daemon::selftest::{Clip, Clips, jobs};
+    let clip = Clip {
+        wav: plain_wav().into(),
+        text: "x".into(),
+    };
+    let jobs = jobs(&Clips {
+        short: clip.clone(),
+        long: clip,
+    })
+    .expect("jobs");
+    let sup = env.app.supervisor.clone();
+    tokio::spawn(async move { sup.self_test(jobs).await });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

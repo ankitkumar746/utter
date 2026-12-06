@@ -145,21 +145,33 @@ async fn on_demand_load_is_ready_busy_not_loading() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn warm_shows_loading_and_jobs_get_not_ready() {
+async fn warm_keeps_ready_and_one_job_waits_for_it() {
     let (s, _) = start("slow-load-800.gguf");
     let s = Arc::new(s);
     let warm = tokio::spawn({
         let s = s.clone();
         async move { s.warm().await }
     });
-    wait_for("loading", || s.snapshot().state == State::Loading).await;
-    assert!(matches!(
-        s.transcribe(plain()).await,
-        Err(JobError::NotReady(NotReadyWhy::Loading))
-    ));
+    wait_for("warming", || s.snapshot().warming).await;
+    let snap = s.snapshot();
+    assert_eq!(snap.state, State::Ready, "a warm-up is not `loading`");
+    assert!(!snap.busy, "a warm-up is not busy");
+    let first = tokio::spawn({
+        let s = s.clone();
+        async move { s.transcribe(plain()).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        matches!(s.transcribe(plain()).await, Err(JobError::Busy { .. })),
+        "only one job waits; no queue"
+    );
+    let done = first
+        .await
+        .expect("join")
+        .expect("job waited for the warm-up");
+    assert!(done.load_ms.is_none(), "the warm-up did the load");
     warm.await.expect("join").expect("warm");
-    assert!(s.snapshot().loaded);
-    assert!(s.transcribe(plain()).await.expect("job").load_ms.is_none());
+    assert!(!s.snapshot().warming);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -193,9 +205,39 @@ async fn kill_9_mid_job_then_next_job_works() {
     kill_9(s.snapshot().worker_pid.expect("pid"));
     assert!(matches!(
         first.await.expect("join"),
-        Err(JobError::Failed(FailCause::Crashed))
+        Err(JobError::Failed(FailCause::Killed))
     ));
     s.transcribe(plain()).await.expect("next job");
+}
+
+/// A SIGKILL utter did not send (macOS ending the worker for memory) is not a crash:
+/// three in a row start no cool-down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outside_kills_are_not_crashes() {
+    let (s, _) = start("ok.gguf");
+    let s = Arc::new(s);
+    for _ in 0..3 {
+        let job = tokio::spawn({
+            let s = s.clone();
+            async move { s.transcribe(command(3, 300)).await }
+        });
+        wait_for("worker running a job", || {
+            s.snapshot().busy && s.snapshot().loaded
+        })
+        .await;
+        kill_9(s.snapshot().worker_pid.expect("pid"));
+        assert!(matches!(
+            job.await.expect("join"),
+            Err(JobError::Failed(FailCause::Killed))
+        ));
+    }
+    for _ in 0..3 {
+        s.transcribe(plain()).await.expect("load");
+        kill_9(s.snapshot().worker_pid.expect("pid"));
+        wait_for("not loaded", || s.snapshot().worker_pid.is_none()).await;
+    }
+    assert_eq!(s.snapshot().state, State::Ready);
+    s.transcribe(plain()).await.expect("no cool-down");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -807,6 +849,14 @@ async fn helper_process_dies_with_worker_on_timeout() {
     let mut hang = command(2, 0);
     hang.limit = Duration::from_millis(300);
     assert!(matches!(s.transcribe(hang).await, Err(JobError::Timeout)));
+    assert_gone(helper).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn helper_process_dies_with_worker_on_idle_death() {
+    let (s, _) = start("ok.gguf");
+    let helper = start_helper(&s).await;
+    kill_9(s.snapshot().worker_pid.expect("pid"));
     assert_gone(helper).await;
 }
 

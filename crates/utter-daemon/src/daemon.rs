@@ -586,6 +586,10 @@ impl Daemon {
         let vad_path = vad_sig.is_some().then_some(vad);
         let now = (wanted.clone(), sig, vad_sig);
         let changed = self.model_seen.as_ref() != Some(&now);
+        let model_changed = self
+            .model_seen
+            .as_ref()
+            .is_none_or(|(w, s, _)| (w, s) != (&now.0, &now.1));
         if changed {
             self.model_seen = Some(now);
             let file = wanted
@@ -605,6 +609,15 @@ impl Daemon {
                 _ => None,
             };
             self.app.supervisor.change_model(spec).await;
+            if model_changed {
+                // A new model file is tested afresh, even if the old one failed.
+                *lock(&self.self_test_tried) = None;
+                if self.app.supervisor.snapshot().state
+                    == crate::health::State::Error(crate::health::ErrorReason::SelfTestFailed)
+                {
+                    self.app.supervisor.retry_load().await;
+                }
+            }
         }
         let unload_off = self
             .applied
@@ -725,6 +738,7 @@ async fn watch_memory(app: Arc<App>, poll: Duration, mut stop: watch::Receiver<b
             pressure: pressure(),
             worker: pid.and_then(|p| footprint(p).map(|f| (p, f))),
             loaded,
+            at: std::time::Instant::now(),
         })
         .await;
         let limits = app.settings.load().memory;
@@ -747,7 +761,7 @@ async fn watch_memory(app: Arc<App>, poll: Duration, mut stop: watch::Receiver<b
                 }
             }
         }
-        let wait = if snap.busy || snap.state == crate::health::State::Loading {
+        let wait = if snap.busy || snap.warming || snap.state == crate::health::State::Loading {
             poll
         } else {
             poll * 8
