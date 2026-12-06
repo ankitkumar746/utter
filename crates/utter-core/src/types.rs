@@ -90,6 +90,13 @@ pub struct Transcript {
     pub lang: String,
     /// Whether the vocabulary hints were applied.
     pub hints_used: bool,
+    /// How much speech the silence detector kept, in ms; `None` when silence was not
+    /// trimmed (switched off, or the detector is missing or failed).
+    #[serde(default)]
+    pub speech_ms: Option<u64>,
+    /// The engine stopped early and `raw` is only the part it got.
+    #[serde(default)]
+    pub incomplete: bool,
 }
 
 impl fmt::Debug for Transcript {
@@ -101,6 +108,8 @@ impl fmt::Debug for Transcript {
                 &format_args!("[{} chars]", self.lang.chars().count()),
             )
             .field("hints_used", &self.hints_used)
+            .field("speech_ms", &self.speech_ms)
+            .field("incomplete", &self.incomplete)
             .finish()
     }
 }
@@ -267,6 +276,7 @@ mod tests {
             raw: "my secret dictation".into(),
             lang: "en".into(),
             hints_used: true,
+            ..Default::default()
         };
         let j = JobOptions {
             lang: None,
@@ -292,6 +302,7 @@ mod tests {
             raw: String::new(),
             lang: "secretlang".into(),
             hints_used: false,
+            ..Default::default()
         };
         let e = EngineInfo {
             model_id: "m".parse().expect("m"),

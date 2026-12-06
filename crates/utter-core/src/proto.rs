@@ -404,6 +404,7 @@ mod tests {
                 raw: "hello".into(),
                 lang: "en".into(),
                 hints_used: false,
+                ..Default::default()
             },
             compute_ms: 12,
         };

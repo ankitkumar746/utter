@@ -120,6 +120,7 @@ fn text(raw: String) -> Transcript {
         raw,
         lang: "en".into(),
         hints_used: false,
+        ..Default::default()
     }
 }
 

@@ -216,6 +216,7 @@ mod tests {
                 raw: format!("{} samples", samples.len()),
                 lang: "en".into(),
                 hints_used: false,
+                ..Default::default()
             })
         }
         fn unload(&mut self) {
