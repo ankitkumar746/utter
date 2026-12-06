@@ -223,8 +223,10 @@ pub fn with_model(text: &str, id: &ModelId) -> Result<String, SetError> {
         }
         None => lines.insert(0, setting),
     }
-    let mut out = lines.join("\n");
-    out.push('\n');
+    // Keep the file's line endings (`str::lines` drops a `\r` before each `\n`).
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out = lines.join(eol);
+    out.push_str(eol);
     let after = parse_config(&out)?;
     let expected = Config {
         model: Some(id.clone()),
@@ -413,6 +415,15 @@ mod tests {
         assert_eq!(
             out,
             "# my settings\nkeep_recordings = 5\nmodel = \"new-1\" # was\n# model = \"x\"\nlog_level = \"debug\"\n"
+        );
+        assert_eq!(
+            with_model(
+                "# a\r\nmodel = \"old\"\r\nkeep_recordings = 2\r\n",
+                &id("m")
+            )
+            .expect("crlf"),
+            "# a\r\nmodel = \"m\"\r\nkeep_recordings = 2\r\n",
+            "Windows line endings are kept"
         );
         for quoted in [
             "\"model\" = \"old\"\n",

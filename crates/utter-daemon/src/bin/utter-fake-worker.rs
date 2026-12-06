@@ -183,6 +183,8 @@ mod tests {
             model_id: "m".parse().expect("m"),
             model_path: format!("/models/{file}").into(),
             vad_path: None,
+            model_check: None,
+            vad_check: None,
         }
     }
 

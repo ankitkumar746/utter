@@ -43,6 +43,8 @@ fn spec(vad: Option<PathBuf>) -> LoadSpec {
         model_id: "parakeet-unified-en-0.6b-Q8_0".parse().expect("id"),
         model_path: path,
         vad_path: vad,
+        model_check: None,
+        vad_check: None,
     }
 }
 
@@ -266,4 +268,40 @@ fn very_short_and_noise_clips_do_not_break_the_engine() {
         .transcribe(&speak(SENTENCE), &opts(false))
         .expect("after");
     assert!(wer(SENTENCE, &t.raw) <= 0.15, "{:?}", t.raw);
+}
+
+/// The engine reads the very file utter checked, through its open descriptor.
+#[test]
+#[ignore = "needs the installed model; run with `just test-model`"]
+fn a_checked_model_loads_from_the_open_file() {
+    use std::os::unix::fs::MetadataExt;
+    let mut s = spec(vad_path());
+    let check = |p: &std::path::Path| {
+        let m = std::fs::metadata(p).expect("meta");
+        utter_core::verified::FileCheck {
+            size: m.size(),
+            mtime: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+            ino: m.ino(),
+        }
+    };
+    s.model_check = Some(check(&s.model_path));
+    s.vad_check = s.vad_path.as_deref().map(check);
+    let mut engine = TranscribeCpp::new();
+    load(&mut engine, &s);
+    let t = engine
+        .transcribe(&speak(SENTENCE), &opts(true))
+        .expect("transcribe");
+    let e = wer(SENTENCE, &t.raw);
+    assert!(e <= 0.15, "WER {e:.2} for {:?}", t.raw);
+
+    let mut wrong = s.clone();
+    wrong.model_check = wrong.model_check.map(|c| utter_core::verified::FileCheck {
+        size: c.size + 1,
+        ..c
+    });
+    assert!(
+        engine.load(&wrong).is_err(),
+        "a file that no longer matches is refused"
+    );
 }

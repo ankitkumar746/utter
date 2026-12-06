@@ -229,6 +229,8 @@ mod tests {
             model_id: "m".parse().expect("m"),
             model_path: "/m.gguf".into(),
             vad_path: None,
+            model_check: None,
+            vad_check: None,
         }
     }
 

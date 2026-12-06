@@ -36,6 +36,8 @@ fn spec(file: &str) -> LoadSpec {
         model_id: "m-1".parse().expect("id"),
         model_path: format!("/models/{file}").into(),
         vad_path: file.contains("with-vad").then(|| "/models/vad.bin".into()),
+        model_check: None,
+        vad_check: None,
     }
 }
 

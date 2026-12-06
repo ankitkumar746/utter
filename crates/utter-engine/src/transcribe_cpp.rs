@@ -11,6 +11,7 @@ use transcribe_cpp::{
 
 use crate::prep::{pick_language, reply_language, trim};
 use crate::{Engine, EngineError, EngineInfo, JobOptions, LoadSpec, Transcript, WorkerText};
+use utter_core::verified::FileCheck;
 
 /// Samples per millisecond at 16 kHz.
 const PER_MS: usize = 16;
@@ -70,8 +71,21 @@ fn text(e: &transcribe_cpp::Error) -> WorkerText {
 impl Engine for TranscribeCpp {
     fn load(&mut self, spec: &LoadSpec) -> Result<EngineInfo, EngineError> {
         self.loaded = None;
+        // With a check, the file must match what utter verified just before the load and
+        // again just after it (M5 review). The engine cannot read an already-open file
+        // (`/dev/fd/<n>` fails: it opens the file more than once and the opens would share
+        // one position), so a same-user program could still swap the file within the
+        // load itself; that program can already do anything as the user (spec 13).
+        let checked = |path: &std::path::Path, check: &Option<FileCheck>| match check {
+            Some(check) => utter_core::verified::open_checked(path, check)
+                .map(Some)
+                .map_err(|e| EngineError::Load(WorkerText::new(e.to_string()))),
+            None => Ok(None),
+        };
+        let _model_file = checked(&spec.model_path, &spec.model_check)?;
         let model = Model::load_with(&spec.model_path, &ModelOptions::default())
             .map_err(|e| EngineError::Load(text(&e)))?;
+        checked(&spec.model_path, &spec.model_check)?;
         let caps = model
             .capabilities()
             .map_err(|e| EngineError::Load(text(&e)))?;
@@ -81,7 +95,13 @@ impl Engine for TranscribeCpp {
         let vad = spec
             .vad_path
             .as_ref()
+            .filter(|path| checked(path, &spec.vad_check).is_ok())
             .and_then(|path| Model::load(path).ok())
+            .filter(|_| {
+                spec.vad_path
+                    .as_ref()
+                    .is_some_and(|path| checked(path, &spec.vad_check).is_ok())
+            })
             .and_then(|vad| vad.vad_session().ok());
         let vocabulary = model.supports(Feature::Vocabulary);
         let info = EngineInfo {

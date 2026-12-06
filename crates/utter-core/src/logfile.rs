@@ -121,6 +121,8 @@ pub enum LogEvent {
     },
     /// utter left the `error` state.
     LeftError,
+    /// The clients folder could not be read; the tokens already loaded stay in force.
+    ClientsUnreadable,
     /// The chosen model will not be loaded (spec 17d, M5-b).
     ModelRefused {
         /// Why, as a fixed name from code: `not_listed`, `other_engine`, `missing` or
@@ -188,6 +190,7 @@ impl LogEvent {
             LogEvent::EnteredError { .. } => "entered_error",
             LogEvent::LeftError => "left_error",
             LogEvent::ModelRefused { .. } => "model_refused",
+            LogEvent::ClientsUnreadable => "clients_unreadable",
             LogEvent::HistoryWriteFailed { .. } => "history_write_failed",
             LogEvent::HistorySkipped { .. } => "history_skipped",
             LogEvent::ClientsLoaded { .. } => "clients_loaded",
@@ -263,7 +266,10 @@ impl LogEvent {
             LogEvent::EnteredError { reason } | LogEvent::ModelRefused { reason } => {
                 vec![("reason", Value::Str(reason))]
             }
-            LogEvent::LeftError | LogEvent::ConfigReloaded | LogEvent::SilenceTrimUnavailable => {
+            LogEvent::LeftError
+            | LogEvent::ConfigReloaded
+            | LogEvent::SilenceTrimUnavailable
+            | LogEvent::ClientsUnreadable => {
                 vec![]
             }
             LogEvent::HistoryWriteFailed { id, kind } => {

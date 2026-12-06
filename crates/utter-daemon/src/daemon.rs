@@ -16,6 +16,7 @@ use utter_core::models::{Entry, Kind};
 use utter_core::paths::{HomeError, UtterHome};
 use utter_core::proto::LoadSpec;
 use utter_core::types::ModelId;
+use utter_core::verified::FileCheck;
 
 use crate::api::{ApiSettings, App, DaemonState, Phase};
 use crate::health::ErrorReason;
@@ -379,6 +380,9 @@ struct Files {
     vad_path: Option<std::path::PathBuf>,
     /// Its signature (`None` when not verified).
     vad_sig: Signature,
+    /// The verified signatures the engine checks the files against when it opens them.
+    model_check: Option<FileCheck>,
+    vad_check: Option<FileCheck>,
     /// Why the chosen model cannot load: a fixed name for the log, and health's
     /// `detail`.
     problem: Option<(&'static str, String)>,
@@ -391,14 +395,20 @@ fn check_files(home: &UtterHome, list: &[Entry], engine: &str, wanted: Option<&M
     let vad = list
         .iter()
         .find(|e| e.kind == Kind::SilenceDetector)
-        .filter(|e| e.engines.contains(&engine) && download::is_verified(home, e))
-        .map(|e| home.models_dir().join(e.file));
-    let vad_sig = vad.as_deref().and_then(signature);
+        .filter(|e| e.engines.contains(&engine))
+        .and_then(|e| Some((home.models_dir().join(e.file), download::record(home, e)?)));
+    let vad_sig = vad.as_ref().and_then(|(path, _)| signature(path));
+    let (vad_path, vad_check) = match vad {
+        Some((path, record)) if vad_sig.is_some() => (Some(path), Some(FileCheck::of(&record))),
+        _ => (None, None),
+    };
     let mut files = Files {
         path: None,
         sig: None,
-        vad_path: vad.filter(|_| vad_sig.is_some()),
+        vad_path,
         vad_sig,
+        model_check: None,
+        vad_check,
         problem: None,
     };
     let Some(id) = wanted else { return files };
@@ -427,16 +437,17 @@ fn check_files(home: &UtterHome, list: &[Entry], engine: &str, wanted: Option<&M
         ));
         return files;
     }
-    if !download::is_verified(home, entry) {
+    let Some(record) = download::record(home, entry) else {
         files.problem = Some((
             "not_verified",
             format!("the model file was changed or not checked; run `utter models download {id}`"),
         ));
         return files;
-    }
+    };
     files.sig = signature(&path);
     if files.sig.is_some() {
         files.path = Some(path);
+        files.model_check = Some(FileCheck::of(&record));
     }
     files
 }
@@ -663,6 +674,8 @@ impl Daemon {
             sig,
             vad_path,
             vad_sig,
+            model_check,
+            vad_check,
             problem,
         } = files;
         let unusable = problem.is_some();
@@ -697,6 +710,8 @@ impl Daemon {
                     model_id,
                     model_path,
                     vad_path,
+                    model_check,
+                    vad_check,
                 }),
                 _ => None,
             };
@@ -803,12 +818,10 @@ impl Daemon {
                 self.app.tokens.store(Arc::new(table));
             }
             // The old tokens stay: an empty table would lock every client out.
-            Some(Err(_)) => self.app.logger.log(
-                LogLevel::Warn,
-                LogEvent::ConnectionRefused {
-                    reason: "clients_unreadable",
-                },
-            ),
+            Some(Err(_)) => self
+                .app
+                .logger
+                .log(LogLevel::Warn, LogEvent::ClientsUnreadable),
             None => {}
         }
         self.set_state(|s| s.home_unsafe = !home_ok);

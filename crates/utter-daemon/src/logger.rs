@@ -80,6 +80,8 @@ fn throttle_key(event: &LogEvent) -> Option<&'static str> {
     match event {
         LogEvent::ConnectionRefused { .. } => Some("connection_refused"),
         LogEvent::SilenceTrimUnavailable => Some("silence_trim_unavailable"),
+        // Checked every 2 s while the folder stays unreadable.
+        LogEvent::ClientsUnreadable => Some("clients_unreadable"),
         LogEvent::RequestRejected {
             code: ErrorCode::Unauthorized,
             ..
@@ -197,6 +199,7 @@ mod tests {
         for _ in 0..5 {
             log.log(LogLevel::Warn, refused());
             log.log(LogLevel::Warn, unauthorized());
+            log.log(LogLevel::Warn, LogEvent::ClientsUnreadable);
         }
         log.log(
             LogLevel::Info,
@@ -215,6 +218,11 @@ mod tests {
         log.flush();
         let text = read(dir.path());
         assert_eq!(text.matches("connection_refused").count(), 1, "{text}");
+        assert_eq!(
+            text.matches("\"event\":\"clients_unreadable\"").count(),
+            1,
+            "its own event and throttle: {text}"
+        );
         assert_eq!(text.matches("\"status\":401").count(), 1, "{text}");
         assert_eq!(
             text.matches("\"status\":429").count(),

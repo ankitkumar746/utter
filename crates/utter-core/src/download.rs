@@ -284,11 +284,15 @@ fn curl_args(url: &str, part: &Path, size: u64) -> Vec<std::ffi::OsString> {
         "1024",
         "--speed-time",
         "60",
-        "--max-filesize",
+        "--max-time",
     ]
     .into_iter()
     .map(Into::into)
     .collect();
+    // An hour, plus a second per 200 kB: a server trickling just above the speed floor
+    // cannot hold the download (and its lock) for days.
+    args.push((3600 + size / 200_000).to_string().into());
+    args.push("--max-filesize".into());
     args.push(size.to_string().into());
     args.push("--output".into());
     args.push(part.into());
@@ -337,12 +341,7 @@ fn run_curl(
             use io::Read;
             let _ = (&mut err).take(2048).read_to_string(&mut message);
         }
-        let message = message
-            .trim()
-            .trim_start_matches("curl: ")
-            .chars()
-            .filter(|c| !c.is_control())
-            .collect::<String>();
+        let message = clean_message(&message);
         return Err(DownloadError::Fetch(if message.is_empty() {
             format!("curl ended with {status}")
         } else {
@@ -351,6 +350,20 @@ fn run_curl(
     }
     progress(part.metadata().map_or(0, |m| m.len()));
     Ok(())
+}
+
+/// curl's message for people: without curl's prefix, control characters (terminal
+/// escapes) or Unicode direction overrides, which could disguise the text.
+fn clean_message(message: &str) -> String {
+    message
+        .trim()
+        .trim_start_matches("curl: ")
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect()
 }
 
 /// Deletes a file when dropped, unless kept.
@@ -390,9 +403,25 @@ mod tests {
         assert_eq!(after("--max-filesize"), "731");
         assert_eq!(after("--output"), "/m/.f.1.part");
         assert!(args.contains(&"--globoff") && args.contains(&"--fail"));
+        assert_eq!(after("--max-time"), "3600", "an hour at least");
+        let big = curl_args("https://h/x", Path::new("/p"), 731_357_568);
+        let big: Vec<&str> = big.iter().map(|a| a.to_str().expect("utf8")).collect();
+        let at = big
+            .iter()
+            .position(|a| *a == "--max-time")
+            .expect("max-time");
+        assert_eq!(big[at + 1], "7256", "plus a second per 200 kB");
         assert_eq!(
             &args[args.len() - 2..],
             &["--", "https://huggingface.co/r/m/resolve/c/f"]
+        );
+    }
+
+    #[test]
+    fn curl_messages_lose_control_and_direction_characters() {
+        assert_eq!(
+            clean_message("curl: (6) bad\u{1b}[31m host\u{202e}gnp.exe\n"),
+            "(6) bad[31m hostgnp.exe"
         );
     }
 
