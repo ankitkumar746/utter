@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::Value;
 use utter_core::paths::UtterHome;
 
-use crate::cmd::{CmdError, Out};
+use crate::cmd::{CmdError, Out, printable};
 
 /// How far back each file is read for `--tail` (lines are short; this holds thousands).
 const TAIL_BYTES: u64 = 4 << 20;
@@ -52,12 +52,21 @@ fn last_lines(path: &Path) -> Vec<String> {
     lines
 }
 
+/// Appends what `file` has past `pos` to `partial` and moves `pos` along.
+fn read_new(file: &mut std::fs::File, pos: &mut u64, partial: &mut String) {
+    let mut bytes = Vec::new();
+    if file.seek(SeekFrom::Start(*pos)).is_ok() && file.read_to_end(&mut bytes).is_ok() {
+        *pos += bytes.len() as u64;
+        partial.push_str(&String::from_utf8_lossy(&bytes));
+    }
+}
+
 /// One line for people: time, level, event, then the other fields as `key=value`.
 fn pretty(line: &str) -> Option<String> {
     let Value::Object(map) = serde_json::from_str::<Value>(line).ok()? else {
         return None;
     };
-    let field = |k: &str| map.get(k).and_then(Value::as_str).unwrap_or("?").to_owned();
+    let field = |k: &str| printable(map.get(k).and_then(Value::as_str).unwrap_or("?"));
     let mut out = format!(
         "{} {:<5} {}",
         field("ts").replace('T', " "),
@@ -68,9 +77,10 @@ fn pretty(line: &str) -> Option<String> {
         if matches!(k.as_str(), "ts" | "level" | "event") {
             continue;
         }
+        let k = printable(k);
         match v {
-            Value::String(s) => out.push_str(&format!(" {k}={s}")),
-            other => out.push_str(&format!(" {k}={other}")),
+            Value::String(s) => out.push_str(&format!(" {k}={}", printable(s))),
+            other => out.push_str(&format!(" {k}={}", printable(&other.to_string()))),
         }
     }
     Some(out)
@@ -79,7 +89,7 @@ fn pretty(line: &str) -> Option<String> {
 fn show(line: &str, json: bool, io: &mut Out<'_>) -> Result<(), CmdError> {
     if json {
         if serde_json::from_str::<Value>(line).is_ok_and(|v| v.is_object()) {
-            writeln!(io.out, "{line}")?;
+            writeln!(io.out, "{}", printable(line))?;
         }
     } else if let Some(p) = pretty(line) {
         writeln!(io.out, "{p}")?;
@@ -129,38 +139,37 @@ pub fn log(
         return Ok(());
     }
     io.out.flush()?;
-    // Follow from the current end; start over when the file is replaced (rotation).
-    let mut at = open(&path)
-        .and_then(|f| f.metadata())
-        .map(|m| (m.ino(), m.len()))
-        .ok();
+    // Follow from the current end. The open file is read to its end before switching to
+    // a new `utter.log` (rotation), so lines written just before a rotation are shown.
+    let mut current = open(&path).ok().and_then(|f| {
+        let m = f.metadata().ok()?;
+        Some((f, m.ino(), m.len()))
+    });
     let mut partial = String::new();
     while !stop() {
         std::thread::sleep(FOLLOW_EVERY);
-        let Ok(mut file) = open(&path) else { continue };
-        let Ok(meta) = file.metadata() else { continue };
-        let from = match at {
-            Some((ino, len)) if ino == meta.ino() && meta.len() >= len => len,
-            _ => {
-                partial.clear();
-                0
-            }
-        };
-        if meta.len() == from {
-            at = Some((meta.ino(), from));
-            continue;
+        if let Some((file, _, pos)) = current.as_mut() {
+            read_new(file, pos, &mut partial);
         }
-        let mut bytes = Vec::new();
-        if file.seek(SeekFrom::Start(from)).is_err()
-            || file
-                .take(meta.len() - from)
-                .read_to_end(&mut bytes)
-                .is_err()
+        if let Ok(file) = open(&path)
+            && let Ok(meta) = file.metadata()
         {
-            continue;
+            match current.as_mut() {
+                Some((_, ino, pos)) if *ino == meta.ino() => {
+                    if meta.len() < *pos {
+                        *pos = 0; // emptied in place
+                    }
+                }
+                _ => {
+                    if !partial.is_empty() {
+                        partial.push('\n'); // the old file's unfinished last line
+                    }
+                    let mut new = (file, meta.ino(), 0);
+                    read_new(&mut new.0, &mut new.2, &mut partial);
+                    current = Some(new);
+                }
+            }
         }
-        at = Some((meta.ino(), from + bytes.len() as u64));
-        partial.push_str(&String::from_utf8_lossy(&bytes));
         while let Some(end) = partial.find('\n') {
             let line: String = partial.drain(..=end).collect();
             show(line.trim_end(), json, io)?;
@@ -225,6 +234,23 @@ mod tests {
     }
 
     #[test]
+    fn log_lines_cannot_drive_the_terminal() {
+        let (_d, home) = home();
+        std::fs::write(
+            log_file(&home, 0),
+            "{\"ts\":\"t\",\"level\":\"info\",\"event\":\"e\\u001b[2J\",\"k\\u202e\":\"v\u{9b}\"}\n",
+        )
+        .expect("log");
+        let out = run(|io| log(&home, 5, false, false, io, &|| true));
+        assert!(
+            !out.contains('\u{1b}') && !out.contains('\u{202e}') && !out.contains('\u{9b}'),
+            "{out:?}"
+        );
+        let raw = run(|io| log(&home, 5, false, true, io, &|| true));
+        assert!(!raw.contains('\u{9b}'), "{raw:?}");
+    }
+
+    #[test]
     fn follow_prints_new_lines_and_survives_rotation() {
         let (_d, home) = home();
         let path = log_file(&home, 0);
@@ -239,8 +265,8 @@ mod tests {
                 .append(true)
                 .open(log_file(&writer_home, 0))
                 .expect("append");
+            // A line, then at once a rotation: the line is in the old file only.
             f.write_all(line(2).as_bytes()).expect("write");
-            std::thread::sleep(Duration::from_millis(400));
             std::fs::rename(log_file(&writer_home, 0), log_file(&writer_home, 1)).expect("rotate");
             std::fs::write(log_file(&writer_home, 0), line(3)).expect("new file");
         });

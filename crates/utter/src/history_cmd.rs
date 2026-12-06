@@ -7,21 +7,10 @@ use serde_json::Value;
 use utter_core::paths::UtterHome;
 use utter_daemon::history;
 
-use crate::cmd::{CmdError, Out};
+use crate::cmd::{CmdError, Out, printable};
 
 /// The longest text shown per entry in `list`.
 const SHOWN_CHARS: usize = 70;
-
-/// Text safe for a terminal: control characters and direction overrides dropped.
-fn printable(text: &str) -> String {
-    text.chars()
-        .map(|c| if c == '\n' || c == '\t' { ' ' } else { c })
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
-        .collect()
-}
 
 /// `utter history list [--json]`, oldest first.
 pub fn list(home: &UtterHome, io: &mut Out<'_>, json: bool) -> Result<(), CmdError> {
@@ -34,7 +23,7 @@ pub fn list(home: &UtterHome, io: &mut Out<'_>, json: bool) -> Result<(), CmdErr
         let Ok(bytes) = utter_core::statefile::read_capped(&path, 1 << 20) else {
             continue;
         };
-        let Ok(mut v) = serde_json::from_slice::<Value>(&bytes) else {
+        let Ok(mut v @ Value::Object(_)) = serde_json::from_slice::<Value>(&bytes) else {
             continue;
         };
         let wav = dir.join(format!("{id}.wav"));

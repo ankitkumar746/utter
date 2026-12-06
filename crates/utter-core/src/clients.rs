@@ -157,11 +157,18 @@ impl ClientStore {
     /// Replaces a client's token and returns the new one. The old token stops working
     /// once the daemon reloads its clients.
     pub fn rotate(&self, name: &ClientName) -> Result<Token, ClientError> {
+        self.rotate_taking(name).map(|(token, _)| token)
+    }
+
+    /// Like [`ClientStore::rotate`], also returning the token it replaced (read under
+    /// the same lock, so it is the one that stops working), if it was readable.
+    pub fn rotate_taking(&self, name: &ClientName) -> Result<(Token, Option<Token>), ClientError> {
         let _changing = self.lock_for_change()?;
         let path = self.path_of(name);
         if !path.exists() {
             return Err(ClientError::NotFound(name.clone()));
         }
+        let old = read_token_file(&path).ok().map(Token);
         let token = Token::generate()?;
         let tmp = self.write_temp(name, &token)?;
         std::fs::rename(&tmp.0, &path).map_err(|source| ClientError::Io {
@@ -169,15 +176,22 @@ impl ClientStore {
             source,
         })?;
         tmp.keep();
-        Ok(token)
+        Ok((token, old))
     }
 
     /// Deletes a client's token.
     pub fn revoke(&self, name: &ClientName) -> Result<(), ClientError> {
+        self.revoke_taking(name).map(|_| ())
+    }
+
+    /// Like [`ClientStore::revoke`], also returning the deleted token (read under the
+    /// same lock), if it was readable.
+    pub fn revoke_taking(&self, name: &ClientName) -> Result<Option<Token>, ClientError> {
         let _changing = self.lock_for_change()?;
         let path = self.path_of(name);
+        let old = read_token_file(&path).ok().map(Token);
         match std::fs::remove_file(&path) {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(old),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 Err(ClientError::NotFound(name.clone()))
             }
@@ -585,6 +599,16 @@ mod tests {
         assert_eq!(table.verify(t.as_str()), None);
         assert_eq!(table.skipped().len(), 1);
         assert_eq!(table.skipped()[0].0, path);
+    }
+
+    #[test]
+    fn revoke_and_rotate_give_back_the_token_they_replaced() {
+        let (_d, _home, store) = store();
+        let first = store.add(&name("app")).expect("add");
+        let (second, old) = store.rotate_taking(&name("app")).expect("rotate");
+        assert_eq!(old.expect("old").as_str(), first.as_str());
+        let gone = store.revoke_taking(&name("app")).expect("revoke");
+        assert_eq!(gone.expect("old").as_str(), second.as_str());
     }
 
     #[test]

@@ -11,6 +11,7 @@ mod config_cmd;
 mod history_cmd;
 mod log_cmd;
 mod models_cmd;
+mod peer;
 mod running;
 
 #[derive(Debug, Parser)]
@@ -267,6 +268,8 @@ fn run(
 fn finish(result: Result<(), cmd::CmdError>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
+        // The reader went away (`utter log | head`): nothing more to say.
+        Err(cmd::CmdError(message)) if message == cmd::BROKEN_PIPE => ExitCode::SUCCESS,
         Err(cmd::CmdError(message)) => {
             eprintln!("utter: {message}");
             ExitCode::from(1)

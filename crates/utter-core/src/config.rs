@@ -344,6 +344,11 @@ impl Config {
 /// but `key` would change.
 pub fn with_setting(text: &str, key: &'static str, value: &str) -> Result<String, SetError> {
     parse_config(text)?;
+    // A byte order mark stays in front; the lines are edited without it.
+    let (bom, text) = match text.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", text),
+    };
     let setting = format!("{key} = {value}");
     let quoted = [key.to_owned(), format!("\"{key}\""), format!("'{key}'")];
     let is_key = |line: &str| {
@@ -371,9 +376,10 @@ pub fn with_setting(text: &str, key: &'static str, value: &str) -> Result<String
     }
     // Keep the file's line endings (`str::lines` drops a `\r` before each `\n`).
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut out = lines.join(eol);
+    let mut out = bom.to_owned();
+    out.push_str(&lines.join(eol));
     out.push_str(eol);
-    parse_config(&out)?;
+    parse_config(&out).map_err(SetError::WouldBreak)?;
     let table = |t: &str| {
         t.parse::<toml::Table>()
             .map_err(|_| SetError::NotOnlyThis(key))
@@ -383,7 +389,7 @@ pub fn with_setting(text: &str, key: &'static str, value: &str) -> Result<String
         .remove(key)
         .ok_or(SetError::NotOnlyThis(key))?;
     expected.insert(key.to_owned(), new_value);
-    if table(&out)? != expected {
+    if table(out.trim_start_matches('\u{feff}'))? != expected {
         return Err(SetError::NotOnlyThis(key));
     }
     Ok(out)
@@ -437,6 +443,9 @@ pub enum SetError {
     /// The file as it is now is not valid settings.
     #[error("{}", .0.detail())]
     Invalid(#[from] ConfigError),
+    /// The file is fine, but the new value would break a rule (the problem names it).
+    #[error("{}", .0.detail())]
+    WouldBreak(ConfigError),
     /// Reading or writing failed.
     #[error("{0}")]
     Io(#[from] io::Error),
@@ -620,11 +629,32 @@ mod tests {
             "{e}"
         );
         let e = with_setting("", "memory_target_mb", "2000").expect_err("pair");
-        assert!(e.to_string().contains("memory_target_mb"), "{e}");
+        assert!(
+            matches!(&e, SetError::WouldBreak(p) if p.key.as_deref() == Some("memory_limit_mb")),
+            "the new value breaks a rule, the file was fine: {e:?}"
+        );
         assert!(matches!(
             with_setting("[t]\nx = 1\n", "trim_silence", "false"),
             Err(SetError::Invalid(_))
         ));
+        assert!(matches!(
+            with_setting(text, "keep_recordings", "11"),
+            Err(SetError::WouldBreak(_))
+        ));
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_kept_in_front() {
+        let text = "\u{feff}keep_recordings = 5\n";
+        assert_eq!(parse_config(text).expect("valid").keep_recordings, 5);
+        assert_eq!(
+            with_setting(text, "keep_recordings", "2").expect("edit"),
+            "\u{feff}keep_recordings = 2\n"
+        );
+        assert_eq!(
+            with_setting(text, "trim_silence", "false").expect("add"),
+            "\u{feff}trim_silence = false\nkeep_recordings = 5\n"
+        );
     }
 
     #[test]

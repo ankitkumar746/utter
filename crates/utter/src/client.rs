@@ -32,11 +32,16 @@ pub enum ClientError {
     #[error("utter is not running; start it with `utter start`")]
     NotRunning,
     /// No reply in time.
-    #[error("utter did not answer in time")]
+    #[error("utter did not answer in time; see `utter log` for what it is doing")]
     TimedOut,
     /// The reply could not be read.
-    #[error("utter's reply could not be read: {0}")]
+    #[error("utter's reply could not be read ({0}); try again, and see `utter log` if it repeats")]
     BadReply(&'static str),
+    /// The socket belongs to another user: nothing is sent to it.
+    #[error(
+        "{0} is not utter's: it belongs to another user, so nothing was sent; run `utter doctor`"
+    )]
+    NotOurs(String),
     /// Other I/O failures.
     #[error("{0}")]
     Io(#[from] io::Error),
@@ -112,6 +117,11 @@ impl Client {
             io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => ClientError::NotRunning,
             _ => ClientError::Io(e),
         })?;
+        // The token and audio go only to a process of this user (as the daemon checks
+        // its callers): a socket swapped in by someone else gets nothing.
+        if !crate::peer::is_me(&stream) {
+            return Err(ClientError::NotOurs(self.socket.display().to_string()));
+        }
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(QUICK.max(timeout)))?;
         let mut head = format!("{method} {path} HTTP/1.1\r\nHost: utter\r\nConnection: close\r\n");
@@ -154,6 +164,11 @@ impl Client {
 
 /// Parses a whole HTTP/1.1 reply (the server closes after it).
 fn parse(raw: &[u8]) -> Result<Reply, ClientError> {
+    if raw.is_empty() {
+        return Err(ClientError::BadReply(
+            "utter closed the connection without a reply",
+        ));
+    }
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -312,6 +327,24 @@ pub mod tests {
         });
         let c = Client::with_token(f.socket.clone(), None);
         assert_eq!(c.get("/x", QUICK).expect("reply").body["a"], 1);
+    }
+
+    #[test]
+    fn an_empty_reply_says_what_to_do() {
+        let f = fake_utter(|_| String::new());
+        let c = Client::with_token(f.socket.clone(), None);
+        let e = c.get("/v1/health", QUICK).expect_err("empty");
+        assert!(
+            e.to_string().contains("without a reply") && e.to_string().contains("utter log"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn our_own_socket_passes_the_owner_check() {
+        let f = fake_utter(|_| json_reply(200, &serde_json::json!({})));
+        let s = UnixStream::connect(&f.socket).expect("connect");
+        assert!(crate::peer::is_me(&s));
     }
 
     #[test]
