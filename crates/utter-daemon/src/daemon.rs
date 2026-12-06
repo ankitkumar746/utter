@@ -133,12 +133,13 @@ impl DaemonError {
     /// daemon). Under launchd the daemon exits 0 after one notification for these, so
     /// launchd does not start it again and again (I4).
     pub fn is_permanent(&self) -> bool {
-        matches!(
-            self,
+        match self {
+            DaemonError::Home(HomeError::Io { .. }) => false,
             DaemonError::Home(_)
-                | DaemonError::AlreadyRunning { .. }
-                | DaemonError::SocketPathTooLong { .. }
-        )
+            | DaemonError::AlreadyRunning { .. }
+            | DaemonError::SocketPathTooLong { .. } => true,
+            DaemonError::Io { .. } => false,
+        }
     }
 }
 
@@ -151,6 +152,14 @@ mod error_tests {
         assert!(DaemonError::AlreadyRunning { pid: Some(1) }.is_permanent());
         assert!(DaemonError::SocketPathTooLong { len: 200 }.is_permanent());
         assert!(DaemonError::Home(HomeError::NoHome).is_permanent());
+        assert!(
+            !DaemonError::Home(HomeError::Io {
+                path: "/x".into(),
+                source: io::Error::other("disk full"),
+            })
+            .is_permanent(),
+            "a disk error may pass"
+        );
         assert!(
             !DaemonError::Io {
                 what: "x",
@@ -1045,6 +1054,10 @@ async fn watch_for_notifications(
     let mut gate = crate::notify::Gate::new(crate::notify::QUIET_FOR);
     loop {
         tokio::time::sleep(every).await;
+        // Starting and stopping show as `error` in health, but are not problems.
+        if app.state.load().phase != Phase::Running {
+            continue;
+        }
         let health = crate::api::health(&app);
         let enabled = app.settings.load().notifications;
         let text = gate.observe(

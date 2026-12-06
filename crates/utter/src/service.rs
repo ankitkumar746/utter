@@ -84,6 +84,47 @@ impl Service<'_> {
         Ok(Some(pid))
     }
 
+    /// Waits until launchd has let go of the service (bootout finishes after the
+    /// command returns; utter may still be finishing a job).
+    fn wait_unloaded(&self) -> Result<bool, CmdError> {
+        let until = Instant::now() + STOP_WAIT;
+        loop {
+            if self.loaded()?.is_none() {
+                return Ok(true);
+            }
+            if Instant::now() >= until {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// Waits until the process `pid` no longer backs the service.
+    fn wait_ended(&self, pid: u32) -> Result<bool, CmdError> {
+        let until = Instant::now() + STOP_WAIT;
+        loop {
+            if self.loaded()? != Some(Some(pid)) {
+                return Ok(true);
+            }
+            if Instant::now() >= until {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// Takes the service out of launchd and waits until it is gone.
+    fn bootout(&self) -> Result<(), CmdError> {
+        self.launchctl(&["bootout", &self.target()])?;
+        if !self.wait_unloaded()? {
+            return Err(CmdError(format!(
+                "utter did not stop within {} s; see `utter log`",
+                STOP_WAIT.as_secs()
+            )));
+        }
+        Ok(())
+    }
+
     /// The plist's text for this program and home.
     pub fn plist_text(&self) -> String {
         let program = xml_escape(&self.program.to_string_lossy());
@@ -157,8 +198,7 @@ impl Service<'_> {
             }
             Some(_) => {
                 // A new program path: launchd reads the file only when it loads it.
-                self.launchctl(&["bootout", &self.target()])?;
-                wait_until_gone(self.home, STOP_WAIT);
+                self.bootout()?;
             }
             None => self.refuse_hand_started()?,
         }
@@ -186,8 +226,7 @@ impl Service<'_> {
     /// `utter service uninstall`: stops utter and removes the login service.
     pub fn uninstall(&self, io: &mut Out<'_>) -> Result<(), CmdError> {
         if self.loaded()?.is_some() {
-            self.launchctl(&["bootout", &self.target()])?;
-            wait_until_gone(self.home, STOP_WAIT);
+            self.bootout()?;
         }
         match std::fs::remove_file(&self.plist) {
             Ok(()) => writeln!(
@@ -244,6 +283,7 @@ impl Service<'_> {
                 return Ok(());
             }
             Some(None) => {
+                self.refuse_hand_started()?;
                 self.launchctl(&["kickstart", &self.target()])?;
             }
             None => {
@@ -252,32 +292,45 @@ impl Service<'_> {
                 self.bootstrap()?;
             }
         }
-        self.wait_started(io)
+        self.wait_started(None, io)
     }
 
-    fn wait_started(&self, io: &mut Out<'_>) -> Result<(), CmdError> {
-        if !wait_until_answers(self.home, self.start_wait) {
-            return Err(CmdError(format!(
-                "utter did not answer within {} s; see `utter log` and {}",
-                self.start_wait.as_secs(),
-                self.home.logs_dir().join("stderr.log").display()
-            )));
+    /// Waits until launchd runs a new utter process (not `old`) and it answers.
+    fn wait_started(&self, old: Option<u32>, io: &mut Out<'_>) -> Result<(), CmdError> {
+        let until = Instant::now() + self.start_wait;
+        loop {
+            let pid = self.loaded()?.flatten();
+            if pid.is_some() && pid != old && answers(self.home) {
+                writeln!(io.out, "utter is running; `utter status` shows its state.")?;
+                return Ok(());
+            }
+            if Instant::now() >= until {
+                return Err(CmdError(format!(
+                    "utter did not answer within {} s; see `utter log` and {}",
+                    self.start_wait.as_secs(),
+                    self.home.logs_dir().join("stderr.log").display()
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(200));
         }
-        writeln!(io.out, "utter is running; `utter status` shows its state.")?;
-        Ok(())
     }
 
     /// `utter stop`: takes utter out of launchd until `utter start` or the next login.
+    /// A running job gets its 15 s grace first.
     pub fn stop(&self, io: &mut Out<'_>) -> Result<(), CmdError> {
         if self.loaded()?.is_none() {
             self.refuse_hand_started()?;
             writeln!(io.out, "utter is not running.")?;
             return Ok(());
         }
-        self.launchctl(&["bootout", &self.target()])?;
-        if !wait_until_gone(self.home, STOP_WAIT) {
-            return Err(CmdError("utter is still answering; see `utter log`".into()));
+        let busy = busy(self.home);
+        if busy {
+            writeln!(
+                io.err,
+                "A job is running; utter lets it finish for up to 15 seconds."
+            )?;
         }
+        self.bootout()?;
         writeln!(
             io.out,
             "utter stopped; it starts again at login, or with `utter start`."
@@ -285,20 +338,36 @@ impl Service<'_> {
         Ok(())
     }
 
-    /// `utter restart`: a new utter process (how a rebuilt utter is put to use).
+    /// `utter restart`: a new utter process (how a rebuilt utter is put to use). The old
+    /// one gets SIGTERM, so a running job has its 15 s grace, as with `stop`.
     pub fn restart(&self, io: &mut Out<'_>) -> Result<(), CmdError> {
-        if self.loaded()?.is_none() {
+        let Some(running) = self.loaded()? else {
             return self.start(io);
-        }
+        };
         // A changed program path needs the service reloaded, not just restarted.
         if self.write_plist()? {
-            self.launchctl(&["bootout", &self.target()])?;
-            wait_until_gone(self.home, STOP_WAIT);
+            self.bootout()?;
             self.bootstrap()?;
-        } else {
-            self.launchctl(&["kickstart", "-k", &self.target()])?;
+            return self.wait_started(None, io);
         }
-        self.wait_started(io)
+        if let Some(pid) = running {
+            if busy(self.home) {
+                writeln!(
+                    io.err,
+                    "A job is running; utter lets it finish for up to 15 seconds."
+                )?;
+            }
+            // utter exits 0 on SIGTERM, which launchd's KeepAlive does not restart.
+            self.launchctl(&["kill", "SIGTERM", &self.target()])?;
+            if !self.wait_ended(pid)? {
+                return Err(CmdError(format!(
+                    "utter did not stop within {} s; see `utter log`",
+                    STOP_WAIT.as_secs()
+                )));
+            }
+        }
+        self.launchctl(&["kickstart", &self.target()])?;
+        self.wait_started(running, io)
     }
 
     /// `utter cancel`: stops the running job and the worker (the model is unloaded).
@@ -331,30 +400,11 @@ fn answers(home: &UtterHome) -> bool {
     )
 }
 
-fn wait_until_answers(home: &UtterHome, within: Duration) -> bool {
-    let until = Instant::now() + within;
-    loop {
-        if answers(home) {
-            return true;
-        }
-        if Instant::now() >= until {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
-fn wait_until_gone(home: &UtterHome, within: Duration) -> bool {
-    let until = Instant::now() + within;
-    loop {
-        if !answers(home) {
-            return true;
-        }
-        if Instant::now() >= until {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
+/// Whether utter says a job is running.
+fn busy(home: &UtterHome) -> bool {
+    Client::with_token(home.socket(), None)
+        .get("/v1/health", crate::client::QUICK)
+        .is_ok_and(|r| r.body["busy"] == true)
 }
 
 /// Text for a plist `<string>`.
@@ -370,6 +420,13 @@ fn xml_escape(text: &str) -> String {
 /// can replace: not a build inside `target/` (spec 17a), and neither it nor any folder
 /// above it writable by group or others, or owned by another user (I4).
 pub fn check_program(program: &Path) -> Result<(), CmdError> {
+    // The plist holds text: a path that is not UTF-8 would be written as another path.
+    if program.to_str().is_none() {
+        return Err(CmdError(format!(
+            "{} is not valid UTF-8; install utter in a folder with a plain name",
+            program.display()
+        )));
+    }
     let real = std::fs::canonicalize(program)
         .map_err(|e| CmdError(format!("{}: {e}", program.display())))?;
     // launchd runs the path in the plist; it must be the one checked here, not a link
@@ -422,18 +479,32 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    /// A fake launchctl: answers `print` from `loaded`, records every call.
+    /// A fake launchctl that, like the real one, finishes `bootout` and a SIGTERM a
+    /// little later: `print` shows the old state twice more. Records every call.
     struct Fake {
-        loaded: Mutex<Option<Option<u32>>>,
+        state: Mutex<FakeState>,
         calls: Mutex<Vec<String>>,
+    }
+
+    struct FakeState {
+        loaded: Option<Option<u32>>,
+        later: Option<(usize, Option<Option<u32>>)>,
+        next_pid: u32,
     }
 
     impl Fake {
         fn new(loaded: Option<Option<u32>>) -> Fake {
             Fake {
-                loaded: Mutex::new(loaded),
+                state: Mutex::new(FakeState {
+                    loaded,
+                    later: None,
+                    next_pid: 100,
+                }),
                 calls: Mutex::new(Vec::new()),
             }
+        }
+        fn set(&self, loaded: Option<Option<u32>>) {
+            self.state.lock().expect("lock").loaded = loaded;
         }
         fn calls(&self) -> Vec<String> {
             self.calls.lock().expect("lock").clone()
@@ -443,19 +514,36 @@ mod tests {
     impl Launchd for Fake {
         fn run(&self, args: &[&str]) -> std::io::Result<(bool, String)> {
             self.calls.lock().expect("lock").push(args.join(" "));
-            let mut loaded = self.loaded.lock().expect("lock");
-            Ok(match args[0] {
-                "print" => match *loaded {
-                    Some(Some(pid)) => (true, format!("{{\n\tpid = {pid}\n}}")),
-                    Some(None) => (true, "{\n}".into()),
-                    None => (false, "Could not find service".into()),
-                },
-                "bootstrap" => {
-                    *loaded = Some(Some(42));
+            let mut st = self.state.lock().expect("lock");
+            Ok(match (args[0], args.get(1).copied()) {
+                ("print", _) => {
+                    if let Some((n, then)) = st.later.take() {
+                        if n == 0 {
+                            st.loaded = then;
+                        } else {
+                            st.later = Some((n - 1, then));
+                        }
+                    }
+                    match st.loaded {
+                        Some(Some(pid)) => (true, format!("{{\n\tpid = {pid}\n}}")),
+                        Some(None) => (true, "{\n}".into()),
+                        None => (false, "Could not find service".into()),
+                    }
+                }
+                ("bootstrap", _) if st.loaded.is_some() => {
+                    (false, "Bootstrap failed: 5: Input/output error".into())
+                }
+                ("bootstrap", _) | ("kickstart", _) => {
+                    st.loaded = Some(Some(st.next_pid));
+                    st.next_pid += 1;
                     (true, String::new())
                 }
-                "bootout" => {
-                    *loaded = None;
+                ("bootout", _) => {
+                    st.later = Some((2, None));
+                    (true, String::new())
+                }
+                ("kill", Some("SIGTERM")) => {
+                    st.later = Some((2, Some(None)));
                     (true, String::new())
                 }
                 _ => (true, String::new()),
@@ -570,25 +658,54 @@ mod tests {
     }
 
     #[test]
-    fn restart_kicks_the_same_program_and_reloads_a_moved_one() {
+    fn restart_ends_the_old_process_gently_then_starts_a_new_one() {
         let s = setup();
         let fake = Fake::new(None);
         service(&s, &fake).write_plist().expect("plist");
-        *fake.loaded.lock().expect("lock") = Some(Some(42));
+        fake.set(Some(Some(42)));
         let _ = run(|io| service(&s, &fake).restart(io));
+        let calls = fake.calls();
+        let term = calls
+            .iter()
+            .position(|c| c == "kill SIGTERM gui/501/local.utter")
+            .expect("SIGTERM, which gives a job its grace");
+        let kick = calls
+            .iter()
+            .position(|c| c == "kickstart gui/501/local.utter")
+            .expect("kickstart");
         assert!(
-            fake.calls()
-                .contains(&"kickstart -k gui/501/local.utter".to_owned())
+            kick > term + 3,
+            "starts only once the old one is gone: {calls:?}"
         );
+        assert!(!calls.iter().any(|c| c.contains("-k")), "{calls:?}");
+    }
+
+    #[test]
+    fn restart_with_a_moved_program_reloads_after_launchd_lets_go() {
+        let s = setup();
+        let fake = Fake::new(None);
+        service(&s, &fake).write_plist().expect("plist");
+        fake.set(Some(Some(42)));
         let moved = s.program.with_file_name("utter2");
         std::fs::copy(&s.program, &moved).expect("copy");
         let mut svc = service(&s, &fake);
         svc.program = moved;
-        let _ = run(|io| svc.restart(io));
+        let (_, r) = run(|io| svc.restart(io));
+        assert!(
+            r.is_err_and(|e| e.0.contains("did not answer")),
+            "no socket in this test"
+        );
         let calls = fake.calls();
-        let n = calls.len();
-        assert!(calls[n - 1].starts_with("bootstrap"), "{calls:?}");
-        assert!(calls[n - 2].starts_with("bootout"), "{calls:?}");
+        let boot = calls
+            .iter()
+            .position(|c| c.starts_with("bootstrap"))
+            .expect("bootstrap");
+        let out = calls
+            .iter()
+            .position(|c| c.starts_with("bootout"))
+            .expect("bootout");
+        assert!(boot > out + 3, "{calls:?}");
+        assert!(!calls.iter().any(|c| c.contains("failed")));
     }
 
     #[test]
@@ -596,7 +713,7 @@ mod tests {
         let s = setup();
         let fake = Fake::new(None);
         service(&s, &fake).write_plist().expect("plist");
-        *fake.loaded.lock().expect("lock") = Some(Some(42));
+        fake.set(Some(Some(42)));
         let (out, r) = run(|io| service(&s, &fake).uninstall(io));
         r.expect("uninstall");
         assert!(out.contains("Removed"));
@@ -613,6 +730,13 @@ mod tests {
         let dev = std::fs::canonicalize(&dev).expect("real");
         assert!(check_program(&dev).is_err_and(|e| e.0.contains("just install")));
         check_program(&s.program).expect("a private folder is fine");
+        let odd: PathBuf = {
+            use std::os::unix::ffi::OsStringExt;
+            let mut bytes = s.program.as_os_str().as_encoded_bytes().to_vec();
+            bytes.extend_from_slice(b"\xff");
+            std::ffi::OsString::from_vec(bytes).into()
+        };
+        assert!(check_program(&odd).is_err_and(|e| e.0.contains("UTF-8")));
         let link = s.program.with_file_name("via-link");
         std::os::unix::fs::symlink(&s.program, &link).expect("link");
         assert!(check_program(&link).is_err_and(|e| e.0.contains("real path")));

@@ -426,7 +426,9 @@ fn run_daemon() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             // Starting again would fail the same way: say so once, and exit 0 so launchd
             // does not restart utter in a loop (its KeepAlive restarts failures only).
-            Err(e) if e.is_permanent() => {
+            Err(e)
+                if e.is_permanent() && started_by_launchd(std::env::var_os("XPC_SERVICE_NAME")) =>
+            {
                 eprintln!("utter: {e}");
                 let text = format!("utter could not start: {e}");
                 let _ = tokio::task::spawn_blocking(move || {
@@ -441,6 +443,22 @@ fn run_daemon() -> ExitCode {
             }
         }
     })
+}
+
+/// Whether launchd started this process as utter's login service (launchd names the
+/// service in `XPC_SERVICE_NAME`). A daemon run by hand fails the usual way instead.
+fn started_by_launchd(service: Option<std::ffi::OsString>) -> bool {
+    service.is_some_and(|s| s == service::LABEL)
+}
+
+#[cfg(test)]
+mod launchd_tests {
+    #[test]
+    fn only_the_login_service_counts_as_launchd() {
+        assert!(super::started_by_launchd(Some("local.utter".into())));
+        assert!(!super::started_by_launchd(Some("0".into())));
+        assert!(!super::started_by_launchd(None));
+    }
 }
 
 /// The self-test's built-in clips: LibriSpeech dev-clean excerpts (CC BY 4.0; see

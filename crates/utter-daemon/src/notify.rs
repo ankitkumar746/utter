@@ -112,7 +112,7 @@ impl Gate {
         let entered = reason.is_some() && reason != self.current;
         self.current = reason;
         let reason = self.current.as_deref()?;
-        if !entered || !enabled || reason.starts_with("no model chosen") {
+        if !entered || !enabled || reason == crate::health::ErrorReason::NoModel.detail() {
             return None;
         }
         if self
@@ -174,7 +174,7 @@ mod tests {
         assert_eq!(
             g.observe(
                 "error",
-                Some("no model chosen; see `utter models list`"),
+                Some(crate::health::ErrorReason::NoModel.detail()),
                 true,
                 t
             ),

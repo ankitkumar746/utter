@@ -693,8 +693,11 @@ impl Owner {
             self.publish();
             let idle_deadline = self.idle_deadline();
             let wake = tokio::select! {
-                r = self.requests.recv() => Wake::Request(r),
+                // Urgent first: a stop that arrived during the last request is handled
+                // before the next job starts, never inside it.
+                biased;
                 u = self.urgent.recv() => Wake::Urgent(u),
+                r = self.requests.recv() => Wake::Request(r),
                 s = wait_exit(&mut self.worker) => Wake::Exited(s),
                 () = sleep_until_opt(self.cooldown_until) => Wake::CooldownOver,
                 () = sleep_until_opt(idle_deadline) => Wake::IdleOver,

@@ -1048,6 +1048,30 @@ async fn entering_error_notifies_once() {
     let _ = d.task.await;
 }
 
+/// Shutting down while a job runs is not a problem to report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_with_a_job_running_does_not_notify() {
+    let h = new_home(GOOD, true);
+    let shown = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let mut o = options(&h.home);
+    o.notifier = utter_daemon::notify::Notifier::Custom({
+        let shown = shown.clone();
+        Arc::new(move |t: &str| shown.lock().expect("lock").push(t.to_owned()))
+    });
+    o.notify_every = Duration::from_millis(20);
+    let d = launch(o).await;
+    wait_state(&h.home, "ready").await;
+    let job = tokio::spawn({
+        let (home, token) = (h.home.clone(), h.token.clone());
+        async move { transcribe(&home, &token, &command_wav(3, 100)).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    d.handle.shutdown();
+    let _ = job.await;
+    let _ = d.task.await;
+    assert!(shown.lock().expect("lock").is_empty(), "{:?}", shown.lock());
+}
+
 /// A self-test stopped from the command line is not an error and runs again later (not
 /// at once: the stop freed the model's memory on purpose).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
