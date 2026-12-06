@@ -36,10 +36,15 @@ small silence detector used to trim quiet parts of a recording.
 
 ```sh
 utter models list                 # every model utter knows: size, memory, licence, status
-utter models download             # the default model (asks you to accept its licence once)
+utter models download <model>     # download and check a model (asks you to accept its licence once)
 utter models use <model>          # make a downloaded model the active one
 utter models remove <model>       # delete a model you no longer use (not the active one)
 ```
+
+For the default model: `utter models download parakeet-unified-en-0.6b-Q8_0`. You can
+keep several models downloaded; one is active at a time. Switching waits for a
+transcription in progress, then unloads the old model; the next request loads the new
+one.
 
 Each model comes from its maker under its own licence; utter shows the licence's name and
 link and asks once per model. `--yes` accepts without asking, for scripts.
@@ -49,7 +54,8 @@ pinned upstream version, over https only. utter loads only files it has checked 
 way: a file placed by hand, or changed after the check, is refused until
 `utter models download <model>` checks it again (a file that is already correct is
 recorded without downloading anything). Downloading is the only time utter connects to
-the internet, and only when you ask.
+the internet, and only when you ask. It goes through the proxy set in `https_proxy` (or
+`HTTPS_PROXY`, `ALL_PROXY`) if your shell has one; the checksum check is the same.
 
 | Model | Download | Memory while loaded | Notes |
 |---|---|---|---|

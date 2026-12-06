@@ -201,17 +201,20 @@ pub fn list(ctx: &mut Ctx<'_>, json: bool) -> Result<(), CmdError> {
     Ok(())
 }
 
-/// `utter models download [<id>] [--yes]`: the model (default: the default model) and
-/// the silence detector.
+/// `utter models download <id> [--yes]`: the model and the silence detector. The model
+/// must be named; without one, the error shows the default's full command.
 pub fn download(ctx: &mut Ctx<'_>, id: Option<&str>, yes: bool) -> Result<(), CmdError> {
-    let entry = match id {
-        Some(id) => find(ctx.list, id)?,
-        None => ctx
+    let Some(id) = id else {
+        let default = ctx
             .list
             .iter()
             .find(|e| e.kind == Kind::Speech)
-            .ok_or_else(|| CmdError("no speech model in utter's list".into()))?,
+            .map_or("<model>", |e| e.id);
+        return Err(CmdError(format!(
+            "name the model to download; for the default model:\n  utter models download {default}\n(all models: utter models list)"
+        )));
     };
+    let entry = find(ctx.list, id)?;
     compatible(ctx, entry)?;
     let mut files = vec![entry];
     if entry.kind == Kind::Speech
@@ -316,8 +319,8 @@ pub fn use_model(ctx: &mut Ctx<'_>, id: &str) -> Result<(), CmdError> {
     set_model(&ctx.home.config_file(), &e.model_id())?;
     writeln!(
         ctx.out,
-        "Active model: {id}. A running utter switches within a few seconds and tests it \
-         first (about half a minute)."
+        "Active model: {id}. A running utter switches within a few seconds (after the \
+         transcription in progress, if any) and tests it first (about half a minute)."
     )?;
     Ok(())
 }
@@ -661,6 +664,20 @@ mod tests {
             "{}",
             r.out
         );
+    }
+
+    #[test]
+    fn download_needs_a_model_name_and_shows_the_default() {
+        let base = server();
+        let (_d, home) = home();
+        let list = test_list();
+        let r = run(&home, &list, "", false, &base, |c| download(c, None, true));
+        assert!(
+            r.result
+                .is_err_and(|e| e.0.contains("utter models download m-small")),
+            "the error names the default with its full command"
+        );
+        assert!(!home.models_dir().join("m-small.gguf").exists());
     }
 
     #[test]

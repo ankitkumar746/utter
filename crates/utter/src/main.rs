@@ -36,10 +36,9 @@ enum ModelsCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Downloads and verifies a model (default: the default model), with the silence
-    /// detector.
+    /// Downloads and verifies a model, with the silence detector.
     Download {
-        /// The model ID (see `utter models list`).
+        /// The model ID (see `utter models list`); required.
         id: Option<String>,
         /// Accept the model's licence without asking.
         #[arg(long)]

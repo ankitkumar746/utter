@@ -32,7 +32,7 @@ impl ErrorReason {
     pub fn detail(self) -> &'static str {
         match self {
             ErrorReason::NoModel => {
-                "no model installed; run `utter models download` and `utter models use`"
+                "no model chosen; see `utter models list`, then `utter models download <model>` and `utter models use <model>`"
             }
             ErrorReason::ModelLoadFailed => {
                 "the model file could not be loaded; run `utter doctor`"
