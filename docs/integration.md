@@ -38,8 +38,9 @@ curl --unix-socket ~/.utter/utter.sock http://utter/v1/health
 ```
 
 ```json
-{"api": ["v1"], "version": "0.1.0", "state": "ready",
- "models": [{"id": "parakeet-tdt-0.6b-v3", "loaded": false}],
+{"api": ["v1"], "version": "0.1.0+3f2c1ab9e0d4", "state": "ready",
+ "models": [{"id": "parakeet-unified-en-0.6b-Q8_0", "loaded": true,
+             "languages": ["en"], "hints": false}],
  "busy": false, "limits": {"max_audio_ms": 300000, "max_bytes": 10485760}}
 ```
 
@@ -51,8 +52,13 @@ curl --unix-socket ~/.utter/utter.sock http://utter/v1/health
 - In `error`, health also has `detail`: a short sentence for a person ("no model
   installed; run `utter models download` and `utter models use`"). Show it; don't parse it.
 - `busy: true` means a request now would get 429.
-- `loaded: false` is normal: utter loads the model on the first request (and, from a
-  later version, unloads it again when idle), so that request takes a few seconds longer.
+- `loaded: false` is normal: utter unloads the model after a few idle minutes (5 by
+  default) and loads it again on the next request, which then takes up to a second
+  longer. To hide that, call `POST /v1/warm` when the user starts recording.
+- `languages` and `hints` appear once the model has been loaded: the languages it knows,
+  and whether your `hints` will be used (only when the model supports them and the user
+  has turned them on).
+- `version` is utter's version plus a build ID.
 - The host part of the URL (`utter` above) is ignored.
 
 ## Transcribing
@@ -75,7 +81,11 @@ The body is `multipart/form-data` with:
   - `lang`: a language code such as `"en"` or `"pt-BR"`. Leave it out to let the model
     decide.
   - `hints`: up to 200 words or phrases of up to 64 characters each, used as vocabulary
-    hints when the model supports them.
+    hints when the model supports them and the user has turned hints on (`use_hints`;
+    off by default). `hints_used` in the reply says whether they were.
+  - `trim_silence`: `true` or `false` to override the user's setting for this request.
+    Trimming cuts silence at the start and end and shortens long pauses (over half a
+    second) inside the recording; the words are not changed.
   - `keep` (default `true`): whether utter may keep this recording in its history (the
     user's "keep the last N" setting; 0 means nothing is kept, whatever you send).
   - `correct`: reserved for post-correction; accepted and ignored for now.
@@ -87,8 +97,9 @@ A success is 200:
 
 ```json
 {"id": "01M8MYTE34SA05AQSX5CVGARA5", "raw": "the text", "text": "the text",
- "model": "parakeet-tdt-0.6b-v3", "lang": "en", "ms": 812, "audio_ms": 14230,
- "hints_used": false}
+ "model": "parakeet-unified-en-0.6b-Q8_0", "lang": "en", "ms": 812,
+ "audio_ms": 14230, "hints_used": false,
+ "trimmed": true, "speech_ms": 11040, "incomplete": false}
 ```
 
 - `id`: unique and opaque; it names this transcription in utter's history.
@@ -96,6 +107,15 @@ A success is 200:
   post-correction exists.
 - `ms`: wall time from the job starting to the text being ready, including a model load.
 - `hints_used`: whether the hints were applied.
+- `trimmed`: whether silence was trimmed. `false` when trimming was off, or when it was
+  asked for but utter's silence detector is not installed; the recording is then
+  transcribed whole.
+- `speech_ms`: how much audio was left after trimming (`null` when not trimmed). `0`
+  means utter found no speech, and `text` is empty.
+- `incomplete`: `true` when the engine stopped early (for example it found itself
+  repeating). `text` is what it had so far; you may want to tell the user.
+
+Silence and noise give empty or near-empty text, not an error.
 
 **One job at a time**, across all apps. If another job is running you get 429 with a
 `Retry-After` header (seconds); wait that long and try again.
@@ -120,9 +140,13 @@ status.
 | 413 | `too_large` | Over 10 MB or 5 minutes | Send a shorter recording |
 | 415 | `bad_format` | Not 16-bit PCM, 16 kHz, mono WAV (including MP3, M4A, Ogg, FLAC or AIFF files) | Convert first |
 | 429 | `busy` | Another job is running (has `Retry-After`) | Wait `Retry-After` seconds, then retry |
-| 500 | `internal` | utter failed during the request (for example its speech worker crashed) | You may retry once; the same audio may fail the same way |
-| 503 | `not_ready` | utter is starting, loading the model, in `error`, or stopping | Check health; retry when it says `ready` |
-| 504 | `timeout` | The job took longer than utter's limit for this machine (never under 30 s) | Try a shorter recording |
+| 500 | `internal` | utter failed during the request (for example its speech worker crashed) | Don't retry automatically; let the user try again |
+| 503 | `not_ready` | utter is starting, loading the model, testing it, in `error`, or stopping | Check health; retry when it says `ready` |
+| 504 | `timeout` | The job took longer than utter's limit for this machine (never under 30 s) | Don't retry automatically; try a shorter recording |
+
+**A recording that fails twice is refused.** If the same audio crashes, times out or runs
+out of memory twice, utter answers it at once with the same error instead of trying a
+third time. A different recording is unaffected; restarting utter forgets this.
 
 Two replies come from the HTTP layer rather than utter, and have **no JSON body**: 400
 for a request that isn't valid HTTP, and 431 for headers over 64 KiB.
@@ -136,19 +160,55 @@ for a request that isn't valid HTTP, and 431 for headers over 64 KiB.
   connections are waiting it may close one that has been silent for over 1 second.
 - The whole upload must arrive within **30 seconds** of the request starting.
 
-## Avoiding a broken pipe on early errors
+## Early errors and large uploads
 
-utter answers 401, 413, 429 and 503 as soon as it has read your headers, without reading
-the upload. A client still sending a large body may then see "broken pipe" or "connection
-reset" instead of the reply.
+utter decides on 401, 429 and 503 as soon as it has read your headers. Before answering,
+it reads and throws away the upload you are still sending (for up to 2 seconds), so your
+HTTP library finishes writing and sees the reply. This happens for one refused request
+at a time; if several are refused at once, the others are answered straight away and
+may see "broken pipe". A 413 is always answered straight away.
 
-To avoid that, send `Expect: 100-continue` and wait for utter's go-ahead before sending the
-body. utter then answers the error straight away and you never send the audio. curl does
-this by itself for bodies over 1 MB. Many HTTP libraries have an option for it.
+Better still, send `Expect: 100-continue` and wait for utter's go-ahead before sending the
+body. utter then answers an error at once and you never send the audio. curl does this
+by itself for bodies over 1 MB; many HTTP libraries have an option for it.
 
-If you don't, treat a broken pipe during upload as "utter refused this request" and call
-health to see why.
+If you still see a broken pipe during upload, treat it as "utter refused this request"
+and call health to see why.
+
+## Loading ahead: `POST /v1/warm`
+
+```sh
+curl --unix-socket ~/.utter/utter.sock -X POST \
+  -H @<(printf 'Authorization: Bearer %s\n' "$(cat ~/.utter/clients/myapp.token)") \
+  http://utter/v1/warm
+```
+
+Starts loading the model so your next transcription does not wait for it; needs a
+token, no body. `202 {"state": "loading"}` when a load was started (or is already under
+way), `200 {"state": "ready"}` when the model is already loaded, 503 `not_ready` in
+`error`. It returns at once; it never waits for the load.
+
+## Live numbers: `GET /v1/status`
+
+Needs a token. Gives what `utter status` shows: state, model, memory (utter's and the
+speech worker's, now and peak, the user's target and limit, macOS's memory pressure),
+the speed utter has learned on this Mac, the time limit for a 1-minute clip, the last
+job, and the seconds until an idle unload. It is for people and tools; its fields may
+grow, so read only what you need.
+
+## Cold starts
+
+- The first time utter runs after it is installed or updated, or after the model file
+  changes, it tests the model on two built-in clips. This takes about half a minute,
+  during which health says `loading` and transcriptions get 503. Retry when health says
+  `ready`.
+- After an idle unload, the next request loads the model again first (under a second
+  normally, a few seconds if macOS dropped the model file from its cache).
 
 ## Changes
 
 - 2026-11-30: first version of this guide.
+- 2026-12-06: `trimmed`, `speech_ms` and `incomplete` in replies; the `trim_silence`
+  option; `languages` and `hints` per model in health; `POST /v1/warm` and
+  `GET /v1/status`; hints only with the user's `use_hints`; refused uploads are drained;
+  recordings that fail twice are refused; cold starts.
