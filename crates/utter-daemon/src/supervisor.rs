@@ -29,7 +29,7 @@ use utter_core::proto::{
     FromWorker, LoadSpec, MAX_PAYLOAD_BYTES, PROTO_VERSION, ToWorker, check_header_len,
     encode_header, parse_header,
 };
-use utter_core::types::{ErrorCode, JobOptions, ModelId, Transcript};
+use utter_core::types::{EngineInfo, ErrorCode, JobOptions, ModelId, Transcript};
 
 use crate::health::{ErrorReason, HealthSnapshot, State};
 
@@ -40,6 +40,22 @@ pub struct WorkerSpawn {
     pub program: PathBuf,
     /// Its arguments (for `utter`: the hidden `worker` subcommand).
     pub args: Vec<OsString>,
+}
+
+/// Environment variables passed on to the worker, when the daemon has them. Everything
+/// else is cleared.
+const WORKER_ENV: [&str; 3] = ["HOME", "TMPDIR", "LANG"];
+
+/// Ends every process in the worker's process group (the worker and anything it
+/// started). The group's ID is the worker's pid. A group that is already gone is fine.
+fn kill_group(pid: Option<u32>) {
+    let Some(pid) = pid
+        .and_then(|p| i32::try_from(p).ok())
+        .and_then(rustix::process::Pid::from_raw)
+    else {
+        return;
+    };
+    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
 }
 
 /// Settings for a [`Supervisor`].
@@ -110,8 +126,18 @@ pub struct JobResult {
 /// Why a job failed inside utter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailCause {
-    /// The worker died.
+    /// The worker died while working on the job.
     Crashed,
+    /// The worker died, or could not be started, before the job began (while loading).
+    LoadCrashed,
+    /// The worker went over the memory limit while working on the job and was ended.
+    MemoryLimit,
+    /// The worker was killed during the job by something other than utter (usually
+    /// macOS freeing memory). Not the recording's fault and not a crash.
+    Killed,
+    /// The job was ended from outside: shutdown, a memory kill during the load, or the
+    /// supervisor stopping.
+    Aborted,
     /// The worker did not finish loading within the load limit.
     LoadTimeout,
     /// The worker sent something unexpected.
@@ -232,6 +258,10 @@ pub struct Supervisor {
     urgent: mpsc::UnboundedSender<Urgent>,
     gate: Arc<Semaphore>,
     snapshot: Arc<ArcSwap<HealthSnapshot>>,
+    /// A job is waiting for a warm-up to finish (at most one; no queue).
+    waiting: Arc<std::sync::atomic::AtomicBool>,
+    /// How long a job waits for a warm-up: the load limit plus a margin.
+    warm_wait: Duration,
 }
 
 type Reply<T> = oneshot::Sender<Result<T, JobError>>;
@@ -255,8 +285,16 @@ enum Request {
         reply: Reply<()>,
     },
     Unload,
+    SetIdle(Option<Duration>),
     SetModel(Option<LoadSpec>, Option<oneshot::Sender<()>>),
     Reset(oneshot::Sender<()>),
+    RetryLoad(oneshot::Sender<()>),
+    SelfTest {
+        jobs: Vec<Job>,
+        permit: OwnedSemaphorePermit,
+        reply: Reply<Vec<JobResult>>,
+    },
+    FailSelfTest(oneshot::Sender<()>),
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -273,7 +311,11 @@ impl Supervisor {
             model: cfg.model.as_ref().map(|m| m.model_id.clone()),
             worker_pid: None,
             busy_until: None,
+            info: None,
+            unload_at: None,
+            warming: false,
         }));
+        let warm_wait = cfg.load_limit + Duration::from_secs(5);
         let owner = Owner {
             spawn: cfg.spawn,
             model: cfg.model,
@@ -295,6 +337,10 @@ impl Supervisor {
             busy: false,
             busy_until: None,
             loading: false,
+            warming: false,
+            info: None,
+            idle_after: None,
+            idle_since: None,
         };
         tokio::spawn(owner.run());
         Supervisor {
@@ -302,6 +348,8 @@ impl Supervisor {
             urgent,
             gate: Arc::new(Semaphore::new(1)),
             snapshot,
+            waiting: Arc::default(),
+            warm_wait,
         }
     }
 
@@ -326,12 +374,12 @@ impl Supervisor {
         if !fits {
             return Err(JobError::BadOptions);
         }
-        let permit = self.admit()?;
+        let permit = self.admit_job().await?;
         let (reply, answer) = oneshot::channel();
         self.send(Request::Job { job, permit, reply })?;
         answer
             .await
-            .unwrap_or(Err(JobError::Failed(FailCause::Crashed)))
+            .unwrap_or(Err(JobError::Failed(FailCause::Aborted)))
     }
 
     /// Loads the model with no job (unload off, the self-test). State `loading` meanwhile,
@@ -342,12 +390,18 @@ impl Supervisor {
         self.send(Request::Warm { permit, reply })?;
         answer
             .await
-            .unwrap_or(Err(JobError::Failed(FailCause::Crashed)))
+            .unwrap_or(Err(JobError::Failed(FailCause::Aborted)))
     }
 
     /// Ends the worker to free its memory: now if idle, or right after the current job.
     pub fn request_unload(&self) {
         let _ = self.requests.send(Request::Unload);
+    }
+
+    /// Unloads the model once it has been idle (no job, load or warm-up) this long;
+    /// `None` keeps it loaded. Takes effect from the next idle moment.
+    pub fn set_idle_unload(&self, after: Option<Duration>) {
+        let _ = self.requests.send(Request::SetIdle(after));
     }
 
     /// Ends the worker with process ID `pid` at once, even mid-job or mid-load (the hard
@@ -384,6 +438,39 @@ impl Supervisor {
         }
     }
 
+    /// Runs the self-test's jobs one after another with the model loaded first, while
+    /// health says `loading` and other jobs are refused with `NotReady(Loading)`.
+    pub async fn self_test(&self, jobs: Vec<Job>) -> Result<Vec<JobResult>, JobError> {
+        let permit = self.admit()?;
+        let (reply, answer) = oneshot::channel();
+        self.send(Request::SelfTest {
+            jobs,
+            permit,
+            reply,
+        })?;
+        answer
+            .await
+            .unwrap_or(Err(JobError::Failed(FailCause::Aborted)))
+    }
+
+    /// Enters `error` because the model gave wrong text in the self-test. Left by a model
+    /// change or [`Supervisor::retry_load`].
+    pub async fn fail_self_test(&self) {
+        let (ack, done) = oneshot::channel();
+        if self.requests.send(Request::FailSelfTest(ack)).is_ok() {
+            let _ = done.await;
+        }
+    }
+
+    /// Leaves a model-load failure, so the next job or warm-up tries the load again
+    /// (`utter reload`). Other errors, and a loaded model, are left as they are.
+    pub async fn retry_load(&self) {
+        let (ack, done) = oneshot::channel();
+        if self.requests.send(Request::RetryLoad(ack)).is_ok() {
+            let _ = done.await;
+        }
+    }
+
     /// Leaves any `error` state and forgets past crashes.
     pub async fn reset(&self) {
         let (ack, done) = oneshot::channel();
@@ -405,12 +492,36 @@ impl Supervisor {
         self.snapshot.load_full()
     }
 
-    fn admit(&self) -> Result<OwnedSemaphorePermit, JobError> {
-        let refuse = |snap: &HealthSnapshot| match snap.state {
-            State::Error(reason) => Some(JobError::NotReady(NotReadyWhy::Error(reason))),
-            State::Loading => Some(JobError::NotReady(NotReadyWhy::Loading)),
-            State::Ready => None,
+    /// Like [`Supervisor::admit`], but while a warm-up holds the gate one job waits for
+    /// it (a warm-up must never make a request fail that would have worked without it).
+    async fn admit_job(&self) -> Result<OwnedSemaphorePermit, JobError> {
+        use std::sync::atomic::Ordering;
+        let busy = match self.admit() {
+            Err(e @ JobError::Busy { .. }) => e,
+            other => return other,
         };
+        if !self.snapshot.load().warming {
+            return Err(busy);
+        }
+        if self
+            .waiting
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(busy);
+        }
+        let _waiting = ClearOnDrop(&self.waiting);
+        let permit = timeout(self.warm_wait, self.gate.clone().acquire_owned())
+            .await
+            .map_err(|_| busy)?
+            .map_err(|_| JobError::Failed(FailCause::Aborted))?;
+        match refuse(&self.snapshot.load()) {
+            Some(e) => Err(e),
+            None => Ok(permit),
+        }
+    }
+
+    fn admit(&self) -> Result<OwnedSemaphorePermit, JobError> {
         if let Some(e) = refuse(&self.snapshot.load()) {
             return Err(e);
         }
@@ -425,11 +536,28 @@ impl Supervisor {
     fn send(&self, request: Request) -> Result<(), JobError> {
         self.requests
             .send(request)
-            .map_err(|_| JobError::Failed(FailCause::Crashed))
+            .map_err(|_| JobError::Failed(FailCause::Aborted))
     }
 }
 
-/// Seconds until the running job is expected to finish, rounded up, at least 1.
+/// Clears a flag when dropped (a waiting caller that gives up).
+struct ClearOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for ClearOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Why a job cannot start in this state, if it cannot.
+fn refuse(snap: &HealthSnapshot) -> Option<JobError> {
+    match snap.state {
+        State::Error(reason) => Some(JobError::NotReady(NotReadyWhy::Error(reason))),
+        State::Loading => Some(JobError::NotReady(NotReadyWhy::Loading)),
+        State::Ready => None,
+    }
+}
+
 /// Seconds until the running job is expected to end, rounded up, at least 1.
 pub fn retry_after(snap: &HealthSnapshot) -> u32 {
     snap.busy_until.map_or(1, |until| {
@@ -457,6 +585,11 @@ struct Owner {
     crash_cooldown: Duration,
     events: Option<mpsc::UnboundedSender<Event>>,
     spawn_lock: Option<Arc<std::sync::Mutex<()>>>,
+    info: Option<EngineInfo>,
+    /// Unload after this much idle time; `None` = never.
+    idle_after: Option<Duration>,
+    /// When the worker last finished something.
+    idle_since: Option<Instant>,
     requests: mpsc::UnboundedReceiver<Request>,
     urgent: mpsc::UnboundedReceiver<Urgent>,
     snapshot: Arc<ArcSwap<HealthSnapshot>>,
@@ -469,6 +602,7 @@ struct Owner {
     busy: bool,
     busy_until: Option<std::time::Instant>,
     loading: bool,
+    warming: bool,
 }
 
 enum Wake {
@@ -476,6 +610,7 @@ enum Wake {
     Urgent(Option<Urgent>),
     Exited(io::Result<ExitStatus>),
     CooldownOver,
+    IdleOver,
 }
 
 enum Outcome {
@@ -493,7 +628,7 @@ enum Outcome {
 }
 
 enum LoadStep {
-    Loaded(u64),
+    Loaded(u64, EngineInfo),
     TimedOut,
     Died,
     WrongVersion,
@@ -542,31 +677,32 @@ impl Owner {
     async fn run(mut self) {
         loop {
             self.publish();
+            let idle_deadline = self.idle_deadline();
             let wake = tokio::select! {
                 r = self.requests.recv() => Wake::Request(r),
                 u = self.urgent.recv() => Wake::Urgent(u),
                 s = wait_exit(&mut self.worker) => Wake::Exited(s),
                 () = sleep_until_opt(self.cooldown_until) => Wake::CooldownOver,
+                () = sleep_until_opt(idle_deadline) => Wake::IdleOver,
             };
             match wake {
                 Wake::Request(Some(request)) => {
                     if !self.handle(request).await {
                         return;
                     }
+                    // Whatever the request was, the idle time counts from now.
+                    self.idle_since = Some(Instant::now());
+                }
+                Wake::IdleOver => {
+                    self.idle_since = None;
+                    self.stop_worker().await;
                 }
                 Wake::Request(None) | Wake::Urgent(None) => {
                     self.stop_worker().await;
                     return;
                 }
                 Wake::Urgent(Some(urgent)) => self.on_urgent(urgent).await,
-                Wake::Exited(status) => {
-                    self.worker = None;
-                    self.event(Event::WorkerExited {
-                        cause: ExitCause::DiedIdle,
-                        status: status.ok().map(exit_info),
-                    });
-                    self.count_crash();
-                }
+                Wake::Exited(status) => self.died_idle(status.ok()),
                 Wake::CooldownOver => {
                     self.cooldown_until = None;
                     if matches!(
@@ -623,16 +759,25 @@ impl Owner {
                 let _ = reply.send(result);
             }
             Request::Unload => self.stop_worker().await,
+            Request::SetIdle(after) => self.idle_after = after,
             Request::SetModel(model, ack) => {
                 self.stop_worker().await;
+                // A failed self-test belongs to the model file: another silence detector
+                // does not clear it (the caller does, with `retry_load`, when the file
+                // itself changed).
+                let same_model = matches!((&self.model, &model), (Some(a), Some(b))
+                    if a.model_id == b.model_id && a.model_path == b.model_path);
                 self.model = model;
+                self.info = None;
                 match self.model {
                     None => self.enter_error(ErrorReason::NoModel),
                     Some(_) => {
-                        if matches!(
-                            self.error,
-                            Some(ErrorReason::NoModel | ErrorReason::ModelLoadFailed)
-                        ) {
+                        let leave = match self.error {
+                            Some(ErrorReason::NoModel | ErrorReason::ModelLoadFailed) => true,
+                            Some(ErrorReason::SelfTestFailed) => !same_model,
+                            _ => false,
+                        };
+                        if leave {
                             self.leave_error();
                         }
                     }
@@ -640,6 +785,29 @@ impl Owner {
                 if let Some(ack) = ack {
                     let _ = ack.send(());
                 }
+            }
+            Request::SelfTest {
+                jobs,
+                permit,
+                reply,
+            } => {
+                let result = self.self_test(&jobs).await;
+                self.publish();
+                drop(permit);
+                let _ = reply.send(result);
+            }
+            Request::FailSelfTest(ack) => {
+                self.enter_error(ErrorReason::SelfTestFailed);
+                let _ = ack.send(());
+            }
+            Request::RetryLoad(ack) => {
+                if matches!(
+                    self.error,
+                    Some(ErrorReason::ModelLoadFailed | ErrorReason::SelfTestFailed)
+                ) {
+                    self.leave_error();
+                }
+                let _ = ack.send(());
             }
             Request::Reset(ack) => {
                 self.crashes.clear();
@@ -699,7 +867,7 @@ impl Owner {
             return None;
         }
         let Some(model) = self.worker.as_ref().and_then(|w| w.loaded.clone()) else {
-            return Some(Err(JobError::Failed(FailCause::Crashed)));
+            return Some(Err(JobError::Failed(FailCause::LoadCrashed)));
         };
         Some(match self.exchange(job, reply).await {
             Outcome::Done {
@@ -730,9 +898,13 @@ impl Owner {
                 return None;
             }
             Outcome::Crashed => {
-                self.reap_worker(ExitCause::Crashed).await;
-                self.count_crash();
-                Err(JobError::Failed(FailCause::Crashed))
+                let status = self.reap_worker(ExitCause::Crashed).await;
+                if status.is_some_and(killed_from_outside) {
+                    Err(JobError::Failed(FailCause::Killed))
+                } else {
+                    self.count_crash();
+                    Err(JobError::Failed(FailCause::Crashed))
+                }
             }
             Outcome::Protocol => {
                 self.kill_worker(ExitCause::Protocol).await;
@@ -740,9 +912,13 @@ impl Owner {
                 Err(JobError::Failed(FailCause::Protocol))
             }
             Outcome::Urgent(urgent) => {
+                let cause = match urgent {
+                    Urgent::EndWorker(_) => FailCause::MemoryLimit,
+                    Urgent::Abort(_) => FailCause::Aborted,
+                };
                 self.on_urgent(urgent).await;
                 self.kill_worker(ExitCause::Unloaded).await;
-                Err(JobError::Failed(FailCause::Crashed))
+                Err(JobError::Failed(cause))
             }
         })
     }
@@ -755,11 +931,21 @@ impl Owner {
             .as_mut()
             .and_then(|w| w.child.try_wait().ok().flatten());
         if let Some(status) = exited {
-            self.worker = None;
-            self.event(Event::WorkerExited {
-                cause: ExitCause::DiedIdle,
-                status: Some(exit_info(status)),
-            });
+            self.died_idle(Some(status));
+        }
+    }
+
+    /// The idle worker has exited and been reaped: ends anything it left in its process
+    /// group and counts a crash, unless something outside utter killed it.
+    fn died_idle(&mut self, status: Option<ExitStatus>) {
+        if let Some(w) = self.worker.take() {
+            kill_group(w.pid);
+        }
+        self.event(Event::WorkerExited {
+            cause: ExitCause::DiedIdle,
+            status: status.map(exit_info),
+        });
+        if !status.is_some_and(killed_from_outside) {
             self.count_crash();
         }
     }
@@ -844,12 +1030,42 @@ impl Owner {
         if self.is_loaded() {
             return Ok(());
         }
-        self.loading = true;
+        // Still `ready`: a job that arrives waits for this load (see `admit_job`).
+        self.warming = true;
         self.publish();
         let result = self.start_and_load().await.map(|_| ());
-        self.loading = false;
+        self.warming = false;
         self.publish();
         result
+    }
+
+    /// The self-test: each job in turn, state `loading` throughout.
+    async fn self_test(&mut self, jobs: &[Job]) -> Result<Vec<JobResult>, JobError> {
+        if let Some(reason) = self.error {
+            return Err(JobError::NotReady(NotReadyWhy::Error(reason)));
+        }
+        self.loading = true;
+        self.publish();
+        let mut results = Vec::with_capacity(jobs.len());
+        let mut outcome = Ok(());
+        for job in jobs {
+            // Nobody waits on this reply; keeping its receiver means "not cancelled".
+            let (mut reply, _keep) = oneshot::channel();
+            match self.serve(job, &mut reply).await {
+                Some(Ok(result)) => results.push(result),
+                Some(Err(e)) => {
+                    outcome = Err(e);
+                    break;
+                }
+                None => {
+                    outcome = Err(JobError::Failed(FailCause::Crashed));
+                    break;
+                }
+            }
+        }
+        self.loading = false;
+        self.publish();
+        outcome.map(|()| results)
     }
 
     /// Starts a worker if none runs, then loads the model. Returns the load time.
@@ -862,10 +1078,11 @@ impl Owner {
             self.start_worker()?;
         }
         match self.load_step(&spec).await {
-            LoadStep::Loaded(load_ms) => {
+            LoadStep::Loaded(load_ms, info) => {
                 if let Some(w) = self.worker.as_mut() {
                     w.loaded = Some(spec.model_id.clone());
                 }
+                self.info = Some(info);
                 self.event(Event::Loaded { load_ms });
                 self.publish();
                 Ok(load_ms)
@@ -878,7 +1095,7 @@ impl Owner {
             LoadStep::Died => {
                 self.reap_worker(ExitCause::Crashed).await;
                 self.count_crash();
-                Err(JobError::Failed(FailCause::Crashed))
+                Err(JobError::Failed(FailCause::LoadCrashed))
             }
             LoadStep::WrongVersion => {
                 self.kill_worker(ExitCause::Protocol).await;
@@ -900,14 +1117,26 @@ impl Owner {
             LoadStep::Urgent(urgent) => {
                 self.on_urgent(urgent).await;
                 self.kill_worker(ExitCause::Unloaded).await;
-                Err(JobError::Failed(FailCause::Crashed))
+                Err(JobError::Failed(FailCause::Aborted))
             }
         }
     }
 
     fn start_worker(&mut self) -> Result<(), JobError> {
         let mut command = Command::new(&self.spawn.program);
+        // The worker gets a cleared environment plus a short allow-list, so nothing in
+        // the daemon's environment (other programs' tokens, library paths the engine
+        // would honour) reaches the engine. Its own process group lets utter end any
+        // helper process it might start together with it.
+        command.env_clear();
+        for name in WORKER_ENV {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
         command
+            .env("GGML_NO_BACKTRACE", "1")
+            .process_group(0)
             .args(&self.spawn.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -933,7 +1162,7 @@ impl Owner {
             Err(e) => {
                 self.event(Event::SpawnFailed { kind: e.kind() });
                 self.count_crash();
-                return Err(JobError::Failed(FailCause::Crashed));
+                return Err(JobError::Failed(FailCause::LoadCrashed));
             }
         };
         let (frames_tx, frames) = mpsc::channel(4);
@@ -966,7 +1195,9 @@ impl Owner {
                 Waited::TimedOut => return LoadStep::TimedOut,
                 Waited::Urgent(u) => return LoadStep::Urgent(u),
                 Waited::Got(None) => return LoadStep::Died,
-                Waited::Got(Some(Ok(FromWorker::Hello { proto }))) if proto == PROTO_VERSION => {
+                Waited::Got(Some(Ok(FromWorker::Hello { proto, build })))
+                    if proto == PROTO_VERSION && build == utter_core::BUILD_ID =>
+                {
                     w.greeted = true;
                 }
                 Waited::Got(Some(Ok(FromWorker::Hello { .. }))) => return LoadStep::WrongVersion,
@@ -991,10 +1222,20 @@ impl Owner {
             Waited::TimedOut => LoadStep::TimedOut,
             Waited::Urgent(u) => LoadStep::Urgent(u),
             Waited::Got(None) => LoadStep::Died,
-            Waited::Got(Some(Ok(FromWorker::Loaded { load_ms, .. }))) => LoadStep::Loaded(load_ms),
+            Waited::Got(Some(Ok(FromWorker::Loaded { load_ms, info }))) => {
+                LoadStep::Loaded(load_ms, info)
+            }
             Waited::Got(Some(Ok(FromWorker::Failed { job_id: None, .. }))) => LoadStep::Refused,
             Waited::Got(Some(_)) => LoadStep::Unexpected,
         }
+    }
+
+    /// When the loaded model becomes idle long enough to unload, if ever.
+    fn idle_deadline(&self) -> Option<Instant> {
+        if !self.is_loaded() || self.busy {
+            return None;
+        }
+        Some(self.idle_since? + self.idle_after?)
     }
 
     fn is_loaded(&self) -> bool {
@@ -1004,6 +1245,7 @@ impl Owner {
     /// Ends the worker at once and reaps it.
     async fn kill_worker(&mut self, cause: ExitCause) {
         if let Some(mut w) = self.worker.take() {
+            kill_group(w.child.id());
             let _ = w.child.start_kill();
             let status = w.child.wait().await.ok().map(exit_info);
             self.event(Event::WorkerExited { cause, status });
@@ -1012,20 +1254,25 @@ impl Owner {
     }
 
     /// Reaps a worker that is exiting by itself, ending it if it does not within 500 ms.
-    async fn reap_worker(&mut self, cause: ExitCause) {
-        if let Some(mut w) = self.worker.take() {
+    async fn reap_worker(&mut self, cause: ExitCause) -> Option<ExitStatus> {
+        let mut w = self.worker.take()?;
+        {
+            let group = w.child.id();
             let status = match timeout(Duration::from_millis(500), w.child.wait()).await {
                 Ok(Ok(status)) => Some(status),
                 _ => {
+                    kill_group(group);
                     let _ = w.child.start_kill();
                     w.child.wait().await.ok()
                 }
             };
+            kill_group(group);
             self.event(Event::WorkerExited {
                 cause,
                 status: status.map(exit_info),
             });
             self.publish();
+            status
         }
     }
 
@@ -1035,14 +1282,17 @@ impl Owner {
             let Worker {
                 mut child, stdin, ..
             } = w;
+            let group = child.id();
             drop(stdin);
             let status = match timeout(Duration::from_millis(250), child.wait()).await {
                 Ok(Ok(status)) => Some(status),
                 _ => {
+                    kill_group(group);
                     let _ = child.start_kill();
                     child.wait().await.ok()
                 }
             };
+            kill_group(group);
             self.event(Event::WorkerExited {
                 cause: ExitCause::Unloaded,
                 status: status.map(exit_info),
@@ -1114,6 +1364,9 @@ impl Owner {
             model: self.model.as_ref().map(|m| m.model_id.clone()),
             worker_pid: self.worker.as_ref().and_then(|w| w.pid),
             busy_until: self.busy_until,
+            info: self.info.clone(),
+            unload_at: self.idle_deadline().map(Instant::into_std),
+            warming: self.warming,
         }));
     }
 }
@@ -1156,6 +1409,12 @@ async fn sleep_until_opt(until: Option<Instant>) {
         Some(t) => sleep_until(t).await,
         None => std::future::pending().await,
     }
+}
+
+/// Ended by SIGKILL. utter's own kills go through other paths, so this one came from
+/// outside, most often macOS ending the process to free memory.
+fn killed_from_outside(status: ExitStatus) -> bool {
+    status.signal() == Some(rustix::process::Signal::KILL.as_raw())
 }
 
 fn exit_info(status: ExitStatus) -> ExitInfo {

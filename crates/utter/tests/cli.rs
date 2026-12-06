@@ -7,10 +7,17 @@ fn utter() -> Command {
 }
 
 #[test]
-fn worker_without_engine_exits_2() {
-    let out = utter().arg("worker").output().expect("run");
-    assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("without a speech engine"));
+fn worker_says_hello_and_exits_when_its_input_ends() {
+    let out = utter()
+        .arg("worker")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run");
+    assert!(out.status.success(), "{:?}", out.status);
+    let len = u32::from_le_bytes(out.stdout[..4].try_into().expect("length")) as usize;
+    let header = String::from_utf8_lossy(&out.stdout[4..4 + len]);
+    assert!(header.contains(r#""type":"hello""#), "{header}");
+    assert!(header.contains(utter_core::BUILD_ID), "{header}");
 }
 
 #[test]

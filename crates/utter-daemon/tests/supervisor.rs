@@ -145,21 +145,33 @@ async fn on_demand_load_is_ready_busy_not_loading() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn warm_shows_loading_and_jobs_get_not_ready() {
+async fn warm_keeps_ready_and_one_job_waits_for_it() {
     let (s, _) = start("slow-load-800.gguf");
     let s = Arc::new(s);
     let warm = tokio::spawn({
         let s = s.clone();
         async move { s.warm().await }
     });
-    wait_for("loading", || s.snapshot().state == State::Loading).await;
-    assert!(matches!(
-        s.transcribe(plain()).await,
-        Err(JobError::NotReady(NotReadyWhy::Loading))
-    ));
+    wait_for("warming", || s.snapshot().warming).await;
+    let snap = s.snapshot();
+    assert_eq!(snap.state, State::Ready, "a warm-up is not `loading`");
+    assert!(!snap.busy, "a warm-up is not busy");
+    let first = tokio::spawn({
+        let s = s.clone();
+        async move { s.transcribe(plain()).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        matches!(s.transcribe(plain()).await, Err(JobError::Busy { .. })),
+        "only one job waits; no queue"
+    );
+    let done = first
+        .await
+        .expect("join")
+        .expect("job waited for the warm-up");
+    assert!(done.load_ms.is_none(), "the warm-up did the load");
     warm.await.expect("join").expect("warm");
-    assert!(s.snapshot().loaded);
-    assert!(s.transcribe(plain()).await.expect("job").load_ms.is_none());
+    assert!(!s.snapshot().warming);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -193,9 +205,39 @@ async fn kill_9_mid_job_then_next_job_works() {
     kill_9(s.snapshot().worker_pid.expect("pid"));
     assert!(matches!(
         first.await.expect("join"),
-        Err(JobError::Failed(FailCause::Crashed))
+        Err(JobError::Failed(FailCause::Killed))
     ));
     s.transcribe(plain()).await.expect("next job");
+}
+
+/// A SIGKILL utter did not send (macOS ending the worker for memory) is not a crash:
+/// three in a row start no cool-down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outside_kills_are_not_crashes() {
+    let (s, _) = start("ok.gguf");
+    let s = Arc::new(s);
+    for _ in 0..3 {
+        let job = tokio::spawn({
+            let s = s.clone();
+            async move { s.transcribe(command(3, 300)).await }
+        });
+        wait_for("worker running a job", || {
+            s.snapshot().busy && s.snapshot().loaded
+        })
+        .await;
+        kill_9(s.snapshot().worker_pid.expect("pid"));
+        assert!(matches!(
+            job.await.expect("join"),
+            Err(JobError::Failed(FailCause::Killed))
+        ));
+    }
+    for _ in 0..3 {
+        s.transcribe(plain()).await.expect("load");
+        kill_9(s.snapshot().worker_pid.expect("pid"));
+        wait_for("not loaded", || s.snapshot().worker_pid.is_none()).await;
+    }
+    assert_eq!(s.snapshot().state, State::Ready);
+    s.transcribe(plain()).await.expect("no cool-down");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -533,7 +575,7 @@ async fn end_worker_mid_job_fails_job_and_cools_down() {
     s.end_worker(pid);
     assert!(matches!(
         task.await.expect("join"),
-        Err(JobError::Failed(FailCause::Crashed))
+        Err(JobError::Failed(FailCause::MemoryLimit))
     ));
     assert_eq!(s.snapshot().state, State::Error(ErrorReason::MemoryLimit));
     assert!(!pid_alive(pid));
@@ -653,7 +695,7 @@ async fn spawn_failure_is_reported() {
     let s = Supervisor::new(cfg);
     assert!(matches!(
         s.transcribe(plain()).await,
-        Err(JobError::Failed(FailCause::Crashed))
+        Err(JobError::Failed(FailCause::LoadCrashed))
     ));
     let mut saw = false;
     while let Ok(e) = events.try_recv() {
@@ -688,7 +730,7 @@ async fn crash_during_load_then_next_works() {
     let (s, _) = start("crash-load.gguf");
     assert!(matches!(
         s.transcribe(plain()).await,
-        Err(JobError::Failed(FailCause::Crashed))
+        Err(JobError::Failed(FailCause::LoadCrashed))
     ));
     s.set_model(Some(spec("ok.gguf", "m-1")));
     s.transcribe(plain()).await.expect("job");
@@ -758,4 +800,228 @@ async fn worker_spawn_waits_for_the_spawn_lock() {
         .expect("join")
         .expect("job runs once the lock is free");
     holder.join().expect("holder");
+}
+
+/// Runs the fake's "start a helper process" command and returns the helper's pid.
+async fn start_helper(s: &Supervisor) -> u32 {
+    let done = s.transcribe(command(7, 0)).await.expect("helper job");
+    done.transcript
+        .raw
+        .strip_prefix("helper ")
+        .and_then(|p| p.parse().ok())
+        .expect("helper pid")
+}
+
+async fn assert_gone(pid: u32) {
+    wait_for("helper process ended", || !pid_alive(pid)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_environment_is_only_the_allow_list() {
+    let (s, _) = start("ok.gguf");
+    let done = s.transcribe(command(8, 0)).await.expect("env job");
+    let names: Vec<&str> = done
+        .transcript
+        .raw
+        .split(',')
+        .filter(|n| !n.is_empty())
+        .collect();
+    // macOS's CoreFoundation adds __CF_USER_TEXT_ENCODING to a process by itself (a
+    // text-encoding hint, not something the daemon passed on).
+    let allowed = [
+        "HOME",
+        "TMPDIR",
+        "LANG",
+        "GGML_NO_BACKTRACE",
+        "__CF_USER_TEXT_ENCODING",
+    ];
+    assert!(
+        names.iter().all(|n| allowed.contains(n)),
+        "unexpected variables reached the worker: {names:?}"
+    );
+    assert!(names.contains(&"GGML_NO_BACKTRACE"), "{names:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn helper_process_dies_with_worker_on_timeout() {
+    let (s, _) = start("ok.gguf");
+    let helper = start_helper(&s).await;
+    let mut hang = command(2, 0);
+    hang.limit = Duration::from_millis(300);
+    assert!(matches!(s.transcribe(hang).await, Err(JobError::Timeout)));
+    assert_gone(helper).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn helper_process_dies_with_worker_on_idle_death() {
+    let (s, _) = start("ok.gguf");
+    let helper = start_helper(&s).await;
+    kill_9(s.snapshot().worker_pid.expect("pid"));
+    assert_gone(helper).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn helper_process_dies_with_worker_on_crash() {
+    let (s, _) = start("ok.gguf");
+    let helper = start_helper(&s).await;
+    let _ = s.transcribe(command(1, 0)).await;
+    assert_gone(helper).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn helper_process_dies_with_worker_on_unload() {
+    let (s, _) = start("ok.gguf");
+    let helper = start_helper(&s).await;
+    s.request_unload();
+    assert_gone(helper).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn helper_process_dies_with_worker_on_end_worker() {
+    let (s, _) = start("ok.gguf");
+    let helper = start_helper(&s).await;
+    let pid = s.snapshot().worker_pid.expect("pid");
+    s.end_worker(pid);
+    assert_gone(helper).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn helper_process_dies_with_worker_on_shutdown() {
+    let (s, _) = start("ok.gguf");
+    let helper = start_helper(&s).await;
+    s.shutdown().await;
+    assert_gone(helper).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn helper_process_dies_with_worker_on_cancel() {
+    let (s, _) = start("ok.gguf");
+    let s = Arc::new(s);
+    let helper = start_helper(&s).await;
+    let task = tokio::spawn({
+        let s = s.clone();
+        async move { s.transcribe(command(2, 0)).await }
+    });
+    wait_for("busy", || s.snapshot().busy).await;
+    task.abort();
+    assert_gone(helper).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_from_another_build_is_updated_error() {
+    let (mut cfg, _) = config(Some(spec("ok.gguf", "m-1")));
+    cfg.spawn.args = vec!["--hello-build".into(), "someone-else".into()];
+    let s = Supervisor::new(cfg);
+    assert!(matches!(
+        s.transcribe(plain()).await,
+        Err(JobError::NotReady(NotReadyWhy::Error(ErrorReason::Updated)))
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_model_is_unloaded_after_the_idle_time() {
+    let (s, _) = start("ok.gguf");
+    s.set_idle_unload(Some(Duration::from_millis(300)));
+    s.transcribe(plain()).await.expect("job");
+    assert!(s.snapshot().loaded);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(s.snapshot().loaded, "not before the idle time");
+    wait_for("unloaded", || {
+        !s.snapshot().loaded && s.snapshot().worker_pid.is_none()
+    })
+    .await;
+    assert_eq!(
+        s.snapshot().state,
+        State::Ready,
+        "still ready while unloaded"
+    );
+    s.transcribe(plain()).await.expect("loads again on demand");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_job_restarts_the_idle_time() {
+    let (s, _) = start("ok.gguf");
+    s.set_idle_unload(Some(Duration::from_millis(400)));
+    for _ in 0..4 {
+        s.transcribe(plain()).await.expect("job");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            s.snapshot().loaded,
+            "a job within the idle time keeps it loaded"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warm_without_a_job_is_still_unloaded_when_idle() {
+    let (s, _) = start("ok.gguf");
+    s.set_idle_unload(Some(Duration::from_millis(300)));
+    s.warm().await.expect("warm");
+    assert!(s.snapshot().loaded);
+    wait_for("unloaded", || !s.snapshot().loaded).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_idle_time_keeps_the_model_loaded() {
+    let (s, _) = start("ok.gguf");
+    s.set_idle_unload(Some(Duration::from_millis(200)));
+    s.set_idle_unload(None);
+    s.transcribe(plain()).await.expect("job");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(s.snapshot().loaded);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_load_leaves_only_a_load_failure() {
+    let (s, _) = start("x-fail-load.gguf");
+    let _ = s.transcribe(plain()).await;
+    assert_eq!(
+        s.snapshot().state,
+        State::Error(ErrorReason::ModelLoadFailed)
+    );
+    s.retry_load().await;
+    assert_eq!(s.snapshot().state, State::Ready);
+
+    let (cfg, _rx) = config(None);
+    let s = Supervisor::new(cfg);
+    s.retry_load().await;
+    assert_eq!(s.snapshot().state, State::Error(ErrorReason::NoModel));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn self_test_runs_its_jobs_while_loading_and_refuses_others() {
+    let (s, _) = start("ok.gguf");
+    let s = Arc::new(s);
+    let task = tokio::spawn({
+        let s = s.clone();
+        async move { s.self_test(vec![command(3, 30), plain()]).await }
+    });
+    wait_for("loading", || s.snapshot().state == State::Loading).await;
+    assert!(matches!(
+        s.transcribe(plain()).await,
+        Err(JobError::NotReady(NotReadyWhy::Loading))
+    ));
+    let results = task.await.expect("join").expect("self-test");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[1].transcript.raw, "fake transcript of 1000 ms");
+    assert!(results[0].compute_ms >= 300, "{}", results[0].compute_ms);
+    assert_eq!(s.snapshot().state, State::Ready);
+    assert!(s.snapshot().loaded);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn self_test_failure_is_reported_and_failed_self_test_is_an_error() {
+    let (s, _) = start("ok.gguf");
+    assert!(matches!(
+        s.self_test(vec![command(1, 0)]).await,
+        Err(JobError::Failed(FailCause::Crashed))
+    ));
+    assert_eq!(s.snapshot().state, State::Ready);
+    s.fail_self_test().await;
+    assert_eq!(
+        s.snapshot().state,
+        State::Error(ErrorReason::SelfTestFailed)
+    );
+    s.retry_load().await;
+    assert_eq!(s.snapshot().state, State::Ready, "utter reload tries again");
 }

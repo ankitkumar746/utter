@@ -12,6 +12,11 @@ clap = { version = "4", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 utter-core = { path = "../utter-core" }
 utter-daemon = { path = "../utter-daemon" }
+utter-engine = { path = "../utter-engine", features = ["real-engine"] }
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"
 
 [lints]
 workspace = true

@@ -7,9 +7,21 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# The real engine (transcribe.cpp, a C++ build). Off in the daemon crate's tests, which
+# use the fake worker; on in the `utter` binary.
+real-engine = ["dep:transcribe-cpp", "dep:transcribe-cpp-sys"]
+
 [dependencies]
 thiserror = "2"
+transcribe-cpp = { version = "=0.5.1", default-features = false, features = ["metal"], optional = true }
+# Pinned too: the bindings refuse a native library of another version (0.5.2 resolved
+# by default would fail every load).
+transcribe-cpp-sys = { version = "=0.5.1", default-features = false, optional = true }
 utter-core = { path = "../utter-core" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tempfile = "3"

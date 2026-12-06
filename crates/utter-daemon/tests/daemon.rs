@@ -617,3 +617,321 @@ async fn half_saved_config_never_shows_error() {
     d.handle.shutdown();
     let _ = d.task.await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn silence_detector_file_is_picked_up_and_dropped() {
+    let h = new_home(GOOD, true);
+    let d = launch(options(&h.home)).await;
+    wait_state(&h.home, "ready").await;
+    let (status, body) = transcribe(&h.home, &h.token, &wav(&[0; 16_000])).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["trimmed"], false, "no detector yet: {body}");
+
+    let vad = h.home.models_dir().join("ggml-silero-v6.2.0.bin");
+    std::fs::write(&vad, b"fake vad").expect("vad");
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, body) = transcribe(&h.home, &h.token, &wav(&[0; 16_000])).await;
+        if body["trimmed"] == true {
+            break;
+        }
+        assert!(Instant::now() < until, "detector never picked up: {body}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    std::fs::remove_file(&vad).expect("remove");
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, body) = transcribe(&h.home, &h.token, &wav(&[0; 16_000])).await;
+        if body["trimmed"] == false {
+            break;
+        }
+        assert!(Instant::now() < until, "removal never noticed: {body}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(wait_state(&h.home, "ready").await["state"], "ready");
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_unloads_after_the_configured_idle_minutes() {
+    let h = new_home(&format!("{GOOD}idle_unload_minutes = 2\n"), true);
+    let mut o = options(&h.home);
+    o.idle_minute = Duration::from_millis(150);
+    let d = launch(o).await;
+    wait_state(&h.home, "ready").await;
+    let (status, _) = transcribe(&h.home, &h.token, &wav(&[0; 16_000])).await;
+    assert_eq!(status, 200);
+    assert_eq!(health(&h.home).await["models"][0]["loaded"], true);
+    let until = Instant::now() + Duration::from_secs(5);
+    while health(&h.home).await["models"][0]["loaded"] != false {
+        assert!(Instant::now() < until, "never unloaded");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(health(&h.home).await["state"], "ready");
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unload_off_reloads_after_a_timed_out_job() {
+    let h = new_home(&format!("{GOOD}idle_unload_minutes = 0\n"), true);
+    let mut o = options(&h.home);
+    o.limit_cap = Some(Duration::from_millis(300));
+    let d = launch(o).await;
+    let until = Instant::now() + Duration::from_secs(5);
+    while health(&h.home).await["models"][0]["loaded"] != true {
+        assert!(Instant::now() < until, "never warmed at start");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (status, _) = transcribe(&h.home, &h.token, &command_wav(2, 0)).await;
+    assert_eq!(status, 504);
+    let until = Instant::now() + Duration::from_secs(5);
+    while health(&h.home).await["models"][0]["loaded"] != true {
+        assert!(
+            Instant::now() < until,
+            "not loaded again after the time-out"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_retries_a_model_that_failed_to_load() {
+    let h = new_home("model = \"x-fail-load\"\n", false);
+    std::fs::write(h.home.models_dir().join("x-fail-load.gguf"), b"fake").expect("model");
+    let d = launch(options(&h.home)).await;
+    wait_state(&h.home, "ready").await;
+    let (status, _) = transcribe(&h.home, &h.token, &wav(&[0; 16_000])).await;
+    assert_eq!(status, 503);
+    assert_eq!(health(&h.home).await["state"], "error");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        health(&h.home).await["state"],
+        "error",
+        "polls alone do not retry"
+    );
+    d.handle.reload();
+    wait_state(&h.home, "ready").await;
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+fn self_test_clips(cmd: i16) -> std::sync::Arc<utter_daemon::selftest::Clips> {
+    self_test_clips_with(cmd, 0, 2, 3)
+}
+
+fn self_test_clips_with(
+    cmd: i16,
+    arg: i16,
+    short_s: usize,
+    long_s: usize,
+) -> std::sync::Arc<utter_daemon::selftest::Clips> {
+    let clip = |seconds: usize| {
+        let mut s = vec![0i16; seconds * 16_000];
+        s[0] = MAGIC;
+        s[1] = cmd;
+        s[2] = arg;
+        utter_daemon::selftest::Clip {
+            wav: wav(&s).into(),
+            text: vec!["word"; seconds].join(" "),
+        }
+    };
+    std::sync::Arc::new(utter_daemon::selftest::Clips {
+        short: clip(short_s),
+        long: clip(long_s),
+    })
+}
+
+fn log_count(home: &UtterHome, needle: &str) -> usize {
+    std::fs::read_to_string(home.logs_dir().join("utter.log"))
+        .unwrap_or_default()
+        .matches(needle)
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn self_test_runs_once_per_build_and_model_file() {
+    let h = new_home(GOOD, true);
+    let mut o = options(&h.home);
+    o.selftest = Some(self_test_clips(10));
+    let d = launch(o.clone()).await;
+    let until = Instant::now() + Duration::from_secs(10);
+    while log_count(&h.home, "\"self_test_done\"") == 0 {
+        assert!(Instant::now() < until, "self-test never ran");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(log_count(&h.home, "\"result\":\"passed\""), 1);
+    let speed = h.home.state_dir().join("speed-ok.json");
+    wait_until("speed file", || speed.exists()).await;
+    let saved = std::fs::read_to_string(&speed).expect("speed file");
+    assert!(saved.contains(utter_core::BUILD_ID), "{saved}");
+    assert_eq!(health(&h.home).await["state"], "ready");
+    d.handle.shutdown();
+    let _ = d.task.await;
+
+    let d = launch(o).await;
+    wait_state(&h.home, "ready").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        log_count(&h.home, "\"self_test_done\""),
+        1,
+        "a plain restart does not run it again"
+    );
+    std::fs::write(h.home.models_dir().join("ok.gguf"), b"replaced").expect("replace");
+    let until = Instant::now() + Duration::from_secs(10);
+    while log_count(&h.home, "\"self_test_done\"") < 2 {
+        assert!(
+            Instant::now() < until,
+            "a replaced model file is tested again"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wrong_self_test_text_is_an_error_and_is_not_saved() {
+    let h = new_home(GOOD, true);
+    let mut o = options(&h.home);
+    o.selftest = Some(self_test_clips(11));
+    let d = launch(o).await;
+    let err = wait_state(&h.home, "error").await;
+    assert!(
+        err["detail"]
+            .as_str()
+            .is_some_and(|s| s.contains("self-test")),
+        "{err}"
+    );
+    assert_eq!(log_count(&h.home, "\"result\":\"wrong_text\""), 1);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        log_count(&h.home, "\"self_test_done\""),
+        1,
+        "not retried by polls"
+    );
+    let saved =
+        std::fs::read_to_string(h.home.state_dir().join("speed-ok.json")).unwrap_or_default();
+    assert!(!saved.contains(utter_core::BUILD_ID), "{saved}");
+    d.handle.reload();
+    let until = Instant::now() + Duration::from_secs(10);
+    while log_count(&h.home, "\"self_test_done\"") < 2 {
+        assert!(Instant::now() < until, "utter reload runs it again");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_over_the_memory_limit_is_ended() {
+    let h = new_home(
+        &format!("{GOOD}memory_target_mb = 60\nmemory_limit_mb = 120\n"),
+        true,
+    );
+    let mut o = options(&h.home);
+    o.memory_poll = Duration::from_millis(50);
+    let d = launch(o).await;
+    wait_state(&h.home, "ready").await;
+    let (status, body) = transcribe(&h.home, &h.token, &command_wav(6, 300)).await;
+    // Ended mid-job (a clean 500) or right after it.
+    assert!(status == 500 || status == 200, "{status} {body}");
+    let err = wait_state(&h.home, "error").await;
+    assert!(
+        err["detail"]
+            .as_str()
+            .is_some_and(|s| s.contains("memory limit")),
+        "{err}"
+    );
+    assert!(log_count(&h.home, "\"memory_limit\"") >= 1);
+    assert!(log_count(&h.home, "\"pressure_changed\"") >= 1);
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transcribe_done_carries_peak_memory_and_pressure() {
+    let h = new_home(GOOD, true);
+    let d = launch(options(&h.home)).await;
+    wait_state(&h.home, "ready").await;
+    let (status, _) = transcribe(&h.home, &h.token, &wav(&[0; 16_000])).await;
+    assert_eq!(status, 200);
+    let until = Instant::now() + Duration::from_secs(5);
+    let line = loop {
+        let text = std::fs::read_to_string(h.home.logs_dir().join("utter.log")).unwrap_or_default();
+        if let Some(l) = text.lines().find(|l| l.contains("\"transcribe_done\"")) {
+            break l.to_owned();
+        }
+        assert!(Instant::now() < until, "no transcribe_done");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(line.contains("\"peak_mb\":"), "{line}");
+    assert!(line.contains("\"pressure\":\""), "{line}");
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_self_test_is_not_saved_and_runs_again_later() {
+    let h = new_home(GOOD, true);
+    let mut o = options(&h.home);
+    // 1 s clips, 1.4 s per job: the long run is 5 s of audio in 1.4 s, a rate of 0.28.
+    o.selftest = Some(self_test_clips_with(10, 140, 1, 1));
+    o.self_test_retry = Duration::from_millis(300);
+    let d = launch(o).await;
+    let until = Instant::now() + Duration::from_secs(20);
+    while log_count(&h.home, "\"result\":\"slow\"") < 2 {
+        assert!(Instant::now() < until, "slow self-test not retried");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let saved =
+        std::fs::read_to_string(h.home.state_dir().join("speed-ok.json")).unwrap_or_default();
+    assert!(!saved.contains(utter_core::BUILD_ID), "not saved: {saved}");
+    assert_eq!(
+        health(&h.home).await["state"],
+        "ready",
+        "slow is not an error"
+    );
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+/// A model that failed its self-test stays in `error` when only the silence detector
+/// changes (the self-test runs untrimmed, so its verdict stands); a replaced model file
+/// is tested again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_self_test_stays_until_the_model_file_changes() {
+    let h = new_home(GOOD, true);
+    let mut o = options(&h.home);
+    o.selftest = Some(self_test_clips(11));
+    let d = launch(o).await;
+    wait_state(&h.home, "error").await;
+    std::fs::write(
+        h.home.models_dir().join(utter_daemon::daemon::VAD_FILE),
+        b"vad",
+    )
+    .expect("vad");
+    let until = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < until {
+        assert_eq!(
+            health(&h.home).await["state"],
+            "error",
+            "a failed model must not be served"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(log_count(&h.home, "\"result\":\"wrong_text\""), 1);
+    std::fs::write(h.home.models_dir().join("ok.gguf"), b"a new model").expect("model");
+    let until = Instant::now() + Duration::from_secs(10);
+    while log_count(&h.home, "\"result\":\"wrong_text\"") < 2 {
+        assert!(Instant::now() < until, "a new model file is tested");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    wait_state(&h.home, "error").await;
+    d.handle.shutdown();
+    let _ = d.task.await;
+}

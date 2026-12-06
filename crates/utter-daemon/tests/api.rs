@@ -30,11 +30,12 @@ struct Env {
     _stop: watch::Sender<bool>,
 }
 
+/// A model file name containing `with-vad` also gives the fake a silence detector.
 fn spec(file: &str) -> LoadSpec {
     LoadSpec {
         model_id: "m-1".parse().expect("id"),
         model_path: format!("/models/{file}").into(),
-        vad_path: None,
+        vad_path: file.contains("with-vad").then(|| "/models/vad.bin".into()),
     }
 }
 
@@ -89,6 +90,10 @@ async fn start_with(model: Option<&str>, settings: ApiSettings) -> Env {
         pools: pools.clone(),
         history,
         logger: logger.clone(),
+        speed: Default::default(),
+        bad: Default::default(),
+        draining: Default::default(),
+        last_job: Default::default(),
     });
     let sock = home.socket();
     let listener = server::bind(&sock).expect("bind");
@@ -296,7 +301,12 @@ async fn health_fields_match_contract() {
     let env = start("ok.gguf").await;
     let r = health(&env).await;
     assert_eq!(r.body["api"], serde_json::json!(["v1"]));
-    assert_eq!(r.body["version"], utter_core::VERSION);
+    assert_eq!(
+        r.body["version"],
+        utter_core::VERSION,
+        "plain x.y.z, as pinned"
+    );
+    assert_eq!(r.body["build"], utter_core::BUILD_ID);
     assert_eq!(r.body["state"], "ready");
     assert_eq!(
         r.body["models"],
@@ -380,8 +390,7 @@ async fn health_fast_in_every_state() {
         best_of(&env, 20).await < Duration::from_millis(100),
         "ready"
     );
-    let sup = env.app.supervisor.clone();
-    tokio::spawn(async move { sup.warm().await });
+    start_self_test(&env);
     wait_for("loading", || {
         env.app.supervisor.snapshot().state == utter_daemon::health::State::Loading
     })
@@ -711,13 +720,41 @@ async fn starting_and_loading_503() {
         model_missing: false,
         home_unsafe: false,
     }));
-    let sup = env.app.supervisor.clone();
-    tokio::spawn(async move { sup.warm().await });
+    start_self_test(&env);
     wait_for("loading", || {
         env.app.supervisor.snapshot().state == utter_daemon::health::State::Loading
     })
     .await;
     assert_error(&transcribe(&env, &plain_wav()).await, 503, "not_ready");
+}
+
+/// A request sent while `POST /v1/warm`'s load runs waits for it and is served; health
+/// stays `ready` meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_during_a_warm_up_is_served() {
+    let env = start("slow-load-800.gguf").await;
+    let sup = env.app.supervisor.clone();
+    tokio::spawn(async move { sup.warm().await });
+    wait_for("warming", || env.app.supervisor.snapshot().warming).await;
+    assert_eq!(health(&env).await.body["state"], "ready");
+    let r = transcribe(&env, &plain_wav()).await;
+    assert_eq!(r.status, 200, "{r:?}");
+}
+
+/// Starts the self-test (state `loading` while the slow model loads).
+fn start_self_test(env: &Env) {
+    use utter_daemon::selftest::{Clip, Clips, jobs};
+    let clip = Clip {
+        wav: plain_wav().into(),
+        text: "x".into(),
+    };
+    let jobs = jobs(&Clips {
+        short: clip.clone(),
+        long: clip,
+    })
+    .expect("jobs");
+    let sup = env.app.supervisor.clone();
+    tokio::spawn(async move { sup.self_test(jobs).await });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1012,5 +1049,389 @@ async fn other_audio_containers_415() {
         &transcribe(&env, b"plain junk bytes").await,
         400,
         "bad_audio",
+    );
+}
+
+// ---------- M4 additions: trimming, incomplete text, capabilities, hints ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reply_says_untrimmed_without_a_silence_detector_and_logs_it() {
+    let env = start("ok.gguf").await;
+    let r = transcribe(&env, &plain_wav()).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    assert_eq!(r.body["trimmed"], false, "{}", r.body);
+    assert!(r.body["speech_ms"].is_null(), "{}", r.body);
+    assert_eq!(r.body["incomplete"], false, "{}", r.body);
+    assert!(log_text(&env).contains("silence_trim_unavailable"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reply_carries_speech_ms_when_trimmed() {
+    let env = start("ok-with-vad.gguf").await;
+    let r = transcribe(&env, &plain_wav()).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    assert_eq!(r.body["trimmed"], true, "{}", r.body);
+    assert_eq!(r.body["speech_ms"], 1000, "{}", r.body);
+    assert!(!log_text(&env).contains("silence_trim_unavailable"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trim_silence_option_false_skips_trimming_for_that_request() {
+    let env = start("ok-with-vad.gguf").await;
+    let r = transcribe_parts(
+        &env,
+        &[
+            ("audio", &plain_wav()),
+            ("options", br#"{"trim_silence": false}"#),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, 200, "{r:?}");
+    assert_eq!(r.body["trimmed"], false, "{}", r.body);
+    assert!(!log_text(&env).contains("silence_trim_unavailable"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trim_silence_option_true_overrides_the_setting() {
+    let env = start_with(
+        Some("ok-with-vad.gguf"),
+        ApiSettings {
+            trim_silence: false,
+            ..test_settings()
+        },
+    )
+    .await;
+    let r = transcribe_parts(
+        &env,
+        &[
+            ("audio", &plain_wav()),
+            ("options", br#"{"trim_silence": true}"#),
+        ],
+    )
+    .await;
+    assert_eq!(r.body["trimmed"], true, "{}", r.body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trim_silence_option_of_the_wrong_type_is_bad_options() {
+    let env = start("ok.gguf").await;
+    let r = transcribe_parts(
+        &env,
+        &[
+            ("audio", &plain_wav()),
+            ("options", br#"{"trim_silence": "yes"}"#),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, 400, "{r:?}");
+    assert_eq!(r.body["error"], "bad_options");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incomplete_text_is_returned_and_flagged() {
+    let env = start("ok.gguf").await;
+    let r = transcribe(&env, &command_wav(9, 0)).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    assert_eq!(r.body["incomplete"], true, "{}", r.body);
+    assert!(r.body["text"].as_str().is_some_and(|t| !t.is_empty()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_lists_languages_and_hints_once_the_model_has_loaded() {
+    let env = start("ok.gguf").await;
+    let before = health(&env).await;
+    assert!(
+        before.body["models"][0].get("languages").is_none(),
+        "{}",
+        before.body
+    );
+    transcribe(&env, &plain_wav()).await;
+    let after = health(&env).await;
+    assert_eq!(
+        after.body["models"][0]["languages"],
+        serde_json::json!(["en"])
+    );
+    assert_eq!(after.body["models"][0]["hints"], false, "use_hints is off");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hints_reach_the_engine_only_with_use_hints_on() {
+    let hints = br#"{"hints": ["htmx"]}"#;
+    let off = start("ok.gguf").await;
+    let r = transcribe_parts(&off, &[("audio", &plain_wav()), ("options", hints)]).await;
+    assert_eq!(r.body["hints_used"], false, "{}", r.body);
+    let on = start_with(
+        Some("ok.gguf"),
+        ApiSettings {
+            use_hints: true,
+            ..test_settings()
+        },
+    )
+    .await;
+    let r = transcribe_parts(&on, &[("audio", &plain_wav()), ("options", hints)]).await;
+    assert_eq!(r.body["hints_used"], true, "{}", r.body);
+    assert_eq!(health(&on).await.body["models"][0]["hints"], true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jobs_with_enough_speech_teach_the_speed() {
+    let env = start("ok-with-vad.gguf").await;
+    let file = env.home.state_dir().join("speed-m-1.json");
+    env.app.speed.set(Some(file.clone()), Default::default());
+    transcribe(&env, &wav(&[0; 16_000 * 2])).await;
+    assert!(
+        env.app.speed.current().1.samples.is_empty(),
+        "2 s is too short"
+    );
+    let r = transcribe(&env, &wav(&[0; 16_000 * 4])).await;
+    assert_eq!(r.body["speech_ms"], 4000, "{}", r.body);
+    assert_eq!(env.app.speed.current().1.samples.len(), 1);
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while !std::fs::read_to_string(&file).is_ok_and(|s| s.contains("samples\":[")) {
+        assert!(
+            std::time::Instant::now() < until,
+            "speed file never written"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+// ---------- POST /v1/warm and GET /v1/status ----------
+
+async fn warm(env: &Env, token: Option<&str>) -> Reply {
+    let auth = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
+    send_raw(
+        env,
+        &format!("POST /v1/warm HTTP/1.1\r\nHost: utter\r\n{auth}Content-Length: 0\r\n\r\n"),
+        b"",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warm_needs_a_token() {
+    let env = start("ok.gguf").await;
+    assert_error(&warm(&env, None).await, 401, "unauthorized");
+    assert_error(&warm(&env, Some("nope")).await, 401, "unauthorized");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warm_starts_loading_and_is_a_no_op_when_loaded() {
+    let env = start("slow-load-300.gguf").await;
+    let token = env.token.clone();
+    let r = warm(&env, Some(&token)).await;
+    assert_eq!(r.status, 202, "{r:?}");
+    assert_eq!(r.body["state"], "loading", "{r:?}");
+    wait_for("loaded", || env.app.supervisor.snapshot().loaded).await;
+    let r = warm(&env, Some(&token)).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    assert_eq!(r.body["state"], "ready", "{r:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warm_in_error_is_not_ready() {
+    let env = start("ok.gguf").await;
+    env.app.supervisor.set_model(None);
+    wait_for("error", || {
+        matches!(
+            env.app.supervisor.snapshot().state,
+            utter_daemon::health::State::Error(_)
+        )
+    })
+    .await;
+    let token = env.token.clone();
+    assert_error(&warm(&env, Some(&token)).await, 503, "not_ready");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warm_wrong_method_is_405() {
+    let env = start("ok.gguf").await;
+    assert_error(&get(&env, "/v1/warm", "").await, 405, "method_not_allowed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_needs_a_token() {
+    let env = start("ok.gguf").await;
+    assert_error(&get(&env, "/v1/status", "").await, 401, "unauthorized");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_shows_memory_speed_and_model() {
+    let env = start("ok.gguf").await;
+    transcribe(&env, &plain_wav()).await;
+    let auth = format!("Authorization: Bearer {}\r\n", env.token);
+    let r = get(&env, "/v1/status", &auth).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    let b = &r.body;
+    assert_eq!(b["state"], "ready", "{b}");
+    assert_eq!(b["version"], utter_core::VERSION);
+    assert_eq!(b["build"], utter_core::BUILD_ID);
+    assert_eq!(b["model"]["id"], "m-1", "{b}");
+    assert_eq!(b["model"]["loaded"], true, "{b}");
+    assert!(
+        b["memory"]["daemon_mb"].as_u64().is_some_and(|m| m > 0),
+        "{b}"
+    );
+    assert!(b["memory"]["worker_mb"].as_u64().is_some(), "{b}");
+    assert!(b["memory"]["worker_peak_mb"].as_u64().is_some(), "{b}");
+    assert_eq!(b["memory"]["target_mb"], 450, "{b}");
+    assert_eq!(b["memory"]["limit_mb"], 1536, "{b}");
+    assert!(b["memory"]["pressure"].is_string(), "{b}");
+    assert!(b["speed"]["ms_per_s"].as_u64().is_some(), "{b}");
+    assert_eq!(b["speed"]["samples"], 0, "{b}");
+    assert!(b["speed"]["self_test"].is_null(), "{b}");
+    assert_eq!(b["trim_silence"], true, "{b}");
+    assert_eq!(b["busy"], false, "{b}");
+    assert_eq!(b["limits"]["one_minute_clip_s"], 30, "the floor: {b}");
+    assert_eq!(b["last_job"]["audio_ms"], 1000, "{b}");
+    assert!(b["last_job"]["ms"].as_u64().is_some(), "{b}");
+    assert!(b["last_job"]["age_s"].as_u64().is_some(), "{b}");
+    assert!(
+        b["unload_in_s"].is_null(),
+        "no idle unload set in this test: {b}"
+    );
+    env.app
+        .supervisor
+        .set_idle_unload(Some(Duration::from_secs(300)));
+    transcribe(&env, &plain_wav()).await;
+    let b = get(&env, "/v1/status", &auth).await.body;
+    assert!(
+        b["unload_in_s"]
+            .as_u64()
+            .is_some_and(|s| (295..=300).contains(&s)),
+        "{b}"
+    );
+}
+
+// ---------- recordings that keep failing (M4-c) ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recording_that_crashes_twice_is_refused_at_once() {
+    let env = start("ok.gguf").await;
+    let crash = command_wav(1, 0);
+    let first = transcribe(&env, &crash).await;
+    assert_eq!(first.status, 500, "{first:?}");
+    assert_eq!(transcribe(&env, &crash).await.status, 500);
+    let third = transcribe(&env, &crash).await;
+    assert_eq!(third.status, first.status, "{third:?}");
+    assert_eq!(third.body["error"], first.body["error"]);
+    // Had the third run, it would be the third crash in a row: the crash-loop error.
+    let other = transcribe(&env, &plain_wav()).await;
+    assert_eq!(
+        other.status, 200,
+        "not run again, and others are served: {other:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recording_that_times_out_twice_is_refused_with_the_timeout() {
+    let env = start_with(
+        Some("ok.gguf"),
+        ApiSettings {
+            limit_cap: Some(Duration::from_millis(300)),
+            ..test_settings()
+        },
+    )
+    .await;
+    let hang = command_wav(2, 0);
+    assert_eq!(transcribe(&env, &hang).await.status, 504);
+    assert_eq!(transcribe(&env, &hang).await.status, 504);
+    let started = Instant::now();
+    let third = transcribe(&env, &hang).await;
+    assert_error(&third, 504, "timeout");
+    assert!(
+        started.elapsed() < Duration::from_millis(250),
+        "answered at once"
+    );
+}
+
+// ---------- refusals drain the upload first (Q1 = A) ----------
+
+/// Sends the whole request the way most HTTP libraries do (no waiting after the
+/// headers); `None` if writing failed, as a strict client would then give up.
+async fn send_strict(env: &Env, head: &str, body: &[u8]) -> Option<Reply> {
+    let mut s = UnixStream::connect(&env.sock).await.expect("connect");
+    s.write_all(head.as_bytes()).await.ok()?;
+    s.write_all(body).await.ok()?;
+    Some(read_reply(&mut s).await)
+}
+
+fn big_upload() -> Vec<u8> {
+    multipart(&[("audio", &wav(&vec![0i16; 16_000 * 150]))])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn busy_refusal_reaches_a_client_that_sends_everything() {
+    let env = start("ok.gguf").await;
+    let env = Arc::new(env);
+    let first = tokio::spawn({
+        let env = env.clone();
+        async move { transcribe(&env, &command_wav(3, 150)).await }
+    });
+    wait_for("busy", || env.app.supervisor.snapshot().busy).await;
+    let body = big_upload();
+    let head = post_head(
+        Some(&env.token),
+        body.len(),
+        &format!("multipart/form-data; boundary={BOUNDARY}"),
+    );
+    let r = send_strict(&env, &head, &body)
+        .await
+        .expect("the whole upload was accepted");
+    assert_error(&r, 429, "busy");
+    assert!(r.header("retry-after").is_some(), "{r:?}");
+    assert_eq!(first.await.expect("join").status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unauthorized_refusal_reaches_a_client_that_sends_everything() {
+    let env = start("ok.gguf").await;
+    let body = big_upload();
+    let head = post_head(
+        Some("not-a-token"),
+        body.len(),
+        &format!("multipart/form-data; boundary={BOUNDARY}"),
+    );
+    let r = send_strict(&env, &head, &body)
+        .await
+        .expect("the whole upload was accepted");
+    assert_error(&r, 401, "unauthorized");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_asks_first_is_refused_without_sending_audio() {
+    let env = start("ok.gguf").await;
+    let body = big_upload();
+    let head = post_head(
+        Some("not-a-token"),
+        body.len(),
+        &format!("multipart/form-data; boundary={BOUNDARY}"),
+    )
+    .replace("\r\n\r\n", "\r\nExpect: 100-continue\r\n\r\n");
+    let mut s = UnixStream::connect(&env.sock).await.expect("connect");
+    s.write_all(head.as_bytes()).await.expect("head");
+    let r = read_reply(&mut s).await;
+    assert_error(&r, 401, "unauthorized");
+    assert!(!r.head.contains("100 Continue"), "{r:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stalled_upload_is_refused_after_the_drain_window() {
+    let env = start("ok.gguf").await;
+    let head = post_head(
+        Some("not-a-token"),
+        5_000_000,
+        &format!("multipart/form-data; boundary={BOUNDARY}"),
+    );
+    let mut s = UnixStream::connect(&env.sock).await.expect("connect");
+    s.write_all(head.as_bytes()).await.expect("head");
+    s.write_all(&[0u8; 1000]).await.expect("some body");
+    let started = Instant::now();
+    let r = read_reply(&mut s).await;
+    assert_error(&r, 401, "unauthorized");
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_millis(1_500) && waited < Duration::from_secs(4),
+        "{waited:?}"
     );
 }

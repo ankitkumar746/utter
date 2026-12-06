@@ -27,6 +27,8 @@ pub enum LogEvent {
     DaemonStarted {
         /// utter's version.
         version: &'static str,
+        /// The build ID.
+        build: &'static str,
     },
     /// The daemon is shutting down.
     DaemonStopping,
@@ -49,7 +51,14 @@ pub enum LogEvent {
         ms: u64,
         /// Model ID.
         model: ModelId,
+        /// The worker's highest memory footprint so far, in MB, if it could be read.
+        peak_mb: Option<u64>,
+        /// macOS's memory pressure when the job ended.
+        pressure: &'static str,
     },
+    /// A job asked for silence trimming but ran untrimmed (the silence detector is
+    /// missing or failed).
+    SilenceTrimUnavailable,
     /// A transcription failed.
     TranscribeFailed {
         /// Which client asked.
@@ -77,6 +86,23 @@ pub enum LogEvent {
         code: Option<i32>,
         /// The signal that ended it, if any.
         signal: Option<i32>,
+    },
+    /// The self-test finished.
+    SelfTestDone {
+        /// "passed", "slow", "wrong_text", "error" or "bad_clip".
+        result: &'static str,
+        /// Milliseconds of compute per second of audio on the long run, when measured.
+        ms_per_s: Option<u64>,
+    },
+    /// macOS's memory pressure level changed.
+    PressureChanged {
+        /// The new level, as a fixed name.
+        level: &'static str,
+    },
+    /// The worker went over the memory target (once per worker).
+    MemoryOverTarget {
+        /// Its footprint in MB.
+        mb: u64,
     },
     /// The model was loaded.
     ModelLoaded {
@@ -143,10 +169,14 @@ impl LogEvent {
             LogEvent::DaemonStopping => "daemon_stopping",
             LogEvent::RequestRejected { .. } => "request_rejected",
             LogEvent::TranscribeDone { .. } => "transcribe_done",
+            LogEvent::SilenceTrimUnavailable => "silence_trim_unavailable",
             LogEvent::TranscribeFailed { .. } => "transcribe_failed",
             LogEvent::ConfigInvalid { .. } => "config_invalid",
             LogEvent::WorkerStarted { .. } => "worker_started",
             LogEvent::WorkerExited { .. } => "worker_exited",
+            LogEvent::SelfTestDone { .. } => "self_test_done",
+            LogEvent::PressureChanged { .. } => "pressure_changed",
+            LogEvent::MemoryOverTarget { .. } => "memory_over_target",
             LogEvent::ModelLoaded { .. } => "model_loaded",
             LogEvent::SpawnFailed { .. } => "spawn_failed",
             LogEvent::EnteredError { .. } => "entered_error",
@@ -167,7 +197,12 @@ impl LogEvent {
 
     fn fields(&self) -> Vec<(&'static str, Value<'_>)> {
         match self {
-            LogEvent::DaemonStarted { version } => vec![("version", Value::Str(version))],
+            LogEvent::DaemonStarted { version, build } => {
+                vec![
+                    ("version", Value::Str(version)),
+                    ("build", Value::Str(build)),
+                ]
+            }
             LogEvent::DaemonStopping => vec![],
             LogEvent::RequestRejected { status, code } => {
                 vec![
@@ -181,13 +216,23 @@ impl LogEvent {
                 audio_ms,
                 ms,
                 model,
+                peak_mb,
+                pressure,
             } => vec![
                 ("client", Value::Str(client.as_str())),
                 ("id", Value::Str(id.as_str())),
                 ("audio_ms", Value::Num(*audio_ms)),
                 ("ms", Value::Num(*ms)),
                 ("model", Value::Str(model.as_str())),
+                ("peak_mb", peak_mb.map_or(Value::Null, Value::Num)),
+                ("pressure", Value::Str(pressure)),
             ],
+            LogEvent::SelfTestDone { result, ms_per_s } => vec![
+                ("result", Value::Str(result)),
+                ("ms_per_s", ms_per_s.map_or(Value::Null, Value::Num)),
+            ],
+            LogEvent::PressureChanged { level } => vec![("level", Value::Str(level))],
+            LogEvent::MemoryOverTarget { mb } => vec![("mb", Value::Num(*mb))],
             LogEvent::TranscribeFailed { client, id, code } => vec![
                 ("client", Value::Str(client.as_str())),
                 ("id", Value::Str(id.as_str())),
@@ -209,7 +254,9 @@ impl LogEvent {
             LogEvent::ModelLoaded { load_ms } => vec![("load_ms", Value::Num(*load_ms))],
             LogEvent::SpawnFailed { kind } => vec![("kind", Value::Str(kind))],
             LogEvent::EnteredError { reason } => vec![("reason", Value::Str(reason))],
-            LogEvent::LeftError | LogEvent::ConfigReloaded => vec![],
+            LogEvent::LeftError | LogEvent::ConfigReloaded | LogEvent::SilenceTrimUnavailable => {
+                vec![]
+            }
             LogEvent::HistoryWriteFailed { id, kind } => {
                 vec![("id", Value::Str(id.as_str())), ("kind", Value::Str(kind))]
             }
@@ -455,12 +502,17 @@ mod tests {
             audio_ms: 14230,
             ms: 812,
             model: "parakeet-unified-en-0.6b".parse().expect("model"),
+            peak_mb: Some(231),
+            pressure: "warning",
         }
     }
 
     fn all_events() -> Vec<LogEvent> {
         vec![
-            LogEvent::DaemonStarted { version: "0.1.0" },
+            LogEvent::DaemonStarted {
+                version: "0.1.0",
+                build: "0123456789ab",
+            },
             LogEvent::DaemonStopping,
             LogEvent::RequestRejected {
                 status: 401,
@@ -545,7 +597,7 @@ mod tests {
             format!(
                 "{{\"ts\":\"2026-11-28T23:10:00.123Z\",\"level\":\"info\",\"event\":\"transcribe_done\",\
                  \"client\":\"switchboard\",\"id\":\"{}\",\"audio_ms\":14230,\"ms\":812,\
-                 \"model\":\"parakeet-unified-en-0.6b\"}}",
+                 \"model\":\"parakeet-unified-en-0.6b\",\"peak_mb\":231,\"pressure\":\"warning\"}}",
                 "0".repeat(26)
             )
         );

@@ -1,11 +1,12 @@
 //! The contract's two endpoints: `GET /v1/health` and `POST /v1/transcribe`.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::{Method, Request, Response};
 use serde_json::{Value, json};
@@ -58,12 +59,14 @@ pub struct DaemonState {
 /// Settings the API uses, replaced as a whole on reload.
 #[derive(Debug, Clone)]
 pub struct ApiSettings {
-    /// Whether silence is trimmed.
+    /// Whether silence is trimmed (a request may override it).
     pub trim_silence: bool,
+    /// Whether apps' vocabulary hints reach the model.
+    pub use_hints: bool,
+    /// The memory target, limit and unload setting.
+    pub memory: crate::memory::Limits,
     /// How many recordings are kept.
     pub keep_recordings: u8,
-    /// Seconds of compute per second of audio.
-    pub speed: f64,
     /// The job limit's floor (30 s).
     pub job_floor: Duration,
     /// Time for the whole upload (30 s).
@@ -78,8 +81,9 @@ impl Default for ApiSettings {
     fn default() -> Self {
         ApiSettings {
             trim_silence: true,
+            use_hints: false,
+            memory: crate::memory::Limits::default(),
             keep_recordings: 3,
-            speed: crate::limit::DEFAULT_SPEED,
             job_floor: crate::limit::JOB_FLOOR,
             body_window: Duration::from_secs(30),
             load_estimate: crate::limit::DEFAULT_LOAD_ESTIMATE,
@@ -105,6 +109,14 @@ pub struct App {
     pub history: History,
     /// The log.
     pub logger: Logger,
+    /// The learned speed of the active model.
+    pub speed: Arc<crate::speed::Active>,
+    /// Recordings that keep failing.
+    pub bad: crate::badjobs::BadJobs,
+    /// A refused upload is being drained (one at a time).
+    pub draining: std::sync::atomic::AtomicBool,
+    /// The last finished job: audio length, wall time, when.
+    pub last_job: std::sync::Mutex<Option<(u64, u64, std::time::Instant)>>,
 }
 
 /// The request handler for the server.
@@ -124,6 +136,10 @@ async fn route(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp {
         ("/v1/health", _) => method_not_allowed(app, "GET"),
         ("/v1/transcribe", &Method::POST) => transcribe(app, req, conn).await,
         ("/v1/transcribe", _) => method_not_allowed(app, "POST"),
+        ("/v1/warm", &Method::POST) => warm(app, &req),
+        ("/v1/warm", _) => method_not_allowed(app, "POST"),
+        ("/v1/status", &Method::GET) => status(app, &req),
+        ("/v1/status", _) => method_not_allowed(app, "GET"),
         _ => reject(app, 404, ErrorCode::NotFound, "no such endpoint"),
     }
 }
@@ -145,11 +161,25 @@ pub fn health(app: &App) -> Value {
     };
     let models = snap.model.as_ref().map_or_else(
         || json!([]),
-        |m| json!([{"id": m.as_str(), "loaded": snap.loaded}]),
+        |m| {
+            let mut model = json!({"id": m.as_str(), "loaded": snap.loaded});
+            if let Some(info) = &snap.info {
+                let languages: Vec<String> = info
+                    .languages
+                    .iter()
+                    .map(|l| clean_lang(l))
+                    .filter(|l| l != "und")
+                    .collect();
+                model["languages"] = json!(languages);
+                model["hints"] = json!(info.supports_hints && app.settings.load().use_hints);
+            }
+            json!([model])
+        },
     );
     let mut out = json!({
         "api": ["v1"],
         "version": utter_core::VERSION,
+        "build": utter_core::BUILD_ID,
         "state": state,
         "models": models,
         "busy": snap.busy || app.pools.working_busy(),
@@ -179,39 +209,122 @@ fn daemon_reason(daemon: &DaemonState) -> Option<String> {
         .then(|| "the model file is missing; run `utter models download`".into())
 }
 
-async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp {
+/// The client named by the request's token, if it is valid.
+fn authorize(app: &App, req: &Request<Incoming>) -> Option<ClientName> {
+    bearer(req).and_then(|t| app.tokens.load().verify(t))
+}
+
+/// The 401 answer.
+fn unauthorized(app: &App) -> Resp {
+    let mut r = reject(
+        app,
+        401,
+        ErrorCode::Unauthorized,
+        "a valid client token is required",
+    );
+    r.headers_mut().insert(
+        "www-authenticate",
+        hyper::header::HeaderValue::from_static("Bearer"),
+    );
+    r
+}
+
+/// `POST /v1/warm`: starts loading the model so the next transcription does not wait
+/// for it. 202 when a load was started (or is under way), 200 when already loaded.
+fn warm(app: &App, req: &Request<Incoming>) -> Resp {
     if let Some(why) = daemon_reason(&app.state.load()) {
         return reject(app, 503, ErrorCode::NotReady, &why);
     }
-    let Some(client) = bearer(&req).and_then(|t| app.tokens.load().verify(t)) else {
-        let mut r = reject(
-            app,
-            401,
-            ErrorCode::Unauthorized,
-            "a valid client token is required",
-        );
-        r.headers_mut().insert(
-            "www-authenticate",
-            hyper::header::HeaderValue::from_static("Bearer"),
-        );
-        return r;
-    };
+    if authorize(app, req).is_none() {
+        return unauthorized(app);
+    }
     let snap = app.supervisor.snapshot();
     match snap.state {
-        State::Loading => {
-            return reject(app, 503, ErrorCode::NotReady, LOADING);
-        }
         State::Error(reason) => return reject(app, 503, ErrorCode::NotReady, reason.detail()),
+        State::Loading => return respond(202, &json!({"state": "loading"})),
+        State::Ready if snap.warming => return respond(202, &json!({"state": "loading"})),
+        State::Ready if snap.loaded || snap.busy => {
+            return respond(200, &json!({"state": "ready"}));
+        }
         State::Ready => {}
     }
-    if snap.busy {
-        return busy(app, retry_after(&snap));
+    let supervisor = app.supervisor.clone();
+    tokio::spawn(async move {
+        let _ = supervisor.warm().await;
+    });
+    respond(202, &json!({"state": "loading"}))
+}
+
+/// `GET /v1/status`: live numbers for `utter status`.
+fn status(app: &App, req: &Request<Incoming>) -> Resp {
+    if authorize(app, req).is_none() {
+        return unauthorized(app);
     }
-    if content_length(&req).is_some_and(|n| n > MAX_BODY_BYTES) {
-        return reject(app, 413, ErrorCode::TooLarge, TOO_LARGE);
+    let health = health(app);
+    let snap = app.supervisor.snapshot();
+    let settings = app.settings.load();
+    let mb = |b: u64| b >> 20;
+    let daemon = crate::memory::footprint(std::process::id());
+    let worker = snap.worker_pid.and_then(crate::memory::footprint);
+    let (_, record) = app.speed.current();
+    let ms_per_s = |rate: f64| (rate * 1000.0).round() as u64;
+    let model = health["models"]
+        .as_array()
+        .and_then(|m| m.first())
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mut out = json!({
+        "state": health["state"],
+        "version": utter_core::VERSION,
+        "build": utter_core::BUILD_ID,
+        "model": model,
+        "busy": health["busy"],
+        "memory": {
+            "daemon_mb": daemon.map(|f| mb(f.now)),
+            "daemon_peak_mb": daemon.map(|f| mb(f.peak)),
+            "worker_mb": worker.map(|f| mb(f.now)),
+            "worker_peak_mb": worker.map(|f| mb(f.peak)),
+            "target_mb": mb(settings.memory.target),
+            "limit_mb": mb(settings.memory.limit),
+            "pressure": crate::memory::pressure().as_str(),
+        },
+        "speed": {
+            "ms_per_s": ms_per_s(record.speed()),
+            "samples": record.samples.len(),
+            "self_test": record.self_test.as_ref().map(|t| json!({
+                "ms_per_s": ms_per_s(t.long_rate),
+                "build": t.build,
+            })),
+        },
+        "limits": {
+            "one_minute_clip_s": job_limit(60_000, record.speed(), settings.job_floor).as_secs(),
+        },
+        "last_job": app.last_job.lock().unwrap_or_else(std::sync::PoisonError::into_inner).map(
+            |(audio_ms, ms, at)| json!({
+                "audio_ms": audio_ms,
+                "ms": ms,
+                "age_s": at.elapsed().as_secs(),
+            }),
+        ),
+        "unload_in_s": snap.unload_at.map(|at| {
+            at.saturating_duration_since(std::time::Instant::now()).as_secs()
+        }),
+        "trim_silence": settings.trim_silence,
+        "use_hints": settings.use_hints,
+    });
+    if let Some(detail) = health.get("detail") {
+        out["detail"] = detail.clone();
     }
-    let Some(_working) = conn.to_working() else {
-        return busy(app, 1);
+    respond(200, &out)
+}
+
+async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp {
+    let (client, _working) = match admit(app, &req, &conn) {
+        Ok(admitted) => admitted,
+        Err(refusal) => {
+            drain(app, req).await;
+            return *refusal;
+        }
     };
     let settings = app.settings.load_full();
     let Some(boundary) = req
@@ -284,14 +397,16 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
         Arc::from(&upload[..])
     };
     let id = new_id();
-    let mut limit = job_limit(info.duration_ms, settings.speed, settings.job_floor);
+    let trim_silence = opts.trim_silence.unwrap_or(settings.trim_silence);
+    let speed = app.speed.speed();
+    let mut limit = job_limit(info.duration_ms, speed, settings.job_floor);
     if let Some(cap) = settings.limit_cap {
         limit = limit.min(cap);
     }
     let loaded = app.supervisor.snapshot().loaded;
     let expected = estimate(
         info.duration_ms,
-        settings.speed,
+        speed,
         (!loaded).then_some(settings.load_estimate),
     );
     let job = Job {
@@ -300,8 +415,12 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
         pcm: info.pcm.clone(),
         opts: JobOptions {
             lang: opts.lang.clone(),
-            hints: opts.hints.clone(),
-            trim_silence: settings.trim_silence,
+            hints: if settings.use_hints {
+                opts.hints.clone()
+            } else {
+                Vec::new()
+            },
+            trim_silence,
         },
         limit,
         estimate: Some(expected),
@@ -312,19 +431,41 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
         id: id.clone(),
     };
     let started = Instant::now();
-    let result = tokio::select! {
-        result = app.supervisor.transcribe(job) => result,
+    let fingerprint = crate::badjobs::fingerprint(&audio[info.pcm.clone()]);
+    let result = if let Some(before) = app.bad.refuse(&fingerprint) {
+        // Failed twice already: answered at once with the error it got (M4-c).
+        Err(before)
+    } else {
+        tokio::select! {
+            result = app.supervisor.transcribe(job) => result,
         () = conn.hung_up() => {
-            // The client is gone; `gone` logs the cancellation when dropped.
-            return close_silently();
+                // The client is gone; `gone` logs the cancellation when dropped.
+                return close_silently();
+            }
         }
     };
+    if let Err(e) = &result {
+        app.bad.failed(fingerprint, e);
+    }
     gone.logger = None;
     let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     match result {
         Ok(done) => {
+            *app.last_job
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some((info.duration_ms, ms, std::time::Instant::now()));
             let raw = clean_text(&done.transcript.raw);
             let lang = clean_lang(&done.transcript.lang);
+            let speech_ms = done.transcript.speech_ms;
+            if app.speed.add_sample(done.compute_ms, speech_ms) {
+                let speed = app.speed.clone();
+                tokio::task::spawn_blocking(move || speed.save());
+            }
+            if trim_silence && speech_ms.is_none() {
+                app.logger
+                    .log(LogLevel::Warn, LogEvent::SilenceTrimUnavailable);
+            }
             app.logger.log(
                 LogLevel::Info,
                 LogEvent::TranscribeDone {
@@ -333,6 +474,13 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
                     audio_ms: info.duration_ms,
                     ms,
                     model: done.model.clone(),
+                    peak_mb: app
+                        .supervisor
+                        .snapshot()
+                        .worker_pid
+                        .and_then(crate::memory::footprint)
+                        .map(|f| f.peak >> 20),
+                    pressure: crate::memory::pressure().as_str(),
                 },
             );
             let reply = json!({
@@ -344,6 +492,9 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
                 "ms": ms,
                 "audio_ms": info.duration_ms,
                 "hints_used": done.transcript.hints_used,
+                "trimmed": speech_ms.is_some(),
+                "speech_ms": speech_ms,
+                "incomplete": done.transcript.incomplete,
             });
             let response = respond(200, &reply);
             if opts.keep && settings.keep_recordings > 0 {
@@ -357,7 +508,7 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
                         engine_version: utter_engine::ENGINE_VERSION.to_owned(),
                         lang: Some(lang),
                         hint_count: opts.hints.len(),
-                        trim_silence: settings.trim_silence,
+                        trim_silence: speech_ms.is_some(),
                         hints_used: done.transcript.hints_used,
                         raw,
                         audio_ms: info.duration_ms,
@@ -390,6 +541,114 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
             }
             r
         }
+    }
+}
+
+/// The checks made before reading the body: the client and a working slot, or the
+/// refusal.
+fn admit(
+    app: &App,
+    req: &Request<Incoming>,
+    conn: &Conn,
+) -> Result<(ClientName, crate::pools::Working), Box<Resp>> {
+    if let Some(why) = daemon_reason(&app.state.load()) {
+        return Err(Box::new(reject(app, 503, ErrorCode::NotReady, &why)));
+    }
+    let Some(client) = authorize(app, req) else {
+        return Err(Box::new(unauthorized(app)));
+    };
+    let snap = app.supervisor.snapshot();
+    match snap.state {
+        State::Loading => return Err(Box::new(reject(app, 503, ErrorCode::NotReady, LOADING))),
+        State::Error(reason) => {
+            return Err(Box::new(reject(
+                app,
+                503,
+                ErrorCode::NotReady,
+                reason.detail(),
+            )));
+        }
+        State::Ready => {}
+    }
+    if snap.busy {
+        return Err(Box::new(busy(app, retry_after(&snap))));
+    }
+    if content_length(req).is_some_and(|n| n > MAX_BODY_BYTES) {
+        return Err(Box::new(reject(app, 413, ErrorCode::TooLarge, TOO_LARGE)));
+    }
+    match conn.to_working() {
+        Some(working) => Ok((client, working)),
+        None => Err(Box::new(busy(app, 1))),
+    }
+}
+
+/// How long a refused upload is read and thrown away before the refusal is sent.
+pub const DRAIN_WINDOW: Duration = Duration::from_secs(2);
+
+/// Reads and throws away a refused request's body (at most its declared length, at most
+/// [`DRAIN_WINDOW`], one request at a time), so a client that sends everything without
+/// waiting can finish writing and read the refusal (Q1). Not for a client that sent
+/// `Expect: 100-continue`: reading would invite the upload it never needs to send.
+async fn drain(app: &App, req: Request<Incoming>) {
+    let asks_first = req
+        .headers()
+        .get(hyper::header::EXPECT)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"));
+    let Some(len) = content_length(&req).filter(|n| *n > 0 && *n <= MAX_BODY_BYTES) else {
+        return;
+    };
+    if asks_first {
+        return;
+    }
+    let Some(_claim) = Claim::take(&app.draining) else {
+        return;
+    };
+    let mut body = req.into_body();
+    let mut read = 0u64;
+    let window = tokio::time::sleep(DRAIN_WINDOW);
+    tokio::pin!(window);
+    while read < len {
+        tokio::select! {
+            frame = body.frame() => match frame {
+                Some(Ok(frame)) => {
+                    read += frame.data_ref().map_or(0, |d| d.len() as u64);
+                }
+                _ => break,
+            },
+            () = &mut window => break,
+        }
+    }
+}
+
+/// Holds a one-at-a-time flag; dropping it (also when the drain is dropped part-way)
+/// frees it.
+struct Claim<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl<'a> Claim<'a> {
+    fn take(flag: &'a std::sync::atomic::AtomicBool) -> Option<Claim<'a>> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Claim(flag))
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod claim_tests {
+    use super::*;
+
+    #[test]
+    fn one_claim_at_a_time_and_dropping_frees_it() {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let first = Claim::take(&flag).expect("free");
+        assert!(Claim::take(&flag).is_none(), "one at a time");
+        drop(first);
+        assert!(Claim::take(&flag).is_some(), "freed when dropped");
     }
 }
 
@@ -585,8 +844,40 @@ fn content_length(req: &Request<Incoming>) -> Option<u64> {
 /// Text from the worker without control characters other than newline and tab.
 fn clean_text(text: &str) -> String {
     text.chars()
-        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .filter(|c| (!c.is_control() || *c == '\n' || *c == '\t') && !is_format_char(*c))
         .collect()
+}
+
+/// Invisible Unicode "format" characters (general category Cf), which can reorder or
+/// hide text where it is pasted: bidi controls, zero-width characters, the byte-order
+/// mark, tags. The zero-width joiner stays, since emoji sequences need it.
+fn is_format_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B
+            | 0x200C
+            | 0x200E..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
 }
 
 /// The worker's language, if it looks like a language code; otherwise "und".
@@ -643,4 +934,18 @@ fn method_not_allowed(app: &App, allow: &'static str) -> Resp {
         hyper::header::HeaderValue::from_static(allow),
     );
     r
+}
+
+#[cfg(test)]
+mod text_tests {
+    use super::clean_text;
+
+    #[test]
+    fn clean_text_drops_invisible_format_characters_but_keeps_zwj() {
+        let input = "a\u{202E}b\u{200B}c\u{FEFF}d\u{2066}e\u{00AD}f\u{E0041}g";
+        assert_eq!(clean_text(input), "abcdefg");
+        let family = "\u{1F468}\u{200D}\u{1F469}";
+        assert_eq!(clean_text(family), family, "zero-width joiner kept");
+        assert_eq!(clean_text("line\nnext\tx\u{7}"), "line\nnext\tx");
+    }
 }

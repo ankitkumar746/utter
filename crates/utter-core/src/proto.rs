@@ -108,6 +108,10 @@ pub enum FromWorker {
     Hello {
         /// The worker's [`PROTO_VERSION`].
         proto: u32,
+        /// The worker's build ([`crate::BUILD_ID`]). Empty from a worker that predates
+        /// it, which then counts as another build.
+        #[serde(default)]
+        build: String,
     },
     /// The model is loaded.
     Loaded {
@@ -299,6 +303,7 @@ mod tests {
             &mut buf,
             &FromWorker::Hello {
                 proto: PROTO_VERSION,
+                build: "b1".into(),
             },
             &[],
         )
@@ -307,7 +312,8 @@ mod tests {
         assert_eq!(
             h,
             FromWorker::Hello {
-                proto: PROTO_VERSION
+                proto: PROTO_VERSION,
+                build: "b1".into(),
             }
         );
         let mut buf = Vec::new();
@@ -398,6 +404,7 @@ mod tests {
                 raw: "hello".into(),
                 lang: "en".into(),
                 hints_used: false,
+                ..Default::default()
             },
             compute_ms: 12,
         };
@@ -518,5 +525,20 @@ mod tests {
             let _: Result<(ToWorker, Vec<u8>), _> = read_frame(&mut r);
             let _: Result<(FromWorker, Vec<u8>), _> = read_frame(&mut r);
         }
+    }
+
+    #[test]
+    fn hello_without_build_reads_as_empty_build() {
+        let header = br#"{"type":"hello","proto":1}"#;
+        let mut buf = (header.len() as u32).to_le_bytes().to_vec();
+        buf.extend_from_slice(header);
+        let (h, _) = read_frame::<_, FromWorker>(&mut Cursor::new(buf)).expect("read");
+        assert_eq!(
+            h,
+            FromWorker::Hello {
+                proto: 1,
+                build: String::new()
+            }
+        );
     }
 }

@@ -33,10 +33,9 @@ fn main() -> ExitCode {
     }
 }
 
-/// The speech worker. The real engine arrives with the engine milestone.
+/// The speech worker: the real engine behind the daemon's pipe.
 fn run_worker() -> ExitCode {
-    eprintln!("utter: this utter was built without a speech engine");
-    ExitCode::from(2)
+    utter_daemon::worker::worker_main(utter_engine::transcribe_cpp::TranscribeCpp::new)
 }
 
 /// The daemon, in the foreground, until SIGTERM or SIGINT.
@@ -71,13 +70,14 @@ fn run_daemon() -> ExitCode {
             eprintln!("utter: cannot handle signals: {e}");
             return ExitCode::from(1);
         }
-        let opts = DaemonOptions::new(
+        let mut opts = DaemonOptions::new(
             home,
             WorkerSpawn {
                 program,
                 args: vec!["worker".into()],
             },
         );
+        opts.selftest = Some(std::sync::Arc::new(self_test_clips()));
         match run(opts, ctl).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -86,4 +86,42 @@ fn run_daemon() -> ExitCode {
             }
         }
     })
+}
+
+/// The self-test's built-in clips: LibriSpeech dev-clean excerpts (CC BY 4.0; see
+/// THIRD-PARTY-NOTICES.md).
+fn self_test_clips() -> utter_daemon::selftest::Clips {
+    use utter_daemon::selftest::{Clip, Clips};
+    Clips {
+        short: Clip {
+            wav: std::sync::Arc::from(&include_bytes!("../assets/selftest/short.wav")[..]),
+            text: include_str!("../assets/selftest/short.txt")
+                .trim()
+                .to_owned(),
+        },
+        long: Clip {
+            wav: std::sync::Arc::from(&include_bytes!("../assets/selftest/long.wav")[..]),
+            text: include_str!("../assets/selftest/long.txt")
+                .trim()
+                .to_owned(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn built_in_self_test_clips_make_jobs() {
+        let clips = super::self_test_clips();
+        let jobs = utter_daemon::selftest::jobs(&clips).expect("usable clips");
+        assert_eq!(jobs.len(), 2);
+        let short_s = jobs[0].pcm.len() / 32_000;
+        let long_s = jobs[1].pcm.len() / 32_000;
+        assert!((9..=11).contains(&short_s), "{short_s}");
+        assert!(
+            (295..=320).contains(&long_s),
+            "the long run is about 5 minutes: {long_s}"
+        );
+        assert!(clips.short.text.split_whitespace().count() > 10);
+    }
 }

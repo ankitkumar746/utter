@@ -6,7 +6,7 @@ default:
     @just --list
 
 # Everything that must pass before a push.
-check: fmt-check lint test deny
+check: fmt-check lint test deny test-model
 
 # Formatting, without changing files.
 fmt-check:
@@ -23,6 +23,11 @@ lint:
 # Unit and integration tests (no real model needed).
 test:
     cargo test --workspace
+
+# Real-model tests, one at a time (each loads the 731 MB model). See docs/development.md.
+test-model:
+    cargo test -p utter-engine --features real-engine --test real -- --ignored --test-threads=1
+    cargo test -p utter --test real_daemon -- --ignored --nocapture
 
 # Install the `utter` program into ~/.cargo/bin (what the login service runs).
 install:

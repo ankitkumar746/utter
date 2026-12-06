@@ -5,7 +5,7 @@
 
 use std::time::Instant;
 
-use utter_core::types::ModelId;
+use utter_core::types::{EngineInfo, ModelId};
 
 /// Why utter cannot transcribe. Each has a fixed text for health's `detail` and for
 /// notifications; no text from the worker is ever shown.
@@ -23,6 +23,8 @@ pub enum ErrorReason {
     Updated,
     /// The worker went over the hard memory limit.
     MemoryLimit,
+    /// The model gave wrong or empty text for utter's built-in clips.
+    SelfTestFailed,
 }
 
 impl ErrorReason {
@@ -45,6 +47,7 @@ impl ErrorReason {
             ErrorReason::MemoryLimit => {
                 "the speech worker went over its memory limit; utter will try again in a minute"
             }
+            ErrorReason::SelfTestFailed => "the model failed its self-test; run `utter doctor`",
         }
     }
 }
@@ -75,4 +78,12 @@ pub struct HealthSnapshot {
     pub worker_pid: Option<u32>,
     /// When the running job is expected to finish, if known.
     pub busy_until: Option<Instant>,
+    /// What the active model can do, known once it has loaded (kept while it is
+    /// unloaded; cleared when the model changes).
+    pub info: Option<EngineInfo>,
+    /// When the idle model will be unloaded, if a timer is running.
+    pub unload_at: Option<Instant>,
+    /// The model is being loaded ahead of requests (`POST /v1/warm` or a re-warm). The
+    /// state stays `ready`; a job that arrives waits for it.
+    pub warming: bool,
 }

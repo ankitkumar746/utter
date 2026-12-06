@@ -48,8 +48,12 @@ pub trait Engine: Send {
     fn unload(&mut self);
 }
 
-/// The speech engine's version, recorded in history. "none" until M4 brings the engine.
-pub const ENGINE_VERSION: &str = "none";
+pub mod prep;
+#[cfg(feature = "real-engine")]
+pub mod transcribe_cpp;
+
+/// The speech engine's version, recorded in history.
+pub const ENGINE_VERSION: &str = "transcribe-cpp 0.5.1";
 
 #[cfg(test)]
 mod tests {

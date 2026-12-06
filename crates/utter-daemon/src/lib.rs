@@ -2,12 +2,16 @@
 //! supervisor and API server that run in the daemon.
 
 pub mod api;
+pub mod badjobs;
 pub mod daemon;
 pub mod health;
 pub mod history;
 pub mod limit;
 pub mod logger;
+pub mod memory;
 pub mod pools;
+pub mod selftest;
 pub mod server;
+pub mod speed;
 pub mod supervisor;
 pub mod worker;
