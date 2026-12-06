@@ -5,7 +5,7 @@
 
 use std::time::Instant;
 
-use utter_core::types::ModelId;
+use utter_core::types::{EngineInfo, ModelId};
 
 /// Why utter cannot transcribe. Each has a fixed text for health's `detail` and for
 /// notifications; no text from the worker is ever shown.
@@ -75,4 +75,7 @@ pub struct HealthSnapshot {
     pub worker_pid: Option<u32>,
     /// When the running job is expected to finish, if known.
     pub busy_until: Option<Instant>,
+    /// What the active model can do, known once it has loaded (kept while it is
+    /// unloaded; cleared when the model changes).
+    pub info: Option<EngineInfo>,
 }

@@ -30,11 +30,12 @@ struct Env {
     _stop: watch::Sender<bool>,
 }
 
+/// A model file name containing `with-vad` also gives the fake a silence detector.
 fn spec(file: &str) -> LoadSpec {
     LoadSpec {
         model_id: "m-1".parse().expect("id"),
         model_path: format!("/models/{file}").into(),
-        vad_path: None,
+        vad_path: file.contains("with-vad").then(|| "/models/vad.bin".into()),
     }
 }
 
@@ -1013,4 +1014,125 @@ async fn other_audio_containers_415() {
         400,
         "bad_audio",
     );
+}
+
+// ---------- M4 additions: trimming, incomplete text, capabilities, hints ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reply_says_untrimmed_without_a_silence_detector_and_logs_it() {
+    let env = start("ok.gguf").await;
+    let r = transcribe(&env, &plain_wav()).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    assert_eq!(r.body["trimmed"], false, "{}", r.body);
+    assert!(r.body["speech_ms"].is_null(), "{}", r.body);
+    assert_eq!(r.body["incomplete"], false, "{}", r.body);
+    assert!(log_text(&env).contains("silence_trim_unavailable"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reply_carries_speech_ms_when_trimmed() {
+    let env = start("ok-with-vad.gguf").await;
+    let r = transcribe(&env, &plain_wav()).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    assert_eq!(r.body["trimmed"], true, "{}", r.body);
+    assert_eq!(r.body["speech_ms"], 1000, "{}", r.body);
+    assert!(!log_text(&env).contains("silence_trim_unavailable"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trim_silence_option_false_skips_trimming_for_that_request() {
+    let env = start("ok-with-vad.gguf").await;
+    let r = transcribe_parts(
+        &env,
+        &[
+            ("audio", &plain_wav()),
+            ("options", br#"{"trim_silence": false}"#),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, 200, "{r:?}");
+    assert_eq!(r.body["trimmed"], false, "{}", r.body);
+    assert!(!log_text(&env).contains("silence_trim_unavailable"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trim_silence_option_true_overrides_the_setting() {
+    let env = start_with(
+        Some("ok-with-vad.gguf"),
+        ApiSettings {
+            trim_silence: false,
+            ..test_settings()
+        },
+    )
+    .await;
+    let r = transcribe_parts(
+        &env,
+        &[
+            ("audio", &plain_wav()),
+            ("options", br#"{"trim_silence": true}"#),
+        ],
+    )
+    .await;
+    assert_eq!(r.body["trimmed"], true, "{}", r.body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trim_silence_option_of_the_wrong_type_is_bad_options() {
+    let env = start("ok.gguf").await;
+    let r = transcribe_parts(
+        &env,
+        &[
+            ("audio", &plain_wav()),
+            ("options", br#"{"trim_silence": "yes"}"#),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, 400, "{r:?}");
+    assert_eq!(r.body["error"], "bad_options");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incomplete_text_is_returned_and_flagged() {
+    let env = start("ok.gguf").await;
+    let r = transcribe(&env, &command_wav(9, 0)).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    assert_eq!(r.body["incomplete"], true, "{}", r.body);
+    assert!(r.body["text"].as_str().is_some_and(|t| !t.is_empty()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_lists_languages_and_hints_once_the_model_has_loaded() {
+    let env = start("ok.gguf").await;
+    let before = health(&env).await;
+    assert!(
+        before.body["models"][0].get("languages").is_none(),
+        "{}",
+        before.body
+    );
+    transcribe(&env, &plain_wav()).await;
+    let after = health(&env).await;
+    assert_eq!(
+        after.body["models"][0]["languages"],
+        serde_json::json!(["en"])
+    );
+    assert_eq!(after.body["models"][0]["hints"], false, "use_hints is off");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hints_reach_the_engine_only_with_use_hints_on() {
+    let hints = br#"{"hints": ["htmx"]}"#;
+    let off = start("ok.gguf").await;
+    let r = transcribe_parts(&off, &[("audio", &plain_wav()), ("options", hints)]).await;
+    assert_eq!(r.body["hints_used"], false, "{}", r.body);
+    let on = start_with(
+        Some("ok.gguf"),
+        ApiSettings {
+            use_hints: true,
+            ..test_settings()
+        },
+    )
+    .await;
+    let r = transcribe_parts(&on, &[("audio", &plain_wav()), ("options", hints)]).await;
+    assert_eq!(r.body["hints_used"], true, "{}", r.body);
+    assert_eq!(health(&on).await.body["models"][0]["hints"], true);
 }

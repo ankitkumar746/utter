@@ -490,6 +490,7 @@ impl Daemon {
         let previous = self.applied.replace(c.clone());
         self.app.settings.store(Arc::new(ApiSettings {
             trim_silence: c.trim_silence,
+            use_hints: c.use_hints,
             keep_recordings: c.keep_recordings,
             job_floor: self.opts.job_floor,
             body_window: self.opts.body_window,

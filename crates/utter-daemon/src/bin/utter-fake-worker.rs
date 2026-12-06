@@ -6,7 +6,9 @@
 //! - the audio: when the first sample is `0x7FAE`, the second picks a command
 //!   (1 exit, 2 hang, 3 sleep `arg * 10` ms, 4 bad audio, 5 print to stdout,
 //!   6 allocate and keep `arg` MB, 7 start a `sleep` helper process and answer its pid,
-//!   8 answer the names of its environment variables), where `arg` is the third sample;
+//!   8 answer the names of its environment variables, 9 answer text marked incomplete),
+//!   where `arg` is the third sample;
+//! - a load spec with a `vad_path` acts as if a silence detector were installed;
 //! - `--hello-proto N` announces another protocol version, `--hello-build B` another build;
 //! - `--print-on-start` prints to stdout while the engine is constructed;
 //! - `--garbage-hello` sends bytes that are not a frame before anything else.
@@ -27,6 +29,7 @@ const CRASH_EXIT: i32 = 70;
 #[derive(Debug, Default)]
 struct FakeEngine {
     model: Option<utter_engine::ModelId>,
+    vad: bool,
     held: Vec<Vec<u8>>,
 }
 
@@ -64,15 +67,20 @@ impl Engine for FakeEngine {
             std::thread::sleep(Duration::from_millis(ms));
         }
         self.model = Some(spec.model_id.clone());
+        self.vad = spec.vad_path.is_some();
         Ok(EngineInfo {
             model_id: spec.model_id.clone(),
             languages: vec!["en".into()],
-            supports_hints: false,
+            supports_hints: true,
             supports_streaming: false,
         })
     }
 
-    fn transcribe(&mut self, samples: &[i16], _: &JobOptions) -> Result<Transcript, EngineError> {
+    fn transcribe(
+        &mut self,
+        samples: &[i16],
+        opts: &JobOptions,
+    ) -> Result<Transcript, EngineError> {
         if let [MAGIC, command, rest @ ..] = samples {
             let arg = u64::try_from(rest.first().copied().unwrap_or(0)).unwrap_or(0);
             match command {
@@ -87,6 +95,12 @@ impl Engine for FakeEngine {
                         .spawn()
                         .map_err(|e| EngineError::Internal(WorkerText::new(e.to_string())))?;
                     return Ok(text(format!("helper {}", helper.id())));
+                }
+                9 => {
+                    return Ok(Transcript {
+                        incomplete: true,
+                        ..text("the first part only".into())
+                    });
                 }
                 8 => {
                     let mut names: Vec<String> = std::env::vars_os()
@@ -106,7 +120,11 @@ impl Engine for FakeEngine {
             }
         }
         let ms = samples.len() as u64 * 1000 / 16_000;
-        Ok(text(format!("fake transcript of {ms} ms")))
+        Ok(Transcript {
+            hints_used: !opts.hints.is_empty(),
+            speech_ms: (opts.trim_silence && self.vad).then_some(ms),
+            ..text(format!("fake transcript of {ms} ms"))
+        })
     }
 
     fn unload(&mut self) {

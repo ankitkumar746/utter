@@ -50,6 +50,9 @@ pub enum LogEvent {
         /// Model ID.
         model: ModelId,
     },
+    /// A job asked for silence trimming but ran untrimmed (the silence detector is
+    /// missing or failed).
+    SilenceTrimUnavailable,
     /// A transcription failed.
     TranscribeFailed {
         /// Which client asked.
@@ -143,6 +146,7 @@ impl LogEvent {
             LogEvent::DaemonStopping => "daemon_stopping",
             LogEvent::RequestRejected { .. } => "request_rejected",
             LogEvent::TranscribeDone { .. } => "transcribe_done",
+            LogEvent::SilenceTrimUnavailable => "silence_trim_unavailable",
             LogEvent::TranscribeFailed { .. } => "transcribe_failed",
             LogEvent::ConfigInvalid { .. } => "config_invalid",
             LogEvent::WorkerStarted { .. } => "worker_started",
@@ -209,7 +213,9 @@ impl LogEvent {
             LogEvent::ModelLoaded { load_ms } => vec![("load_ms", Value::Num(*load_ms))],
             LogEvent::SpawnFailed { kind } => vec![("kind", Value::Str(kind))],
             LogEvent::EnteredError { reason } => vec![("reason", Value::Str(reason))],
-            LogEvent::LeftError | LogEvent::ConfigReloaded => vec![],
+            LogEvent::LeftError | LogEvent::ConfigReloaded | LogEvent::SilenceTrimUnavailable => {
+                vec![]
+            }
             LogEvent::HistoryWriteFailed { id, kind } => {
                 vec![("id", Value::Str(id.as_str())), ("kind", Value::Str(kind))]
             }

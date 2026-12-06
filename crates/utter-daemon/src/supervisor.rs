@@ -29,7 +29,7 @@ use utter_core::proto::{
     FromWorker, LoadSpec, MAX_PAYLOAD_BYTES, PROTO_VERSION, ToWorker, check_header_len,
     encode_header, parse_header,
 };
-use utter_core::types::{ErrorCode, JobOptions, ModelId, Transcript};
+use utter_core::types::{EngineInfo, ErrorCode, JobOptions, ModelId, Transcript};
 
 use crate::health::{ErrorReason, HealthSnapshot, State};
 
@@ -289,6 +289,7 @@ impl Supervisor {
             model: cfg.model.as_ref().map(|m| m.model_id.clone()),
             worker_pid: None,
             busy_until: None,
+            info: None,
         }));
         let owner = Owner {
             spawn: cfg.spawn,
@@ -311,6 +312,7 @@ impl Supervisor {
             busy: false,
             busy_until: None,
             loading: false,
+            info: None,
         };
         tokio::spawn(owner.run());
         Supervisor {
@@ -473,6 +475,7 @@ struct Owner {
     crash_cooldown: Duration,
     events: Option<mpsc::UnboundedSender<Event>>,
     spawn_lock: Option<Arc<std::sync::Mutex<()>>>,
+    info: Option<EngineInfo>,
     requests: mpsc::UnboundedReceiver<Request>,
     urgent: mpsc::UnboundedReceiver<Urgent>,
     snapshot: Arc<ArcSwap<HealthSnapshot>>,
@@ -509,7 +512,7 @@ enum Outcome {
 }
 
 enum LoadStep {
-    Loaded(u64),
+    Loaded(u64, EngineInfo),
     TimedOut,
     Died,
     WrongVersion,
@@ -642,6 +645,7 @@ impl Owner {
             Request::SetModel(model, ack) => {
                 self.stop_worker().await;
                 self.model = model;
+                self.info = None;
                 match self.model {
                     None => self.enter_error(ErrorReason::NoModel),
                     Some(_) => {
@@ -878,10 +882,11 @@ impl Owner {
             self.start_worker()?;
         }
         match self.load_step(&spec).await {
-            LoadStep::Loaded(load_ms) => {
+            LoadStep::Loaded(load_ms, info) => {
                 if let Some(w) = self.worker.as_mut() {
                     w.loaded = Some(spec.model_id.clone());
                 }
+                self.info = Some(info);
                 self.event(Event::Loaded { load_ms });
                 self.publish();
                 Ok(load_ms)
@@ -1021,7 +1026,9 @@ impl Owner {
             Waited::TimedOut => LoadStep::TimedOut,
             Waited::Urgent(u) => LoadStep::Urgent(u),
             Waited::Got(None) => LoadStep::Died,
-            Waited::Got(Some(Ok(FromWorker::Loaded { load_ms, .. }))) => LoadStep::Loaded(load_ms),
+            Waited::Got(Some(Ok(FromWorker::Loaded { load_ms, info }))) => {
+                LoadStep::Loaded(load_ms, info)
+            }
             Waited::Got(Some(Ok(FromWorker::Failed { job_id: None, .. }))) => LoadStep::Refused,
             Waited::Got(Some(_)) => LoadStep::Unexpected,
         }
@@ -1151,6 +1158,7 @@ impl Owner {
             model: self.model.as_ref().map(|m| m.model_id.clone()),
             worker_pid: self.worker.as_ref().and_then(|w| w.pid),
             busy_until: self.busy_until,
+            info: self.info.clone(),
         }));
     }
 }

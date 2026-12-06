@@ -23,6 +23,8 @@ pub struct RequestOptions {
     pub correct: bool,
     /// Whether this recording may be kept under the "keep the last N" setting.
     pub keep: bool,
+    /// Trim silence for this request; `None` follows the user's setting.
+    pub trim_silence: Option<bool>,
 }
 
 impl Default for RequestOptions {
@@ -32,6 +34,7 @@ impl Default for RequestOptions {
             hints: Vec::new(),
             correct: false,
             keep: true,
+            trim_silence: None,
         }
     }
 }
@@ -49,6 +52,7 @@ impl fmt::Debug for RequestOptions {
             .field("hints", &format_args!("[{} hints]", self.hints.len()))
             .field("correct", &self.correct)
             .field("keep", &self.keep)
+            .field("trim_silence", &self.trim_silence)
             .finish()
     }
 }

@@ -58,8 +58,10 @@ pub struct DaemonState {
 /// Settings the API uses, replaced as a whole on reload.
 #[derive(Debug, Clone)]
 pub struct ApiSettings {
-    /// Whether silence is trimmed.
+    /// Whether silence is trimmed (a request may override it).
     pub trim_silence: bool,
+    /// Whether apps' vocabulary hints reach the model.
+    pub use_hints: bool,
     /// How many recordings are kept.
     pub keep_recordings: u8,
     /// Seconds of compute per second of audio.
@@ -78,6 +80,7 @@ impl Default for ApiSettings {
     fn default() -> Self {
         ApiSettings {
             trim_silence: true,
+            use_hints: false,
             keep_recordings: 3,
             speed: crate::limit::DEFAULT_SPEED,
             job_floor: crate::limit::JOB_FLOOR,
@@ -145,7 +148,20 @@ pub fn health(app: &App) -> Value {
     };
     let models = snap.model.as_ref().map_or_else(
         || json!([]),
-        |m| json!([{"id": m.as_str(), "loaded": snap.loaded}]),
+        |m| {
+            let mut model = json!({"id": m.as_str(), "loaded": snap.loaded});
+            if let Some(info) = &snap.info {
+                let languages: Vec<String> = info
+                    .languages
+                    .iter()
+                    .map(|l| clean_lang(l))
+                    .filter(|l| l != "und")
+                    .collect();
+                model["languages"] = json!(languages);
+                model["hints"] = json!(info.supports_hints && app.settings.load().use_hints);
+            }
+            json!([model])
+        },
     );
     let mut out = json!({
         "api": ["v1"],
@@ -284,6 +300,7 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
         Arc::from(&upload[..])
     };
     let id = new_id();
+    let trim_silence = opts.trim_silence.unwrap_or(settings.trim_silence);
     let mut limit = job_limit(info.duration_ms, settings.speed, settings.job_floor);
     if let Some(cap) = settings.limit_cap {
         limit = limit.min(cap);
@@ -300,8 +317,12 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
         pcm: info.pcm.clone(),
         opts: JobOptions {
             lang: opts.lang.clone(),
-            hints: opts.hints.clone(),
-            trim_silence: settings.trim_silence,
+            hints: if settings.use_hints {
+                opts.hints.clone()
+            } else {
+                Vec::new()
+            },
+            trim_silence,
         },
         limit,
         estimate: Some(expected),
@@ -325,6 +346,11 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
         Ok(done) => {
             let raw = clean_text(&done.transcript.raw);
             let lang = clean_lang(&done.transcript.lang);
+            let speech_ms = done.transcript.speech_ms;
+            if trim_silence && speech_ms.is_none() {
+                app.logger
+                    .log(LogLevel::Warn, LogEvent::SilenceTrimUnavailable);
+            }
             app.logger.log(
                 LogLevel::Info,
                 LogEvent::TranscribeDone {
@@ -344,6 +370,9 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
                 "ms": ms,
                 "audio_ms": info.duration_ms,
                 "hints_used": done.transcript.hints_used,
+                "trimmed": speech_ms.is_some(),
+                "speech_ms": speech_ms,
+                "incomplete": done.transcript.incomplete,
             });
             let response = respond(200, &reply);
             if opts.keep && settings.keep_recordings > 0 {
@@ -357,7 +386,7 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
                         engine_version: utter_engine::ENGINE_VERSION.to_owned(),
                         lang: Some(lang),
                         hint_count: opts.hints.len(),
-                        trim_silence: settings.trim_silence,
+                        trim_silence: speech_ms.is_some(),
                         hints_used: done.transcript.hints_used,
                         raw,
                         audio_ms: info.duration_ms,

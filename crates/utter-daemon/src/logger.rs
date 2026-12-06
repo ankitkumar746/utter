@@ -79,6 +79,7 @@ impl Logger {
 fn throttle_key(event: &LogEvent) -> Option<&'static str> {
     match event {
         LogEvent::ConnectionRefused { .. } => Some("connection_refused"),
+        LogEvent::SilenceTrimUnavailable => Some("silence_trim_unavailable"),
         LogEvent::RequestRejected {
             code: ErrorCode::Unauthorized,
             ..

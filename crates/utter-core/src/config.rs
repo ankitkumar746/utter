@@ -21,6 +21,8 @@ pub struct Config {
     pub keep_recordings: u8,
     /// Whether silence is trimmed before transcribing.
     pub trim_silence: bool,
+    /// Whether vocabulary hints from apps are passed to the model (off until measured).
+    pub use_hints: bool,
     /// Lowest level written to the log.
     pub log_level: LogLevel,
     /// Rotated log files kept.
@@ -44,6 +46,7 @@ impl Default for Config {
             idle_unload_minutes: 5,
             keep_recordings: 3,
             trim_silence: true,
+            use_hints: false,
             log_level: LogLevel::Info,
             log_max_files: 5,
             log_max_size_mb: 5,
@@ -148,6 +151,7 @@ const RULES: &[(&str, &str)] = &[
     ("idle_unload_minutes", "must be 0 to 1440"),
     ("keep_recordings", "must be 0 to 10"),
     ("trim_silence", "must be true or false"),
+    ("use_hints", "must be true or false"),
     ("log_level", "must be error, warn, info or debug"),
     ("log_max_files", "must be 1 to 50"),
     ("log_max_size_mb", "must be 1 to 100"),
@@ -318,6 +322,8 @@ mod tests {
         assert_eq!(c.idle_unload_minutes, 5);
         assert_eq!(c.keep_recordings, 3);
         assert!(c.trim_silence);
+        assert!(!c.use_hints);
+        assert!(parse_config("use_hints = true\n").expect("parse").use_hints);
         assert_eq!(c.log_level, LogLevel::Info);
         assert_eq!(c.log_max_files, 5);
         assert_eq!(c.log_max_size_mb, 5);
