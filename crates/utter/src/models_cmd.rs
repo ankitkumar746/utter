@@ -59,9 +59,9 @@ fn active(home: &UtterHome) -> Option<String> {
         .map(|m| m.as_str().to_owned())
 }
 
-/// Megabytes as Finder counts them (1,000,000 bytes).
+/// Megabytes as Finder shows them (1,000,000 bytes, rounded).
 fn mb(bytes: u64) -> u64 {
-    bytes.div_ceil(1_000_000)
+    bytes.saturating_add(500_000) / 1_000_000
 }
 
 fn status(ctx: &Ctx<'_>, e: &Entry, active: Option<&str>) -> &'static str {

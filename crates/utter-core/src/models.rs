@@ -41,7 +41,9 @@ pub struct Entry {
     pub languages: &'static [&'static str],
     /// Whether it uses vocabulary hints.
     pub hints: bool,
-    /// The worker's memory need with this model, in MB (measured peak, rounded up).
+    /// Memory in use while this model is loaded, in MB, rounded up: the graphics
+    /// memory it holds (macOS counts it as wired, not in the worker's footprint) plus the
+    /// worker's peak footprint. Measured 2026-12-06 (blueprints research note).
     pub memory_mb: u32,
     /// Engine versions it was tested with (`utter_engine::ENGINE_VERSION`).
     pub engines: &'static [&'static str],
@@ -85,7 +87,24 @@ pub const LIST: &[Entry] = &[
         licence_url: "https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/blob/843b1b175ace04f5a89d379c79e2518c0d065b25/LICENSE",
         languages: &["en"],
         hints: true,
-        memory_mb: 450,
+        memory_mb: 1000,
+        engines: ENGINES,
+        accuracy_measured: false,
+    },
+    Entry {
+        id: "parakeet-unified-en-0.6b-Q4_K_M",
+        kind: Kind::Speech,
+        file: "parakeet-unified-en-0.6b-Q4_K_M.gguf",
+        repo: PARAKEET_REPO,
+        commit: PARAKEET_COMMIT,
+        path: "parakeet-unified-en-0.6b-Q4_K_M.gguf",
+        size: 477_274_496,
+        sha256: "a8bf3de2b393bd14ead5a858c3748d5e3b07a20fdeabdd3b498fba4f463fa929",
+        licence: PARAKEET_LICENCE,
+        licence_url: "https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/blob/843b1b175ace04f5a89d379c79e2518c0d065b25/LICENSE",
+        languages: &["en"],
+        hints: true,
+        memory_mb: 720,
         engines: ENGINES,
         accuracy_measured: false,
     },

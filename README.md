@@ -29,6 +29,36 @@ To build from source you also need:
   The exact Rust version is pinned in `rust-toolchain.toml` and installed automatically
   on the first build.
 
+## Models
+
+utter does not ship a speech model; you download one with utter, which also gets the
+small silence detector used to trim quiet parts of a recording.
+
+```sh
+utter models list                 # every model utter knows: size, memory, licence, status
+utter models download             # the default model (asks you to accept its licence once)
+utter models use <model>          # make a downloaded model the active one
+utter models remove <model>       # delete a model you no longer use (not the active one)
+```
+
+Each model comes from its maker under its own licence; utter shows the licence's name and
+link and asks once per model. `--yes` accepts without asking, for scripts.
+
+Downloads are checked against the size and SHA-256 checksum built into utter, from a
+pinned upstream version, over https only. utter loads only files it has checked this
+way: a file placed by hand, or changed after the check, is refused until
+`utter models download <model>` checks it again (a file that is already correct is
+recorded without downloading anything). Downloading is the only time utter connects to
+the internet, and only when you ask.
+
+| Model | Download | Memory while loaded | Notes |
+|---|---|---|---|
+| `parakeet-unified-en-0.6b-Q8_0` (default) | 731 MB | about 1 GB | English |
+| `parakeet-unified-en-0.6b-Q4_K_M` | 477 MB | about 720 MB | English; smaller build, accuracy not yet measured on a full test set |
+
+Memory includes the part the graphics processor holds, which macOS counts as system
+("wired") memory rather than under the utter process. utter unloads the model after 5 idle minutes (`idle_unload_minutes`).
+
 ## Building and checking
 
 ```sh
