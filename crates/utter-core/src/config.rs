@@ -190,6 +190,63 @@ pub fn load_config(path: &Path) -> Result<Config, ConfigError> {
     }
 }
 
+/// `text` with the `model` setting set to `id`: an existing `model = ...` line is
+/// replaced, otherwise the setting is added at the top. Comments and every other line are
+/// kept. A file that is not valid settings is refused rather than rewritten.
+pub fn with_model(text: &str, id: &ModelId) -> Result<String, ConfigError> {
+    parse_config(text)?;
+    let setting = format!("model = \"{id}\"");
+    let is_model = |line: &str| {
+        line.trim_start()
+            .strip_prefix("model")
+            .is_some_and(|rest| rest.trim_start().starts_with('='))
+    };
+    let mut lines: Vec<&str> = text.lines().collect();
+    match lines.iter().position(|l| is_model(l)) {
+        Some(at) => lines[at] = &setting,
+        None => lines.insert(0, &setting),
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    parse_config(&out)?;
+    Ok(out)
+}
+
+/// Sets `model` in the settings file at `path` (created if missing), one writer at a
+/// time (a lock file beside it), through a temporary file and a rename (mode 0600). The
+/// daemon picks the change up by itself.
+pub fn set_model(path: &Path, id: &ModelId) -> Result<(), SetError> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or(SetError::Io(io::ErrorKind::InvalidInput.into()))?;
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_file_name(format!(".{name}.lock")))?;
+    lock.lock()?;
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let out = with_model(&text, id)?;
+    crate::statefile::write_atomic(path, out.as_bytes())?;
+    Ok(())
+}
+
+/// Why the settings file could not be changed.
+#[derive(Debug, thiserror::Error)]
+pub enum SetError {
+    /// The file as it is now is not valid settings.
+    #[error("{}", .0.detail())]
+    Invalid(#[from] ConfigError),
+    /// Reading or writing failed.
+    #[error("{0}")]
+    Io(#[from] io::Error),
+}
+
 /// Parses and checks settings text.
 pub fn parse_config(text: &str) -> Result<Config, ConfigError> {
     let config: Config = toml::from_str(text).map_err(|e| from_toml_error(text, &e))?;
@@ -312,6 +369,52 @@ fn key_of(line: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+
+    fn id(s: &str) -> ModelId {
+        s.parse().expect("id")
+    }
+
+    #[test]
+    fn with_model_replaces_the_setting_and_keeps_the_rest() {
+        let text = "# my settings\nkeep_recordings = 5\nmodel = \"old\" # was\n# model = \"x\"\nlog_level = \"debug\"\n";
+        let out = with_model(text, &id("new-1")).expect("edit");
+        assert_eq!(
+            out,
+            "# my settings\nkeep_recordings = 5\nmodel = \"new-1\"\n# model = \"x\"\nlog_level = \"debug\"\n"
+        );
+        assert_eq!(parse_config(&out).expect("valid").keep_recordings, 5);
+    }
+
+    #[test]
+    fn with_model_adds_the_setting_when_missing() {
+        assert_eq!(with_model("", &id("m")).expect("empty"), "model = \"m\"\n");
+        assert_eq!(
+            with_model("trim_silence = false", &id("m")).expect("no newline"),
+            "model = \"m\"\ntrim_silence = false\n"
+        );
+        assert_eq!(
+            with_model("models_x_is_not_it = 1\n", &id("m"))
+                .err()
+                .map(|e| e.kind),
+            Some(ConfigProblem::UnknownSetting),
+            "an invalid file is refused, not rewritten"
+        );
+    }
+
+    #[test]
+    fn set_model_writes_the_file_privately() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("config.toml");
+        std::fs::write(&file, "keep_recordings = 2\n").expect("write");
+        set_model(&file, &id("abc")).expect("set");
+        let c = load_config(&file).expect("load");
+        assert_eq!(c.model, Some(id("abc")));
+        assert_eq!(c.keep_recordings, 2);
+        let mode = std::fs::metadata(&file).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        set_model(&dir.path().join("new.toml"), &id("x")).expect("missing file");
+    }
     use super::*;
 
     #[test]
