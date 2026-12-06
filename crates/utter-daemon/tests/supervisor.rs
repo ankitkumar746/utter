@@ -920,3 +920,20 @@ async fn no_idle_time_keeps_the_model_loaded() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(s.snapshot().loaded);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_load_leaves_only_a_load_failure() {
+    let (s, _) = start("x-fail-load.gguf");
+    let _ = s.transcribe(plain()).await;
+    assert_eq!(
+        s.snapshot().state,
+        State::Error(ErrorReason::ModelLoadFailed)
+    );
+    s.retry_load().await;
+    assert_eq!(s.snapshot().state, State::Ready);
+
+    let (cfg, _rx) = config(None);
+    let s = Supervisor::new(cfg);
+    s.retry_load().await;
+    assert_eq!(s.snapshot().state, State::Error(ErrorReason::NoModel));
+}

@@ -599,6 +599,11 @@ impl Daemon {
             (watcher, settings, clients, home_ok)
         })
         .await;
+        if forced {
+            self.app.supervisor.retry_load().await;
+            // With unloading off, `sync_model` loads it again at once.
+            self.warm_pending = true;
+        }
         match settings {
             Some(Ok(config)) => {
                 if self.applied.as_ref() != Some(&config)

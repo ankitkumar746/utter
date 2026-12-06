@@ -698,3 +698,24 @@ async fn unload_off_reloads_after_a_timed_out_job() {
     d.handle.shutdown();
     let _ = d.task.await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_retries_a_model_that_failed_to_load() {
+    let h = new_home("model = \"x-fail-load\"\n", false);
+    std::fs::write(h.home.models_dir().join("x-fail-load.gguf"), b"fake").expect("model");
+    let d = launch(options(&h.home)).await;
+    wait_state(&h.home, "ready").await;
+    let (status, _) = transcribe(&h.home, &h.token, &wav(&[0; 16_000])).await;
+    assert_eq!(status, 503);
+    assert_eq!(health(&h.home).await["state"], "error");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        health(&h.home).await["state"],
+        "error",
+        "polls alone do not retry"
+    );
+    d.handle.reload();
+    wait_state(&h.home, "ready").await;
+    d.handle.shutdown();
+    let _ = d.task.await;
+}

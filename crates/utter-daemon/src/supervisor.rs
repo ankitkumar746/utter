@@ -274,6 +274,7 @@ enum Request {
     SetIdle(Option<Duration>),
     SetModel(Option<LoadSpec>, Option<oneshot::Sender<()>>),
     Reset(oneshot::Sender<()>),
+    RetryLoad(oneshot::Sender<()>),
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -407,6 +408,15 @@ impl Supervisor {
             .send(Request::SetModel(model, Some(ack)))
             .is_ok()
         {
+            let _ = done.await;
+        }
+    }
+
+    /// Leaves a model-load failure, so the next job or warm-up tries the load again
+    /// (`utter reload`). Other errors, and a loaded model, are left as they are.
+    pub async fn retry_load(&self) {
+        let (ack, done) = oneshot::channel();
+        if self.requests.send(Request::RetryLoad(ack)).is_ok() {
             let _ = done.await;
         }
     }
@@ -683,6 +693,12 @@ impl Owner {
                 if let Some(ack) = ack {
                     let _ = ack.send(());
                 }
+            }
+            Request::RetryLoad(ack) => {
+                if self.error == Some(ErrorReason::ModelLoadFailed) {
+                    self.leave_error();
+                }
+                let _ = ack.send(());
             }
             Request::Reset(ack) => {
                 self.crashes.clear();
