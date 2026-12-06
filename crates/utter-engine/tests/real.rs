@@ -270,10 +270,11 @@ fn very_short_and_noise_clips_do_not_break_the_engine() {
     assert!(wer(SENTENCE, &t.raw) <= 0.15, "{:?}", t.raw);
 }
 
-/// The engine reads the very file utter checked, through its open descriptor.
+/// With a check, the model loads only while the file matches what utter verified (it
+/// is compared before and after the load); a file that no longer matches is refused.
 #[test]
 #[ignore = "needs the installed model; run with `just test-model`"]
-fn a_checked_model_loads_from_the_open_file() {
+fn a_checked_model_loads_only_while_it_matches_the_record() {
     use std::os::unix::fs::MetadataExt;
     let mut s = spec(vad_path());
     let check = |p: &std::path::Path| {

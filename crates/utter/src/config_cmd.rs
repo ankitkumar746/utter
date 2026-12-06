@@ -8,6 +8,9 @@ use utter_core::paths::UtterHome;
 
 use crate::cmd::{CmdError, Out};
 
+/// The lowest `memory_limit_mb` the command sets.
+const MIN_LIMIT_MB: u32 = 1024;
+
 fn setting(key: &str) -> Result<&'static config::Setting, CmdError> {
     config::setting(key).ok_or_else(|| {
         let keys: Vec<&str> = SETTINGS.iter().map(|s| s.key).collect();
@@ -95,16 +98,22 @@ pub fn set(
         )));
     }
     let text = config::value_text(s, value).map_err(CmdError)?;
+    // The limit ends the worker at once, even mid-job; the worker peaks near 450 MB on a
+    // 5-minute recording (measured 2026-12-06), so a lower limit would end real jobs.
+    if s.key == "memory_limit_mb" && text.parse::<u32>().is_ok_and(|mb| mb < MIN_LIMIT_MB) {
+        return Err(CmdError(format!(
+            "memory_limit_mb must be at least {MIN_LIMIT_MB} here: utter ends the worker above it, even in the middle of a recording, and a long recording needs about 450 MB. To go lower anyway, edit {} by hand",
+            home.config_file().display()
+        )));
+    }
     home.ensure()?;
     let path = home.config_file();
+    let before = current(home).ok();
     config::set_setting(&path, s.key, &text).map_err(|e| match e {
-        config::SetError::Invalid(problem) if problem.key.as_deref() == Some(s.key) => {
-            CmdError(problem.detail())
-        }
         config::SetError::Invalid(problem) => CmdError(format!(
-            "{}; fix {} by hand first",
-            problem.detail(),
-            path.display()
+            "{} has a problem already: {}; fix it by hand first",
+            path.display(),
+            problem.detail()
         )),
         other => CmdError(other.to_string()),
     })?;
@@ -114,7 +123,16 @@ pub fn set(
         s.key,
         value.trim()
     )?;
-    if s.key == "idle_unload_minutes" && value.trim() == "0" {
+    if s.key == "keep_recordings"
+        && let (Some(before), Ok(new)) = (&before, text.parse::<u8>())
+        && new < before.keep_recordings
+    {
+        writeln!(
+            io.err,
+            "Note: utter now deletes kept recordings beyond the newest {new}."
+        )?;
+    }
+    if s.key == "idle_unload_minutes" && text == "0" {
         let model = current(home)
             .ok()
             .and_then(|c| c.model)
@@ -201,6 +219,39 @@ mod tests {
     }
 
     #[test]
+    fn a_memory_limit_that_could_end_jobs_is_refused() {
+        let (_d, home) = home();
+        let (_, _, r) = run(|io| set(&home, &[], "memory_limit_mb", "150", io));
+        assert!(r.is_err_and(|e| e.0.contains("at least 1024")));
+        assert!(!home.config_file().exists());
+        run(|io| set(&home, &[], "memory_limit_mb", "1024", io))
+            .2
+            .expect("floor itself");
+    }
+
+    #[test]
+    fn a_new_value_that_breaks_a_rule_names_the_rule_not_the_file() {
+        let (_d, home) = home();
+        let (_, _, r) = run(|io| set(&home, &[], "memory_target_mb", "2000", io));
+        let e = r.expect_err("pair rule");
+        assert!(
+            e.0.contains("memory_limit_mb") && !e.0.contains("by hand"),
+            "{}",
+            e.0
+        );
+    }
+
+    #[test]
+    fn lowering_keep_recordings_says_older_ones_go() {
+        let (_d, home) = home();
+        let (_, err, r) = run(|io| set(&home, &[], "keep_recordings", "1", io));
+        r.expect("set");
+        assert!(err.contains("deletes"), "{err}");
+        let (_, err, _) = run(|io| set(&home, &[], "keep_recordings", "5", io));
+        assert!(err.is_empty(), "{err}");
+    }
+
+    #[test]
     fn a_broken_file_is_not_rewritten() {
         let (_d, home) = home();
         std::fs::write(home.config_file(), "keep_recordings = \n").expect("write");
@@ -213,12 +264,12 @@ mod tests {
     }
 
     #[test]
-    fn idle_zero_warns_with_the_models_memory() {
+    fn idle_zero_warns_with_the_models_memory_however_written() {
         let (_d, home) = home();
         let list = utter_core::models::LIST;
         let id = list.iter().find(|e| e.memory_mb > 0).expect("a model").id;
         std::fs::write(home.config_file(), format!("model = \"{id}\"\n")).expect("write");
-        let (_, err, r) = run(|io| set(&home, list, "idle_unload_minutes", "0", io));
+        let (_, err, r) = run(|io| set(&home, list, "idle_unload_minutes", "00", io));
         r.expect("set");
         assert!(err.contains("never unloaded") && err.contains(id), "{err}");
     }

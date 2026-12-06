@@ -26,43 +26,49 @@ pub fn status(
     io: &mut Out<'_>,
     json: bool,
 ) -> Result<(), CmdError> {
-    if !client.has_token() {
-        let health = client.get("/v1/health", QUICK)?;
-        if json {
-            writeln!(io.out, "{}", health.body)?;
-        } else {
-            writeln!(io.out, "utter is running: {}", state_line(&health.body))?;
+    let why_health = if client.has_token() {
+        let reply = client.get("/v1/status", QUICK)?;
+        match reply.status {
+            200 if reply.body.is_object() => {
+                let body = reply.body;
+                if json {
+                    let mut with_socket = body.clone();
+                    with_socket["socket"] = json!(home.socket());
+                    writeln!(io.out, "{with_socket}")?;
+                } else {
+                    print_status(home, list, &body, io)?;
+                }
+                build_note(&body, io)?;
+                return Ok(());
+            }
+            401 => "utter does not accept the `cli` token yet. If you just added it, wait 2 seconds; otherwise run `utter clients rotate cli`.".to_owned(),
+            other => format!("utter answered {other} for its details, so this is only its health."),
         }
-        writeln!(io.err, "For details, {NO_TOKEN}.")?;
-        return Ok(());
-    }
-    let reply = client.get("/v1/status", QUICK)?;
-    if reply.status == 401 {
-        return Err(CmdError(
-            "utter does not accept the `cli` token (it may have been revoked); run `utter clients rotate cli`"
-                .into(),
-        ));
-    }
-    if reply.status != 200 {
-        return Err(CmdError(format!(
-            "utter answered status {} to `status`",
-            reply.status
-        )));
-    }
-    let body = reply.body;
-    if json {
-        let mut with_socket = body.clone();
-        with_socket["socket"] = json!(home.socket());
-        writeln!(io.out, "{with_socket}")?;
     } else {
-        print_status(home, list, &body, io)?;
+        format!("For details, {NO_TOKEN}.")
+    };
+    let health = client.get("/v1/health", QUICK)?;
+    if json {
+        writeln!(io.out, "{}", health.body)?;
+    } else {
+        writeln!(io.out, "utter is running: {}", state_line(&health.body))?;
     }
-    if body["version"] != utter_core::VERSION || body["build"] != utter_core::BUILD_ID {
+    writeln!(io.err, "{why_health}")?;
+    build_note(&health.body, io)?;
+    Ok(())
+}
+
+/// A note when the running utter is another version or build than this command.
+fn build_note(body: &Value, io: &mut Out<'_>) -> Result<(), CmdError> {
+    let (Some(version), Some(build)) = (body["version"].as_str(), body["build"].as_str()) else {
+        return Ok(());
+    };
+    if version != utter_core::VERSION || build != utter_core::BUILD_ID {
         writeln!(
             io.err,
             "Note: the running utter is {} (build {}); this command is {} (build {}). Run `utter restart` to use the new one.",
-            body["version"].as_str().unwrap_or("?"),
-            body["build"].as_str().unwrap_or("?"),
+            crate::cmd::printable(version),
+            crate::cmd::printable(build),
             utter_core::VERSION,
             utter_core::BUILD_ID
         )?;
@@ -71,10 +77,10 @@ pub fn status(
 }
 
 fn state_line(health: &Value) -> String {
-    let state = health["state"].as_str().unwrap_or("unknown");
+    let state = crate::cmd::printable(health["state"].as_str().unwrap_or("unknown"));
     match health["detail"].as_str() {
-        Some(detail) => format!("{state} ({detail})"),
-        None => state.to_owned(),
+        Some(detail) => format!("{state} ({})", crate::cmd::printable(detail)),
+        None => state,
     }
 }
 
@@ -93,7 +99,7 @@ fn print_status(
         s["state"].as_str().unwrap_or("unknown")
     )?;
     if let Some(detail) = s["detail"].as_str() {
-        writeln!(w, "  problem    {detail}")?;
+        writeln!(w, "  problem    {}", crate::cmd::printable(detail))?;
     }
     let model = &s["model"];
     let loaded = model["loaded"].as_bool() == Some(true);
@@ -188,9 +194,16 @@ pub fn transcribe(
     if !client.has_token() {
         return Err(CmdError(format!("{NO_TOKEN}.")));
     }
-    let size = std::fs::metadata(file)
-        .map_err(|e| CmdError(format!("{}: {e}", file.display())))?
-        .len();
+    let at = |e: std::io::Error| CmdError(format!("{}: {e}", file.display()));
+    let opened = std::fs::File::open(file).map_err(at)?;
+    let meta = opened.metadata().map_err(at)?;
+    if !meta.is_file() {
+        return Err(CmdError(format!(
+            "{} is not a file; give a WAV file",
+            file.display()
+        )));
+    }
+    let size = meta.len();
     if size > MAX_AUDIO_BYTES {
         return Err(CmdError(format!(
             "{} is {} MB; utter takes at most 10 MB (5 minutes of 16 kHz mono audio)",
@@ -198,7 +211,18 @@ pub fn transcribe(
             size.div_ceil(1_000_000)
         )));
     }
-    let wav = std::fs::read(file).map_err(|e| CmdError(format!("{}: {e}", file.display())))?;
+    let mut wav = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(opened, MAX_AUDIO_BYTES + 1),
+        &mut wav,
+    )
+    .map_err(at)?;
+    if wav.len() as u64 > MAX_AUDIO_BYTES {
+        return Err(CmdError(format!(
+            "{} grew past 10 MB while being read",
+            file.display()
+        )));
+    }
     let mut options = json!({});
     if let Some(lang) = &opts.lang {
         options["lang"] = json!(lang);
@@ -218,10 +242,15 @@ pub fn transcribe(
         other => other?,
     };
     if reply.status == 200 {
+        let Some(text) = reply.body["text"].as_str() else {
+            return Err(CmdError(
+                "utter's reply had no text; see `utter log`".into(),
+            ));
+        };
         if opts.json {
             writeln!(io.out, "{}", reply.body)?;
         } else {
-            writeln!(io.out, "{}", reply.body["text"].as_str().unwrap_or(""))?;
+            writeln!(io.out, "{}", crate::cmd::printable(text))?;
         }
         return Ok(());
     }
@@ -317,6 +346,48 @@ mod tests {
     }
 
     #[test]
+    fn status_falls_back_to_health_and_still_checks_the_build() {
+        let f = fake_utter(|req| {
+            if req.starts_with("GET /v1/status") {
+                json_reply(404, &json!({"error": "not_found"}))
+            } else {
+                json_reply(
+                    200,
+                    &json!({"state": "ready", "version": "0.0.9", "build": "old"}),
+                )
+            }
+        });
+        let home = UtterHome::at(f.socket.parent().expect("dir"));
+        let c = Client::with_token(f.socket.clone(), Some("t".into()));
+        let (out, err, r) = run(|io| status(&home, &c, &[], io, false));
+        r.expect("status");
+        assert!(out.contains("utter is running: ready"), "{out}");
+        assert!(
+            err.contains("build old") && err.contains("utter restart"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn status_with_a_refused_token_says_to_wait_or_rotate() {
+        let f = fake_utter(|req| {
+            if req.starts_with("GET /v1/status") {
+                json_reply(401, &json!({"error": "unauthorized"}))
+            } else {
+                json_reply(200, &json!({"state": "ready"}))
+            }
+        });
+        let home = UtterHome::at(f.socket.parent().expect("dir"));
+        let c = Client::with_token(f.socket.clone(), Some("t".into()));
+        let (_, err, r) = run(|io| status(&home, &c, &[], io, false));
+        r.expect("status");
+        assert!(
+            err.contains("wait 2 seconds") && err.contains("utter clients rotate cli"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn status_without_a_token_shows_health_and_how_to_get_one() {
         let f = fake_utter(|req| {
             assert!(req.starts_with("GET /v1/health"), "{req}");
@@ -353,6 +424,14 @@ mod tests {
         };
         let (_, _, r) = run(|io| transcribe(&c, &wav, &busy, io));
         assert!(r.is_err_and(|e| e.0.contains("try again in 7 s")));
+    }
+
+    #[test]
+    fn transcribe_refuses_what_is_not_a_plain_file() {
+        let c = Client::with_token("/nonexistent.sock".into(), Some("t".into()));
+        let (_, _, r) =
+            run(|io| transcribe(&c, Path::new("/dev/zero"), &TranscribeOpts::default(), io));
+        assert!(r.is_err_and(|e| e.0.contains("not a file")));
     }
 
     #[test]
