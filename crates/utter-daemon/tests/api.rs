@@ -83,7 +83,7 @@ async fn start_with(model: Option<&str>, settings: ApiSettings) -> Env {
         state: ArcSwap::from_pointee(DaemonState {
             phase: Phase::Running,
             settings_problem: None,
-            model_missing: false,
+            model_problem: None,
             home_unsafe: false,
         }),
         settings: ArcSwap::from_pointee(settings),
@@ -350,7 +350,7 @@ async fn health_shows_starting_stopping_and_settings_problem() {
         env.app.state.store(Arc::new(DaemonState {
             phase,
             settings_problem: problem.map(str::to_owned),
-            model_missing: false,
+            model_problem: None,
             home_unsafe: false,
         }));
     };
@@ -710,14 +710,14 @@ async fn starting_and_loading_503() {
     env.app.state.store(Arc::new(DaemonState {
         phase: Phase::Starting,
         settings_problem: None,
-        model_missing: false,
+        model_problem: None,
         home_unsafe: false,
     }));
     assert_error(&transcribe(&env, &plain_wav()).await, 503, "not_ready");
     env.app.state.store(Arc::new(DaemonState {
         phase: Phase::Running,
         settings_problem: None,
-        model_missing: false,
+        model_problem: None,
         home_unsafe: false,
     }));
     start_self_test(&env);
@@ -763,14 +763,14 @@ async fn settings_problem_and_missing_model_503() {
     env.app.state.store(Arc::new(DaemonState {
         phase: Phase::Running,
         settings_problem: Some("config.toml line 1: unknown setting".into()),
-        model_missing: false,
+        model_problem: None,
         home_unsafe: false,
     }));
     assert_error(&transcribe(&env, &plain_wav()).await, 503, "not_ready");
     env.app.state.store(Arc::new(DaemonState {
         phase: Phase::Running,
         settings_problem: None,
-        model_missing: true,
+        model_problem: Some("the model file is missing; run `utter models download m`".into()),
         home_unsafe: false,
     }));
     assert_error(&transcribe(&env, &plain_wav()).await, 503, "not_ready");
@@ -1020,7 +1020,7 @@ async fn upload_finishing_during_shutdown_gets_503() {
     env.app.state.store(Arc::new(DaemonState {
         phase: Phase::Stopping,
         settings_problem: None,
-        model_missing: false,
+        model_problem: None,
         home_unsafe: false,
     }));
     s.write_all(&body[100..]).await.expect("rest");

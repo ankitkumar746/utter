@@ -1,8 +1,9 @@
 //! End to end with the real engine: the `utter` daemon and worker, the installed model
 //! and silence detector, the built-in self-test, and one transcription over the socket.
 //!
-//! Run with `just test-model`. The model files are linked, not copied, into a temporary
-//! utter home. The speech is made with `say` at test time.
+//! Run with `just test-model`. The model files are hard-linked, not copied, into a
+//! temporary utter home and recorded as verified (the daemon loads only verified files,
+//! and refuses links). The speech is made with `say` at test time.
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -140,6 +141,19 @@ fn words(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// Records `file` as verified, as `utter models download` does after checking its hash.
+fn verify(home: &UtterHome, file: &Path) {
+    use utter_core::{models, verified};
+    let name = file.file_name().and_then(|n| n.to_str()).expect("name");
+    let entry = models::by_file(name).expect("a listed file");
+    let record = verified::hash_file(file, |_| {}).expect("hash");
+    assert_eq!(record.sha256, entry.sha256, "{name} is not the listed file");
+    let path = verified::path(home);
+    let mut all = verified::load(&path);
+    all.set(record);
+    verified::save(&path, &all).expect("record");
+}
+
 #[test]
 #[ignore = "needs the installed model and silence detector; run with `just test-model`"]
 fn real_daemon_self_tests_then_transcribes_with_trimming() {
@@ -154,9 +168,11 @@ fn real_daemon_self_tests_then_transcribes_with_trimming() {
         .expect("tempdir");
     let home = UtterHome::at(tmp.path().join("h"));
     home.ensure().expect("home");
-    std::os::unix::fs::symlink(&model, home.models_dir().join(format!("{MODEL}.gguf")))
-        .expect("link model");
-    std::os::unix::fs::symlink(&vad, home.models_dir().join(VAD)).expect("link vad");
+    for (from, name) in [(&model, format!("{MODEL}.gguf")), (&vad, VAD.to_owned())] {
+        let to = home.models_dir().join(&name);
+        std::fs::hard_link(from, &to).expect("link (same disk as ~/.utter)");
+        verify(&home, &to);
+    }
     std::fs::write(home.config_file(), format!("model = \"{MODEL}\"\n")).expect("config");
     let token = ClientStore::new(&home)
         .add(&"e2e".parse().expect("name"))

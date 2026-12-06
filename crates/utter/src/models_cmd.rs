@@ -1,0 +1,693 @@
+//! `utter models list | download | use | remove`.
+
+use std::io::{BufRead, Write};
+
+use utter_core::config::{load_config, set_model};
+use utter_core::download::{self, Done, Step};
+use utter_core::licences;
+use utter_core::models::{Entry, Kind};
+use utter_core::paths::UtterHome;
+
+/// What a models command needs: the home, the model list, and where to talk.
+pub struct Ctx<'a> {
+    /// utter's home.
+    pub home: &'a UtterHome,
+    /// The model list (the built-in one, or a test list).
+    pub list: &'a [Entry],
+    /// Normal output.
+    pub out: &'a mut dyn Write,
+    /// Progress and questions.
+    pub err: &'a mut dyn Write,
+    /// Answers to questions.
+    pub input: &'a mut dyn BufRead,
+    /// Whether a person is at a terminal (input and progress both).
+    pub interactive: bool,
+    /// Download from this local base instead of the pinned URL (tests only; the CLI
+    /// always passes `None`).
+    pub base: Option<String>,
+    /// This build's engine, checked against each model's tested engines.
+    pub engine: &'a str,
+}
+
+/// A failed command: the message for people.
+#[derive(Debug)]
+pub struct CmdError(pub String);
+
+impl<E: std::fmt::Display> From<E> for CmdError {
+    fn from(e: E) -> Self {
+        CmdError(e.to_string())
+    }
+}
+
+fn find<'a>(list: &'a [Entry], id: &str) -> Result<&'a Entry, CmdError> {
+    list.iter().find(|e| e.id == id).ok_or_else(|| {
+        CmdError(format!(
+            "no model '{id}' in utter's list; run `utter models list`"
+        ))
+    })
+}
+
+fn speech<'a>(list: &'a [Entry], id: &str) -> Result<&'a Entry, CmdError> {
+    let e = find(list, id)?;
+    if e.kind != Kind::Speech {
+        return Err(CmdError(format!("'{id}' is not a speech model")));
+    }
+    Ok(e)
+}
+
+/// The model chosen in `config.toml`; an error when the file cannot be read as
+/// settings.
+fn active(home: &UtterHome) -> Result<Option<String>, CmdError> {
+    load_config(&home.config_file())
+        .map(|c| c.model.map(|m| m.as_str().to_owned()))
+        .map_err(|e| {
+            CmdError(format!(
+                "config.toml has a problem ({}); fix it first",
+                e.detail()
+            ))
+        })
+}
+
+/// Refuses a model this build was not tested with.
+fn compatible(ctx: &Ctx<'_>, e: &Entry) -> Result<(), CmdError> {
+    if e.engines.contains(&ctx.engine) {
+        Ok(())
+    } else {
+        Err(CmdError(format!(
+            "'{}' needs another version of utter (it was not tested with {})",
+            e.id, ctx.engine
+        )))
+    }
+}
+
+/// Megabytes as Finder shows them (1,000,000 bytes, rounded).
+fn mb(bytes: u64) -> u64 {
+    bytes.saturating_add(500_000) / 1_000_000
+}
+
+/// A listed model's state on this Mac.
+struct State {
+    downloaded: bool,
+    verified: bool,
+    active: bool,
+    compatible: bool,
+}
+
+impl State {
+    fn of(ctx: &Ctx<'_>, e: &Entry, active: Option<&str>) -> State {
+        State {
+            downloaded: ctx
+                .home
+                .models_dir()
+                .join(e.file)
+                .symlink_metadata()
+                .is_ok(),
+            verified: download::is_verified(ctx.home, e),
+            active: active == Some(e.id),
+            compatible: e.engines.contains(&ctx.engine),
+        }
+    }
+
+    /// For the table, and (with `_` for spaces) for `--json`.
+    fn status(&self) -> &'static str {
+        match self {
+            State {
+                compatible: false, ..
+            } => "needs another utter",
+            State {
+                verified: true,
+                active: true,
+                ..
+            } => "active",
+            State { verified: true, .. } => "ready",
+            State {
+                downloaded: true,
+                active: true,
+                ..
+            } => "active, not verified",
+            State {
+                downloaded: true, ..
+            } => "not verified",
+            _ => "not downloaded",
+        }
+    }
+}
+
+/// `utter models list [--json]`.
+pub fn list(ctx: &mut Ctx<'_>, json: bool) -> Result<(), CmdError> {
+    // A broken settings file must not hide the list; nothing shows as active then.
+    let active = active(ctx.home).ok().flatten();
+    if json {
+        let items: Vec<_> = ctx
+            .list
+            .iter()
+            .map(|e| {
+                let state = State::of(ctx, e, active.as_deref());
+                serde_json::json!({
+                    "id": e.id,
+                    "kind": match e.kind { Kind::Speech => "speech", Kind::SilenceDetector => "silence_detector" },
+                    "status": state.status().replace([' ', ','], "_").replace("__", "_"),
+                    "downloaded": state.downloaded,
+                    "verified": state.verified,
+                    "active": state.active,
+                    "compatible": state.compatible,
+                    "size_bytes": e.size,
+                    "memory_mb": (e.memory_mb > 0).then_some(e.memory_mb),
+                    "licence": e.licence,
+                    "licence_url": e.licence_url,
+                    "languages": e.languages,
+                    "hints": e.hints,
+                    "accuracy_measured": e.accuracy_measured,
+                })
+            })
+            .collect();
+        writeln!(ctx.out, "{}", serde_json::json!({ "models": items }))?;
+        return Ok(());
+    }
+    writeln!(
+        ctx.out,
+        "{:<32} {:>8} {:>8}  {:<20} {:<26} NOTES",
+        "MODEL", "SIZE", "MEMORY", "STATUS", "LICENCE"
+    )?;
+    for e in ctx.list {
+        let mut notes = Vec::new();
+        match e.kind {
+            Kind::Speech => {
+                notes.push(format!("languages {}", e.languages.join(",")));
+                if !e.accuracy_measured {
+                    notes.push("accuracy not measured yet".to_owned());
+                }
+            }
+            Kind::SilenceDetector => {
+                notes.push("silence trimming; comes with any model".to_owned())
+            }
+        }
+        let memory = if e.memory_mb > 0 {
+            format!("{} MB", e.memory_mb)
+        } else {
+            "-".to_owned()
+        };
+        writeln!(
+            ctx.out,
+            "{:<32} {:>5} MB {:>8}  {:<20} {:<26} {}",
+            e.id,
+            mb(e.size),
+            memory,
+            State::of(ctx, e, active.as_deref()).status(),
+            e.licence,
+            notes.join("; ")
+        )?;
+    }
+    Ok(())
+}
+
+/// `utter models download <id> [--yes]`: the model and the silence detector. The model
+/// must be named; without one, the error shows the default's full command.
+pub fn download(ctx: &mut Ctx<'_>, id: Option<&str>, yes: bool) -> Result<(), CmdError> {
+    let Some(id) = id else {
+        let default = ctx
+            .list
+            .iter()
+            .find(|e| e.kind == Kind::Speech)
+            .map_or("<model>", |e| e.id);
+        return Err(CmdError(format!(
+            "name the model to download; for the default model:\n  utter models download {default}\n(all models: utter models list)"
+        )));
+    };
+    let entry = find(ctx.list, id)?;
+    compatible(ctx, entry)?;
+    let mut files = vec![entry];
+    if entry.kind == Kind::Speech
+        && let Some(vad) = ctx.list.iter().find(|e| e.kind == Kind::SilenceDetector)
+    {
+        files.push(vad);
+    }
+    ctx.home.ensure()?;
+    accept_licences(ctx, &files, yes)?;
+    for e in files {
+        let done = fetch_one(ctx, e)?;
+        let what = match done {
+            Done::AlreadyVerified => "already downloaded and verified",
+            Done::Adopted => "found on disk, checksum matches; recorded (nothing downloaded)",
+            Done::Downloaded => "downloaded and verified",
+        };
+        writeln!(ctx.out, "{}: {what}", e.id)?;
+    }
+    if entry.kind == Kind::Speech && active(ctx.home).ok().flatten().as_deref() != Some(entry.id) {
+        writeln!(ctx.out, "To use it: utter models use {}", entry.id)?;
+    }
+    Ok(())
+}
+
+fn accept_licences(ctx: &mut Ctx<'_>, files: &[&Entry], yes: bool) -> Result<(), CmdError> {
+    let path = licences::path(ctx.home);
+    let mut accepted = licences::load(&path);
+    let pending: Vec<&&Entry> = files.iter().filter(|e| !accepted.has(e.id)).collect();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        ctx.err,
+        "utter does not redistribute models; each comes under its own licence:"
+    )?;
+    for e in &pending {
+        writeln!(ctx.err, "  {}: {} ({})", e.id, e.licence, e.licence_url)?;
+    }
+    if !yes {
+        if !ctx.interactive {
+            return Err(CmdError(
+                "accept the licences above by running again with --yes".into(),
+            ));
+        }
+        write!(ctx.err, "Accept and download? [y/N] ")?;
+        ctx.err.flush()?;
+        let mut answer = String::new();
+        ctx.input.read_line(&mut answer)?;
+        if !matches!(answer.trim(), "y" | "Y" | "yes" | "Yes") {
+            return Err(CmdError("not accepted; nothing downloaded".into()));
+        }
+    }
+    for e in pending {
+        accepted.add(e.id);
+    }
+    licences::save(&path, &accepted)?;
+    Ok(())
+}
+
+fn fetch_one(ctx: &mut Ctx<'_>, e: &Entry) -> Result<Done, CmdError> {
+    let url = match &ctx.base {
+        Some(base) => e.url().replacen("https://huggingface.co", base, 1),
+        None => e.url(),
+    };
+    let total = mb(e.size);
+    let interactive = ctx.interactive;
+    let err = &mut *ctx.err;
+    let mut last = u64::MAX;
+    let result = download::fetch_from(ctx.home, e, &url, |step| {
+        if !interactive {
+            return;
+        }
+        let (what, n) = match step {
+            Step::Checking(n) => ("checking", n),
+            Step::Receiving(n) => ("downloading", n),
+            Step::Verifying(n) => ("verifying", n),
+        };
+        let now = mb(n);
+        if now != last {
+            last = now;
+            let _ = write!(err, "\r{}: {what} {now} of {total} MB   ", e.id);
+            let _ = err.flush();
+        }
+    });
+    if interactive {
+        writeln!(ctx.err)?;
+    }
+    Ok(result?)
+}
+
+/// `utter models use <id>`.
+pub fn use_model(ctx: &mut Ctx<'_>, id: &str) -> Result<(), CmdError> {
+    let e = speech(ctx.list, id)?;
+    compatible(ctx, e)?;
+    // Nothing removes or replaces the file between this check and the switch.
+    let _hold = download::hold(ctx.home)?;
+    if !download::is_verified(ctx.home, e) {
+        return Err(CmdError(format!(
+            "'{id}' is not downloaded (or changed since); run `utter models download {id}`"
+        )));
+    }
+    set_model(&ctx.home.config_file(), &e.model_id())?;
+    writeln!(
+        ctx.out,
+        "Active model: {id}. A running utter switches within a few seconds (after the \
+         transcription in progress, if any) and tests it first (about half a minute)."
+    )?;
+    Ok(())
+}
+
+/// `utter models remove <id>`.
+pub fn remove(ctx: &mut Ctx<'_>, id: &str) -> Result<(), CmdError> {
+    let e = find(ctx.list, id)?;
+    if active(ctx.home)?.as_deref() == Some(e.id) {
+        return Err(CmdError(format!(
+            "'{id}' is the active model; switch first with `utter models use <other>`"
+        )));
+    }
+    if !download::remove(ctx.home, e)? {
+        writeln!(ctx.out, "{id}: was not downloaded")?;
+        return Ok(());
+    }
+    writeln!(ctx.out, "{id}: removed")?;
+    if e.kind == Kind::SilenceDetector {
+        writeln!(
+            ctx.out,
+            "Recordings are no longer trimmed until it is downloaded again."
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::net::TcpListener;
+    use utter_core::models::{Entry, Kind};
+
+    const SPEECH: &[u8] = b"a pretend speech model";
+    const VAD: &[u8] = b"a pretend silence detector";
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn sha(bytes: &[u8]) -> &'static str {
+        let dir = tempfile::tempdir().expect("dir");
+        let p = dir.path().join("b");
+        std::fs::write(&p, bytes).expect("write");
+        let r = utter_core::verified::hash_file(&p, |_| {}).expect("hash");
+        Box::leak(r.sha256.into_boxed_str())
+    }
+
+    fn test_list() -> Vec<Entry> {
+        let base = Entry {
+            id: "m-small",
+            kind: Kind::Speech,
+            file: "m-small.gguf",
+            repo: "r/m",
+            commit: COMMIT,
+            path: "speech",
+            size: SPEECH.len() as u64,
+            sha256: sha(SPEECH),
+            licence: "Model Licence",
+            licence_url: "https://example.com/l",
+            languages: &["en"],
+            hints: false,
+            memory_mb: 9,
+            engines: &["e"],
+            accuracy_measured: false,
+        };
+        vec![
+            base,
+            Entry {
+                id: "m-other",
+                file: "m-other.gguf",
+                ..base
+            },
+            Entry {
+                id: "vad",
+                kind: Kind::SilenceDetector,
+                file: "vad.bin",
+                path: "vad",
+                size: VAD.len() as u64,
+                sha256: sha(VAD),
+                licence: "MIT",
+                ..base
+            },
+        ]
+    }
+
+    fn server() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body: &[u8] = if req.contains("/vad ") { VAD } else { SPEECH };
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(body);
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    struct Run {
+        out: String,
+        err: String,
+        result: Result<(), CmdError>,
+    }
+
+    fn run(
+        home: &UtterHome,
+        list: &[Entry],
+        answer: &str,
+        interactive: bool,
+        base: &str,
+        f: impl FnOnce(&mut Ctx<'_>) -> Result<(), CmdError>,
+    ) -> Run {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut input = std::io::Cursor::new(answer.as_bytes().to_vec());
+        let result = {
+            let mut ctx = Ctx {
+                home,
+                list,
+                out: &mut out,
+                err: &mut err,
+                input: &mut input,
+                interactive,
+                base: Some(base.to_owned()),
+                engine: "e",
+            };
+            f(&mut ctx)
+        };
+        Run {
+            out: String::from_utf8(out).expect("utf8"),
+            err: String::from_utf8(err).expect("utf8"),
+            result,
+        }
+    }
+
+    fn home() -> (tempfile::TempDir, UtterHome) {
+        let dir = tempfile::tempdir().expect("dir");
+        let home = UtterHome::at(dir.path().join("h"));
+        (dir, home)
+    }
+
+    #[test]
+    fn download_asks_for_the_licences_once_then_use_and_list() {
+        let base = server();
+        let (_d, home) = home();
+        let list = test_list();
+        let r = run(&home, &list, "n\n", true, &base, |c| {
+            download(c, Some("m-small"), false)
+        });
+        assert!(r.result.is_err(), "declined");
+        assert!(
+            r.err.contains("Model Licence (https://example.com/l)"),
+            "{}",
+            r.err
+        );
+        assert!(
+            r.err.contains("vad: MIT"),
+            "the silence detector in the same prompt"
+        );
+        assert!(!home.models_dir().join("m-small.gguf").exists());
+
+        let r = run(&home, &list, "", false, &base, |c| {
+            download(c, Some("m-small"), false)
+        });
+        assert!(
+            r.result.as_ref().is_err_and(|e| e.0.contains("--yes")),
+            "no terminal: needs --yes"
+        );
+
+        let r = run(&home, &list, "y\n", true, &base, |c| {
+            download(c, Some("m-small"), false)
+        });
+        assert!(r.result.is_ok(), "{:?}", r.result);
+        assert!(
+            r.out.contains("m-small: downloaded and verified"),
+            "{}",
+            r.out
+        );
+        assert!(r.out.contains("vad: downloaded and verified"), "{}", r.out);
+        assert!(r.out.contains("utter models use m-small"));
+
+        let r = run(&home, &list, "", false, &base, |c| {
+            download(c, Some("m-small"), false)
+        });
+        assert!(r.result.is_ok(), "accepted once: no question now");
+        assert!(
+            r.out.contains("already downloaded and verified"),
+            "{}",
+            r.out
+        );
+
+        let r = run(&home, &list, "", false, &base, |c| use_model(c, "m-small"));
+        assert!(r.result.is_ok(), "{:?}", r.result);
+        let config = utter_core::config::load_config(&home.config_file()).expect("config");
+        assert_eq!(
+            config.model.map(|m| m.as_str().to_owned()).as_deref(),
+            Some("m-small")
+        );
+
+        let r = run(&home, &list, "", false, &base, list_cmd);
+        assert!(
+            r.out
+                .lines()
+                .any(|l| l.starts_with("m-small") && l.contains("active")),
+            "{}",
+            r.out
+        );
+        assert!(
+            r.out
+                .lines()
+                .any(|l| l.starts_with("m-other") && l.contains("not downloaded"))
+        );
+        assert!(r.out.contains("accuracy not measured yet"));
+
+        let r = run(&home, &list, "", false, &base, |c| super::list(c, true));
+        let v: serde_json::Value = serde_json::from_str(&r.out).expect("json");
+        let first = &v["models"][0];
+        let mut keys: Vec<&str> = first
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "accuracy_measured",
+                "active",
+                "compatible",
+                "downloaded",
+                "hints",
+                "id",
+                "kind",
+                "languages",
+                "licence",
+                "licence_url",
+                "memory_mb",
+                "size_bytes",
+                "status",
+                "verified"
+            ]
+        );
+        assert_eq!(first["status"], "active");
+        assert_eq!(first["verified"], true);
+        assert_eq!(v["models"][1]["status"], "not_downloaded");
+    }
+
+    fn list_cmd(c: &mut Ctx<'_>) -> Result<(), CmdError> {
+        super::list(c, false)
+    }
+
+    #[test]
+    fn use_needs_a_verified_speech_model() {
+        let base = server();
+        let (_d, home) = home();
+        home.ensure().expect("home");
+        let list = test_list();
+        std::fs::write(home.models_dir().join("m-small.gguf"), b"not it").expect("place");
+        let r = run(&home, &list, "", false, &base, |c| use_model(c, "m-small"));
+        assert!(
+            r.result
+                .is_err_and(|e| e.0.contains("utter models download m-small"))
+        );
+        let r = run(&home, &list, "", false, &base, |c| use_model(c, "vad"));
+        assert!(r.result.is_err_and(|e| e.0.contains("not a speech model")));
+        let r = run(&home, &list, "", false, &base, |c| use_model(c, "nope"));
+        assert!(r.result.is_err_and(|e| e.0.contains("utter models list")));
+    }
+
+    #[test]
+    fn the_active_model_cannot_be_removed() {
+        let base = server();
+        let (_d, home) = home();
+        let list = test_list();
+        let r = run(&home, &list, "", false, &base, |c| {
+            download(c, Some("m-small"), true)
+        });
+        assert!(r.result.is_ok(), "{:?}", r.result);
+        run(&home, &list, "", false, &base, |c| use_model(c, "m-small"))
+            .result
+            .expect("use");
+        let r = run(&home, &list, "", false, &base, |c| remove(c, "m-small"));
+        assert!(r.result.is_err_and(|e| e.0.contains("active model")));
+        let r = run(&home, &list, "", false, &base, |c| remove(c, "vad"));
+        assert!(r.result.is_ok());
+        assert!(r.out.contains("no longer trimmed"));
+        assert!(!home.models_dir().join("vad.bin").exists());
+    }
+
+    #[test]
+    fn remove_refuses_while_the_settings_cannot_be_read() {
+        let base = server();
+        let (_d, home) = home();
+        let list = test_list();
+        run(&home, &list, "", false, &base, |c| {
+            download(c, Some("m-small"), true)
+        })
+        .result
+        .expect("download");
+        run(&home, &list, "", false, &base, |c| use_model(c, "m-small"))
+            .result
+            .expect("use");
+        let config = home.config_file();
+        let text = std::fs::read_to_string(&config).expect("config");
+        std::fs::write(&config, format!("{text}not a setting\n")).expect("break");
+        let r = run(&home, &list, "", false, &base, |c| remove(c, "m-small"));
+        assert!(r.result.is_err_and(|e| e.0.contains("config.toml")));
+        assert!(home.models_dir().join("m-small.gguf").exists());
+    }
+
+    #[test]
+    fn a_model_for_another_engine_is_shown_and_refused() {
+        let base = server();
+        let (_d, home) = home();
+        let mut list = test_list();
+        list[1].engines = &["a later engine"];
+        let r = run(&home, &list, "", false, &base, |c| {
+            download(c, Some("m-other"), true)
+        });
+        assert!(
+            r.result
+                .is_err_and(|e| e.0.contains("another version of utter"))
+        );
+        let r = run(&home, &list, "", false, &base, |c| use_model(c, "m-other"));
+        assert!(
+            r.result
+                .is_err_and(|e| e.0.contains("another version of utter"))
+        );
+        let r = run(&home, &list, "", false, &base, list_cmd);
+        assert!(
+            r.out
+                .lines()
+                .any(|l| l.starts_with("m-other") && l.contains("needs another utter")),
+            "{}",
+            r.out
+        );
+    }
+
+    #[test]
+    fn download_needs_a_model_name_and_shows_the_default() {
+        let base = server();
+        let (_d, home) = home();
+        let list = test_list();
+        let r = run(&home, &list, "", false, &base, |c| download(c, None, true));
+        assert!(
+            r.result
+                .is_err_and(|e| e.0.contains("utter models download m-small")),
+            "the error names the default with its full command"
+        );
+        assert!(!home.models_dir().join("m-small.gguf").exists());
+    }
+
+    #[test]
+    fn removing_a_model_never_downloaded_says_so() {
+        let base = server();
+        let (_d, home) = home();
+        home.ensure().expect("home");
+        let list = test_list();
+        let r = run(&home, &list, "", false, &base, |c| remove(c, "m-other"));
+        assert!(r.result.is_ok(), "{:?}", r.result);
+        assert!(r.out.contains("was not downloaded"), "{}", r.out);
+    }
+}

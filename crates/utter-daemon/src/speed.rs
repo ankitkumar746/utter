@@ -10,8 +10,7 @@
 //! - never below the self-test's long-run rate times [`SPREAD`], and always within
 //!   [`MIN_SPEED`] to [`MAX_SPEED`].
 
-use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -176,24 +175,7 @@ pub fn path(home: &UtterHome, model: &ModelId) -> PathBuf {
 
 /// Reads a speed file; a missing, unreadable or damaged one reads as empty.
 pub fn load(path: &Path) -> SpeedRecord {
-    let read = || -> io::Result<Vec<u8>> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(
-                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
-            )
-            .open(path)?;
-        if !file.metadata()?.is_file() {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_FILE_BYTES {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        Ok(bytes)
-    };
-    let mut record: SpeedRecord = read()
+    let mut record: SpeedRecord = utter_core::statefile::read_capped(path, MAX_FILE_BYTES)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
@@ -208,27 +190,7 @@ pub fn load(path: &Path) -> SpeedRecord {
 /// Writes a speed file through a temporary file and a rename, mode 0600.
 pub fn save(path: &Path, record: &SpeedRecord) -> io::Result<()> {
     let bytes = serde_json::to_vec(record).map_err(io::Error::other)?;
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or(io::ErrorKind::InvalidInput)?;
-    let tmp = path.with_file_name(format!(".{name}.tmp"));
-    let written = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-            .open(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_data()?;
-        std::fs::rename(&tmp, path)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written
+    utter_core::statefile::write_atomic(path, &bytes)
 }
 
 #[cfg(test)]

@@ -50,7 +50,7 @@ curl --unix-socket ~/.utter/utter.sock http://utter/v1/health
 - Treat anything other than `"state": "ready"`, or `"v1"` missing from `api`, as offline.
   `state` is one of `starting`, `loading`, `ready`, `error`.
 - In `error`, health also has `detail`: a short sentence for a person ("no model
-  installed; run `utter models download` and `utter models use`"). Show it; don't parse it.
+  chosen; see `utter models list`, then ..."). Show it; don't parse it.
 - `busy: true` means a request now would get 429.
 - `loaded: false` is normal: utter unloads the model after a few idle minutes (5 by
   default) and loads it again on the next request, which then takes up to a second

@@ -3,6 +3,7 @@
 
 use std::process::ExitCode;
 
+use utter_core::models::{Entry, Kind};
 use utter_core::paths::UtterHome;
 use utter_daemon::daemon::{DaemonOptions, control, run, wire_signals};
 use utter_daemon::supervisor::WorkerSpawn;
@@ -31,6 +32,8 @@ fn main() -> ExitCode {
             },
         );
         opts.poll = std::time::Duration::from_millis(200);
+        opts.models = vec![test_entry("ok", Kind::Speech)];
+        opts.engine = "test-engine";
         match run(opts, ctl).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -39,4 +42,26 @@ fn main() -> ExitCode {
             }
         }
     })
+}
+
+/// The tests' model `ok`: a file holding `fake`, verified by the test before it starts
+/// this daemon.
+fn test_entry(id: &'static str, kind: Kind) -> Entry {
+    Entry {
+        id,
+        kind,
+        file: "ok.gguf",
+        repo: "r/m",
+        commit: "0123456789abcdef0123456789abcdef01234567",
+        path: "ok.gguf",
+        size: 4,
+        sha256: "b5d54c39e66671c9731b9f471e585d8262cd4f54963f0c93082d8dcf334d4c78",
+        licence: "Test",
+        licence_url: "https://example.com",
+        languages: &["en"],
+        hints: true,
+        memory_mb: 1,
+        engines: &["test-engine"],
+        accuracy_measured: false,
+    }
 }

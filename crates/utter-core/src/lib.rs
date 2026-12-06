@@ -5,14 +5,19 @@
 
 pub mod clients;
 pub mod config;
+pub mod download;
 pub mod ids;
+pub mod licences;
 pub mod limits;
 pub mod lock;
 pub mod logfile;
+pub mod models;
 pub mod options;
 pub mod paths;
 pub mod proto;
+pub mod statefile;
 pub mod types;
+pub mod verified;
 pub mod wav;
 
 /// The version of utter, as set in the workspace manifest.
