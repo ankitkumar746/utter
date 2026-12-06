@@ -5,6 +5,7 @@
 
 pub mod clients;
 pub mod config;
+pub mod download;
 pub mod ids;
 pub mod limits;
 pub mod lock;
