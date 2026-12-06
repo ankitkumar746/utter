@@ -13,6 +13,7 @@ mod log_cmd;
 mod models_cmd;
 mod peer;
 mod running;
+mod service;
 
 #[derive(Debug, Parser)]
 #[command(name = "utter", version, about = "Local speech-to-text for the Mac")]
@@ -29,6 +30,19 @@ enum Cmd {
     /// Runs the daemon in the foreground (launchd starts it; `utter start` arrives later).
     #[command(hide = true)]
     Daemon,
+    /// Starts utter (installing the login service if needed).
+    Start,
+    /// Stops utter until `utter start` or the next login.
+    Stop,
+    /// Restarts utter (puts a newly installed utter to use).
+    Restart,
+    /// Stops the running job and unloads the model.
+    Cancel,
+    /// Installs, removes or shows the login service.
+    Service {
+        #[command(subcommand)]
+        cmd: ServiceCmd,
+    },
     /// Shows whether utter is running, its state, model, memory and speed.
     Status {
         /// Machine-readable output.
@@ -83,6 +97,20 @@ enum Cmd {
     Models {
         #[command(subcommand)]
         cmd: ModelsCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ServiceCmd {
+    /// Makes utter start at login, and starts it now.
+    Install,
+    /// Stops utter and removes the login service.
+    Uninstall,
+    /// Shows whether the login service is installed and running.
+    Status {
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -189,6 +217,15 @@ fn main() -> ExitCode {
         Some(Cmd::Log { tail, follow, json }) => {
             run(|home, io| log_cmd::log(home, tail, follow, json, io, &|| false))
         }
+        Some(Cmd::Start) => with_service(|svc, io| svc.start(io)),
+        Some(Cmd::Stop) => with_service(|svc, io| svc.stop(io)),
+        Some(Cmd::Restart) => with_service(|svc, io| svc.restart(io)),
+        Some(Cmd::Cancel) => with_service(|svc, io| svc.cancel(io)),
+        Some(Cmd::Service { cmd }) => with_service(|svc, io| match cmd {
+            ServiceCmd::Install => svc.install(io),
+            ServiceCmd::Uninstall => svc.uninstall(io),
+            ServiceCmd::Status { json } => svc.status(io, json),
+        }),
         Some(Cmd::Config { cmd }) => run(|home, io| match cmd {
             ConfigCmd::Get { key } => config_cmd::get(home, &key, io),
             ConfigCmd::Set { key, value } => {
@@ -263,6 +300,37 @@ fn run(
         )
     });
     finish(result)
+}
+
+/// Runs a service command for the default home with the real launchctl.
+fn with_service(
+    f: impl FnOnce(&service::Service<'_>, &mut cmd::Out<'_>) -> Result<(), cmd::CmdError>,
+) -> ExitCode {
+    run(|home, io| {
+        service::require_default_home(home)?;
+        if !home.root().exists() {
+            return Err(cmd::CmdError(format!(
+                "{} does not exist yet; run `utter setup`",
+                home.root().display()
+            )));
+        }
+        let user_home = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| cmd::CmdError("HOME is not set".into()))?;
+        let program = std::env::current_exe()
+            .map_err(|e| cmd::CmdError(format!("cannot find the utter program: {e}")))?;
+        let svc = service::Service {
+            home,
+            plist: user_home
+                .join("Library/LaunchAgents")
+                .join(format!("{}.plist", service::LABEL)),
+            program,
+            uid: rustix::process::getuid().as_raw(),
+            launchd: &service::RealLaunchd,
+            start_wait: service::START_WAIT,
+        };
+        f(&svc, io)
+    })
 }
 
 fn finish(result: Result<(), cmd::CmdError>) -> ExitCode {
