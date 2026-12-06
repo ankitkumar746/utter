@@ -372,6 +372,15 @@ fn xml_escape(text: &str) -> String {
 pub fn check_program(program: &Path) -> Result<(), CmdError> {
     let real = std::fs::canonicalize(program)
         .map_err(|e| CmdError(format!("{}: {e}", program.display())))?;
+    // launchd runs the path in the plist; it must be the one checked here, not a link
+    // that could later point elsewhere.
+    if real != program {
+        return Err(CmdError(format!(
+            "{} is reached through a link; the service needs the program's real path, {}",
+            program.display(),
+            real.display()
+        )));
+    }
     if real.components().any(|c| c.as_os_str() == "target") {
         return Err(CmdError(format!(
             "{} is a development build; install utter with `just install` and run that one",
@@ -472,6 +481,7 @@ mod tests {
         std::fs::create_dir(&bin).expect("bin");
         let program = bin.join("utter");
         std::fs::write(&program, b"#!/bin/sh\n").expect("program");
+        let program = std::fs::canonicalize(&program).expect("real path");
         Setup {
             plist: dir.path().join("LaunchAgents").join("local.utter.plist"),
             _dir: dir,
@@ -600,8 +610,12 @@ mod tests {
         std::fs::create_dir(&target).expect("target");
         let dev = target.join("utter");
         std::fs::write(&dev, b"x").expect("dev");
+        let dev = std::fs::canonicalize(&dev).expect("real");
         assert!(check_program(&dev).is_err_and(|e| e.0.contains("just install")));
         check_program(&s.program).expect("a private folder is fine");
+        let link = s.program.with_file_name("via-link");
+        std::os::unix::fs::symlink(&s.program, &link).expect("link");
+        assert!(check_program(&link).is_err_and(|e| e.0.contains("real path")));
         use std::os::unix::fs::PermissionsExt;
         let bin = s.program.parent().expect("bin");
         std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o777)).expect("chmod");

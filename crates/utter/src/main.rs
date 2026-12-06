@@ -318,6 +318,7 @@ fn with_service(
             .map(std::path::PathBuf::from)
             .ok_or_else(|| cmd::CmdError("HOME is not set".into()))?;
         let program = std::env::current_exe()
+            .and_then(std::fs::canonicalize)
             .map_err(|e| cmd::CmdError(format!("cannot find the utter program: {e}")))?;
         let svc = service::Service {
             home,
