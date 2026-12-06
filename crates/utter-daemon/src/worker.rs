@@ -29,19 +29,27 @@ pub fn run_worker<E: Engine, R: Read, W: Write>(
     input: R,
     output: W,
 ) -> Result<(), WorkerError> {
-    run_worker_as(engine, input, output, PROTO_VERSION)
+    run_worker_as(engine, input, output, PROTO_VERSION, utter_core::BUILD_ID)
 }
 
-/// [`run_worker`] announcing a chosen protocol version (for tests of version mismatch).
+/// [`run_worker`] announcing a chosen protocol version and build (for tests of version
+/// mismatch).
 #[doc(hidden)]
 pub fn run_worker_as<E: Engine, R: Read, W: Write>(
     mut engine: E,
     input: R,
     mut output: W,
     proto: u32,
+    build: &str,
 ) -> Result<(), WorkerError> {
     let mut input = BufReader::new(input);
-    send(&mut output, &FromWorker::Hello { proto })?;
+    send(
+        &mut output,
+        &FromWorker::Hello {
+            proto,
+            build: build.to_owned(),
+        },
+    )?;
     let mut loaded = false;
     loop {
         let (request, payload) = match read_frame::<_, ToWorker>(&mut input) {
@@ -115,12 +123,17 @@ pub fn run_worker_as<E: Engine, R: Read, W: Write>(
 /// nothing it prints while starting can reach the frames. A watchdog ends the process if
 /// the daemon dies, so a hung engine never outlives it.
 pub fn worker_main<E: Engine>(make_engine: impl FnOnce() -> E) -> ExitCode {
-    worker_main_as(make_engine, PROTO_VERSION)
+    worker_main_as(make_engine, PROTO_VERSION, utter_core::BUILD_ID)
 }
 
-/// [`worker_main`] announcing a chosen protocol version (for tests of version mismatch).
+/// [`worker_main`] announcing a chosen protocol version and build (for tests of version
+/// mismatch).
 #[doc(hidden)]
-pub fn worker_main_as<E: Engine>(make_engine: impl FnOnce() -> E, proto: u32) -> ExitCode {
+pub fn worker_main_as<E: Engine>(
+    make_engine: impl FnOnce() -> E,
+    proto: u32,
+    build: &str,
+) -> ExitCode {
     let Ok(frames) = rustix::io::fcntl_dupfd_cloexec(io::stdout(), 3) else {
         return ExitCode::from(1);
     };
@@ -130,7 +143,7 @@ pub fn worker_main_as<E: Engine>(make_engine: impl FnOnce() -> E, proto: u32) ->
     start_parent_watchdog();
     let output = BufWriter::new(std::fs::File::from(frames));
     let engine = make_engine();
-    match run_worker_as(engine, io::stdin().lock(), output, proto) {
+    match run_worker_as(engine, io::stdin().lock(), output, proto, build) {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::from(1),
     }
@@ -253,7 +266,8 @@ mod tests {
         assert_eq!(
             replies,
             vec![FromWorker::Hello {
-                proto: PROTO_VERSION
+                proto: PROTO_VERSION,
+                build: utter_core::BUILD_ID.into()
             }]
         );
     }

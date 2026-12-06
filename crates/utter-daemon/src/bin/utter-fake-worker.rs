@@ -7,7 +7,7 @@
 //!   (1 exit, 2 hang, 3 sleep `arg * 10` ms, 4 bad audio, 5 print to stdout,
 //!   6 allocate and keep `arg` MB, 7 start a `sleep` helper process and answer its pid,
 //!   8 answer the names of its environment variables), where `arg` is the third sample;
-//! - `--hello-proto N` announces another protocol version;
+//! - `--hello-proto N` announces another protocol version, `--hello-build B` another build;
 //! - `--print-on-start` prints to stdout while the engine is constructed;
 //! - `--garbage-hello` sends bytes that are not a frame before anything else.
 
@@ -137,8 +137,13 @@ fn main() -> ExitCode {
         let _ = out.write_all(&[3, 0, 0, 0, b'x', b'y', b'z']);
         let _ = out.flush();
     }
+    let build = args
+        .iter()
+        .position(|a| a == "--hello-build")
+        .and_then(|i| args.get(i + 1))
+        .map_or(utter_core::BUILD_ID, String::as_str);
     let print_on_start = args.iter().any(|a| a == "--print-on-start");
-    worker_main_as(|| FakeEngine::new(print_on_start), proto)
+    worker_main_as(|| FakeEngine::new(print_on_start), proto, build)
 }
 
 #[cfg(test)]

@@ -149,7 +149,7 @@ pub fn health(app: &App) -> Value {
     );
     let mut out = json!({
         "api": ["v1"],
-        "version": utter_core::VERSION,
+        "version": utter_core::FULL_VERSION,
         "state": state,
         "models": models,
         "busy": snap.busy || app.pools.working_busy(),

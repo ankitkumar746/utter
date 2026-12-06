@@ -994,7 +994,9 @@ impl Owner {
                 Waited::TimedOut => return LoadStep::TimedOut,
                 Waited::Urgent(u) => return LoadStep::Urgent(u),
                 Waited::Got(None) => return LoadStep::Died,
-                Waited::Got(Some(Ok(FromWorker::Hello { proto }))) if proto == PROTO_VERSION => {
+                Waited::Got(Some(Ok(FromWorker::Hello { proto, build })))
+                    if proto == PROTO_VERSION && build == utter_core::BUILD_ID =>
+                {
                     w.greeted = true;
                 }
                 Waited::Got(Some(Ok(FromWorker::Hello { .. }))) => return LoadStep::WrongVersion,

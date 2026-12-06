@@ -296,7 +296,7 @@ async fn health_fields_match_contract() {
     let env = start("ok.gguf").await;
     let r = health(&env).await;
     assert_eq!(r.body["api"], serde_json::json!(["v1"]));
-    assert_eq!(r.body["version"], utter_core::VERSION);
+    assert_eq!(r.body["version"], utter_core::FULL_VERSION);
     assert_eq!(r.body["state"], "ready");
     assert_eq!(
         r.body["models"],

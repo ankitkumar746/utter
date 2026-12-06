@@ -848,3 +848,14 @@ async fn helper_process_dies_with_worker_on_cancel() {
     task.abort();
     assert_gone(helper).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_from_another_build_is_updated_error() {
+    let (mut cfg, _) = config(Some(spec("ok.gguf", "m-1")));
+    cfg.spawn.args = vec!["--hello-build".into(), "someone-else".into()];
+    let s = Supervisor::new(cfg);
+    assert!(matches!(
+        s.transcribe(plain()).await,
+        Err(JobError::NotReady(NotReadyWhy::Error(ErrorReason::Updated)))
+    ));
+}
