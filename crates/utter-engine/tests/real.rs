@@ -214,3 +214,56 @@ fn wer_helper_counts_edits() {
     assert!(wer("a b c", "a b c") < f64::EPSILON);
     assert!((wer("a b c d", "a x c") - 0.5).abs() < f64::EPSILON);
 }
+
+#[test]
+#[ignore = "needs the installed model; run with `just test-model`"]
+fn corrupt_silence_detector_means_untrimmed_not_an_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bad = dir.path().join("vad.bin");
+    std::fs::write(&bad, b"lmgg\x0a\0\0\0 definitely not a model").expect("write");
+    let mut engine = TranscribeCpp::new();
+    load(&mut engine, &spec(Some(bad)));
+    assert!(!engine.has_silence_detector());
+    let t = engine
+        .transcribe(&speak("hello there"), &opts(true))
+        .expect("transcribe");
+    assert_eq!(t.speech_ms, None);
+}
+
+#[test]
+#[ignore = "needs the installed model; run with `just test-model`"]
+fn very_short_and_noise_clips_do_not_break_the_engine() {
+    let mut engine = TranscribeCpp::new();
+    load(&mut engine, &spec(vad_path()));
+    for len in [1usize, 160, 1_600, 8_000] {
+        for trim in [false, true] {
+            match engine.transcribe(&vec![0i16; len], &opts(trim)) {
+                // Untrimmed, a fraction of a second of silence can come back as one
+                // stray word ("I"); trimmed (the default), it must be empty.
+                Ok(t) if trim => assert!(t.raw.trim().is_empty(), "{len}: {:?}", t.raw),
+                Ok(t) => assert!(t.raw.split_whitespace().count() <= 1, "{len}: {:?}", t.raw),
+                Err(EngineError::BadAudio(_)) => {}
+                Err(e) => panic!("{len} samples: {}", e.text().as_str()),
+            }
+        }
+    }
+    // Five seconds of loud white noise (a fixed generator, so the test repeats).
+    let mut x: u32 = 1;
+    let noise: Vec<i16> = (0..16_000 * 5)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x >> 16) as i16 / 2
+        })
+        .collect();
+    for trim in [false, true] {
+        let t = engine.transcribe(&noise, &opts(trim)).expect("noise");
+        assert!(t.raw.split_whitespace().count() <= 5, "{trim}: {:?}", t.raw);
+    }
+    // The engine still works afterwards.
+    let t = engine
+        .transcribe(&speak(SENTENCE), &opts(false))
+        .expect("after");
+    assert!(wer(SENTENCE, &t.raw) <= 0.15, "{:?}", t.raw);
+}

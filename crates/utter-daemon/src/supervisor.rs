@@ -305,6 +305,7 @@ impl Supervisor {
             worker_pid: None,
             busy_until: None,
             info: None,
+            unload_at: None,
         }));
         let owner = Owner {
             spawn: cfg.spawn,
@@ -1297,6 +1298,7 @@ impl Owner {
             worker_pid: self.worker.as_ref().and_then(|w| w.pid),
             busy_until: self.busy_until,
             info: self.info.clone(),
+            unload_at: self.idle_deadline().map(Instant::into_std),
         }));
     }
 }

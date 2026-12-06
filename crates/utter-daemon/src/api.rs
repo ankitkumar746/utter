@@ -115,6 +115,8 @@ pub struct App {
     pub bad: crate::badjobs::BadJobs,
     /// A refused upload is being drained (one at a time).
     pub draining: std::sync::atomic::AtomicBool,
+    /// The last finished job: audio length, wall time, when.
+    pub last_job: std::sync::Mutex<Option<(u64, u64, std::time::Instant)>>,
 }
 
 /// The request handler for the server.
@@ -291,6 +293,19 @@ fn status(app: &App, req: &Request<Incoming>) -> Resp {
                 "build": t.build,
             })),
         },
+        "limits": {
+            "one_minute_clip_s": job_limit(60_000, record.speed(), settings.job_floor).as_secs(),
+        },
+        "last_job": app.last_job.lock().unwrap_or_else(std::sync::PoisonError::into_inner).map(
+            |(audio_ms, ms, at)| json!({
+                "audio_ms": audio_ms,
+                "ms": ms,
+                "age_s": at.elapsed().as_secs(),
+            }),
+        ),
+        "unload_in_s": snap.unload_at.map(|at| {
+            at.saturating_duration_since(std::time::Instant::now()).as_secs()
+        }),
         "trim_silence": settings.trim_silence,
         "use_hints": settings.use_hints,
     });
@@ -433,6 +448,10 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
     let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     match result {
         Ok(done) => {
+            *app.last_job
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some((info.duration_ms, ms, std::time::Instant::now()));
             let raw = clean_text(&done.transcript.raw);
             let lang = clean_lang(&done.transcript.lang);
             let speech_ms = done.transcript.speech_ms;

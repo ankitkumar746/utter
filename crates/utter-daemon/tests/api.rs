@@ -93,6 +93,7 @@ async fn start_with(model: Option<&str>, settings: ApiSettings) -> Env {
         speed: Default::default(),
         bad: Default::default(),
         draining: Default::default(),
+        last_job: Default::default(),
     });
     let sock = home.socket();
     let listener = server::bind(&sock).expect("bind");
@@ -1248,6 +1249,25 @@ async fn status_shows_memory_speed_and_model() {
     assert!(b["speed"]["self_test"].is_null(), "{b}");
     assert_eq!(b["trim_silence"], true, "{b}");
     assert_eq!(b["busy"], false, "{b}");
+    assert_eq!(b["limits"]["one_minute_clip_s"], 30, "the floor: {b}");
+    assert_eq!(b["last_job"]["audio_ms"], 1000, "{b}");
+    assert!(b["last_job"]["ms"].as_u64().is_some(), "{b}");
+    assert!(b["last_job"]["age_s"].as_u64().is_some(), "{b}");
+    assert!(
+        b["unload_in_s"].is_null(),
+        "no idle unload set in this test: {b}"
+    );
+    env.app
+        .supervisor
+        .set_idle_unload(Some(Duration::from_secs(300)));
+    transcribe(&env, &plain_wav()).await;
+    let b = get(&env, "/v1/status", &auth).await.body;
+    assert!(
+        b["unload_in_s"]
+            .as_u64()
+            .is_some_and(|s| (295..=300).contains(&s)),
+        "{b}"
+    );
 }
 
 // ---------- recordings that keep failing (M4-c) ----------

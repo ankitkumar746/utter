@@ -81,4 +81,6 @@ pub struct HealthSnapshot {
     /// What the active model can do, known once it has loaded (kept while it is
     /// unloaded; cleared when the model changes).
     pub info: Option<EngineInfo>,
+    /// When the idle model will be unloaded, if a timer is running.
+    pub unload_at: Option<Instant>,
 }
