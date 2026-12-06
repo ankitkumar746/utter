@@ -50,8 +50,9 @@ pub struct DaemonState {
     pub phase: Phase,
     /// The fixed `detail` text of a settings problem, if any.
     pub settings_problem: Option<String>,
-    /// The active model's file is missing.
-    pub model_missing: bool,
+    /// Why the chosen model cannot load (not listed, not for this engine, missing, or
+    /// not verified), for health's `detail`.
+    pub model_problem: Option<String>,
     /// utter's home folder was found with unsafe permissions.
     pub home_unsafe: bool,
 }
@@ -204,9 +205,7 @@ fn daemon_reason(daemon: &DaemonState) -> Option<String> {
     if let Some(problem) = &daemon.settings_problem {
         return Some(problem.clone());
     }
-    daemon
-        .model_missing
-        .then(|| "the model file is missing; run `utter models download`".into())
+    daemon.model_problem.clone()
 }
 
 /// The client named by the request's token, if it is valid.

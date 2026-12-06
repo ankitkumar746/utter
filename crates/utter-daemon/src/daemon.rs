@@ -9,8 +9,10 @@ use arc_swap::ArcSwap;
 use tokio::sync::{mpsc, watch};
 use utter_core::clients::{ClientStore, TokenTable};
 use utter_core::config::{Config, ConfigError, ConfigProblem, parse_config};
+use utter_core::download;
 use utter_core::lock::{DaemonLock, LockError};
 use utter_core::logfile::{LogEvent, LogLevel, LogWriter};
+use utter_core::models::{Entry, Kind};
 use utter_core::paths::{HomeError, UtterHome};
 use utter_core::proto::LoadSpec;
 use utter_core::types::ModelId;
@@ -25,10 +27,6 @@ use crate::server::ServerOptions;
 use crate::supervisor::{
     Event, ExitCause, JobError, NotReadyWhy, Supervisor, SupervisorConfig, WorkerSpawn,
 };
-
-/// The silence detector's file in `models/` (until M5's model list names it). Loaded
-/// whenever it is there; a job runs untrimmed without it.
-pub const VAD_FILE: &str = "ggml-silero-v6.2.0.bin";
 
 /// How the daemon runs. Every time is a field so tests can shorten it.
 #[derive(Debug, Clone)]
@@ -63,6 +61,11 @@ pub struct DaemonOptions {
     pub memory_poll: Duration,
     /// After a slow self-test, how long until it runs again (15 min).
     pub self_test_retry: Duration,
+    /// The model list: only its files load, and only once `utter models download` has
+    /// verified them (spec 17d, M5-b). The built-in list; tests give their own.
+    pub models: Vec<Entry>,
+    /// This build's engine, checked against each model's tested engines.
+    pub engine: &'static str,
 }
 
 impl DaemonOptions {
@@ -84,6 +87,8 @@ impl DaemonOptions {
             selftest: None,
             memory_poll: Duration::from_millis(250),
             self_test_retry: Duration::from_secs(15 * 60),
+            models: utter_core::models::LIST.to_vec(),
+            engine: utter_engine::ENGINE_VERSION,
         }
     }
 }
@@ -258,7 +263,7 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
         state: ArcSwap::from_pointee(DaemonState {
             phase: Phase::Starting,
             settings_problem: None,
-            model_missing: false,
+            model_problem: None,
             home_unsafe: false,
         }),
         settings: ArcSwap::from_pointee(ApiSettings::default()),
@@ -364,6 +369,71 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 
 /// The parts of a file's metadata that show it changed (links are not followed).
 type Signature = Option<(i64, i64, u64, u64, u32)>;
+
+/// The files the daemon may load now.
+struct Files {
+    /// The speech model's file, when it is listed, meant for this engine and verified.
+    path: Option<std::path::PathBuf>,
+    /// Its signature (`None` when not loadable).
+    sig: Signature,
+    /// The silence detector's file, when verified.
+    vad_path: Option<std::path::PathBuf>,
+    /// Its signature (`None` when not verified).
+    vad_sig: Signature,
+    /// Why the chosen model cannot load, for health's `detail`.
+    problem: Option<String>,
+}
+
+/// Checks the chosen model and the silence detector against the model list and
+/// `utter models download`'s records (spec 17d, M5-b). An unverified silence detector
+/// only means untrimmed jobs.
+fn check_files(home: &UtterHome, list: &[Entry], engine: &str, wanted: Option<&ModelId>) -> Files {
+    let vad = list
+        .iter()
+        .find(|e| e.kind == Kind::SilenceDetector)
+        .filter(|e| download::is_verified(home, e))
+        .map(|e| home.models_dir().join(e.file));
+    let vad_sig = vad.as_deref().and_then(signature);
+    let mut files = Files {
+        path: None,
+        sig: None,
+        vad_path: vad.filter(|_| vad_sig.is_some()),
+        vad_sig,
+        problem: None,
+    };
+    let Some(id) = wanted else { return files };
+    let id = id.as_str();
+    let Some(entry) = list.iter().find(|e| e.kind == Kind::Speech && e.id == id) else {
+        files.problem = Some(format!(
+            "'{id}' is not a model utter knows; run `utter models list`"
+        ));
+        return files;
+    };
+    if !entry.engines.contains(&engine) {
+        files.problem = Some(format!(
+            "'{id}' was not tested with this version of utter; run `utter models list`"
+        ));
+        return files;
+    }
+    let path = home.models_dir().join(entry.file);
+    if path.symlink_metadata().is_err() {
+        files.problem = Some(format!(
+            "the model file is missing; run `utter models download {id}`"
+        ));
+        return files;
+    }
+    if !download::is_verified(home, entry) {
+        files.problem = Some(format!(
+            "the model file was changed or not checked; run `utter models download {id}`"
+        ));
+        return files;
+    }
+    files.sig = signature(&path);
+    if files.sig.is_some() {
+        files.path = Some(path);
+    }
+    files
+}
 
 fn signature(path: &std::path::Path) -> Signature {
     use std::os::unix::fs::MetadataExt;
@@ -573,18 +643,22 @@ impl Daemon {
     /// Gives the supervisor the model in force, when it or its file changed.
     async fn sync_model(&mut self) {
         let wanted = self.applied.as_ref().and_then(|c| c.model.clone());
-        let path = wanted
-            .as_ref()
-            .map(|id| self.opts.home.models_dir().join(format!("{id}.gguf")));
-        let vad = self.opts.home.models_dir().join(VAD_FILE);
-        let (sig, vad_sig) = {
-            let path = path.clone();
-            let vad = vad.clone();
-            blocking(move || (path.as_deref().and_then(signature), signature(&vad))).await
+        let files = {
+            let home = self.opts.home.clone();
+            let list = self.opts.models.clone();
+            let engine = self.opts.engine;
+            let wanted = wanted.clone();
+            blocking(move || check_files(&home, &list, engine, wanted.as_ref())).await
         };
-        let missing = wanted.is_some() && sig.is_none();
-        self.set_state(|s| s.model_missing = missing);
-        let vad_path = vad_sig.is_some().then_some(vad);
+        let Files {
+            path,
+            sig,
+            vad_path,
+            vad_sig,
+            problem,
+        } = files;
+        let unusable = problem.is_some();
+        self.set_state(|s| s.model_problem = problem);
         let now = (wanted.clone(), sig, vad_sig);
         let changed = self.model_seen.as_ref() != Some(&now);
         let model_changed = self
@@ -624,7 +698,7 @@ impl Daemon {
             .applied
             .as_ref()
             .is_some_and(|c| c.idle_unload_minutes == 0);
-        if (changed || self.warm_pending) && unload_off && wanted.is_some() && !missing {
+        if (changed || self.warm_pending) && unload_off && wanted.is_some() && !unusable {
             let supervisor = self.app.supervisor.clone();
             tokio::spawn(async move {
                 let _ = supervisor.warm().await;

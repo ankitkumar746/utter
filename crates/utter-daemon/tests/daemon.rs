@@ -9,11 +9,64 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::task::JoinHandle;
 use utter_core::clients::ClientStore;
+use utter_core::models::{Entry, Kind};
 use utter_core::paths::UtterHome;
 use utter_daemon::daemon::{ControlHandle, DaemonError, DaemonOptions, control, run};
 use utter_daemon::supervisor::WorkerSpawn;
 
 const MAGIC: i16 = 0x7FAE;
+
+/// Every test model file holds these bytes.
+const FAKE: &[u8] = b"fake";
+const FAKE_SHA: &str = "b5d54c39e66671c9731b9f471e585d8262cd4f54963f0c93082d8dcf334d4c78";
+const ENGINE: &str = "test-engine";
+const VAD: &str = "vad.bin";
+
+fn entry(id: &'static str, file: &'static str, kind: Kind) -> Entry {
+    Entry {
+        id,
+        kind,
+        file,
+        repo: "r/m",
+        commit: "0123456789abcdef0123456789abcdef01234567",
+        path: file,
+        size: FAKE.len() as u64,
+        sha256: FAKE_SHA,
+        licence: "Test",
+        licence_url: "https://example.com",
+        languages: &["en"],
+        hints: true,
+        memory_mb: 1,
+        engines: &[ENGINE],
+        accuracy_measured: false,
+    }
+}
+
+/// The test model list.
+fn test_models() -> Vec<Entry> {
+    vec![
+        entry("ok", "ok.gguf", Kind::Speech),
+        entry("other", "other.gguf", Kind::Speech),
+        entry("x-fail-load", "x-fail-load.gguf", Kind::Speech),
+        entry("vad", VAD, Kind::SilenceDetector),
+    ]
+}
+
+/// Puts a test model file in place the way `utter models download` leaves it: verified
+/// and recorded. A new file each time (a new inode), so the daemon sees a change.
+fn place(home: &UtterHome, file: &str) {
+    let dir = home.models_dir();
+    let tmp = dir.join(format!(".{file}.tmp"));
+    std::fs::write(&tmp, FAKE).expect("write");
+    let mut record = utter_core::verified::hash_file(&tmp, |_| {}).expect("hash");
+    assert_eq!(record.sha256, FAKE_SHA);
+    file.clone_into(&mut record.file);
+    let path = utter_core::verified::path(home);
+    let mut verified = utter_core::verified::load(&path);
+    verified.set(record);
+    utter_core::verified::save(&path, &verified).expect("record");
+    std::fs::rename(&tmp, dir.join(file)).expect("rename");
+}
 
 struct Home {
     _tmp: tempfile::TempDir,
@@ -30,7 +83,7 @@ fn new_home(config: &str, model_file: bool) -> Home {
     home.ensure().expect("home");
     std::fs::write(home.config_file(), config).expect("config");
     if model_file {
-        std::fs::write(home.models_dir().join("ok.gguf"), b"fake").expect("model");
+        place(&home, "ok.gguf");
     }
     let token = ClientStore::new(&home)
         .add(&"cli".parse().expect("name"))
@@ -57,6 +110,8 @@ fn options(home: &UtterHome) -> DaemonOptions {
     o.shutdown_grace = Duration::from_secs(5);
     o.crash_cooldown = Duration::from_millis(500);
     o.limit_cap = Some(Duration::from_secs(5));
+    o.models = test_models();
+    o.engine = ENGINE;
     o
 }
 
@@ -329,7 +384,7 @@ async fn missing_model_file_error_then_recovers() {
             .is_some_and(|s| s.contains("model file is missing")),
         "{err}"
     );
-    std::fs::write(h.home.models_dir().join("ok.gguf"), b"fake").expect("model");
+    place(&h.home, "ok.gguf");
     wait_state(&h.home, "ready").await;
     d.handle.shutdown();
     let _ = d.task.await;
@@ -338,7 +393,7 @@ async fn missing_model_file_error_then_recovers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn model_change_applies() {
     let h = new_home(GOOD, true);
-    std::fs::write(h.home.models_dir().join("other.gguf"), b"fake").expect("model");
+    place(&h.home, "other.gguf");
     let d = launch(options(&h.home)).await;
     wait_state(&h.home, "ready").await;
     std::fs::write(h.home.config_file(), "model = \"other\"\n").expect("switch");
@@ -627,8 +682,16 @@ async fn silence_detector_file_is_picked_up_and_dropped() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["trimmed"], false, "no detector yet: {body}");
 
-    let vad = h.home.models_dir().join("ggml-silero-v6.2.0.bin");
-    std::fs::write(&vad, b"fake vad").expect("vad");
+    let vad = h.home.models_dir().join(VAD);
+    std::fs::write(&vad, FAKE).expect("vad");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let (_, body) = transcribe(&h.home, &h.token, &wav(&[0; 16_000])).await;
+    assert_eq!(
+        body["trimmed"], false,
+        "an unverified detector is not used: {body}"
+    );
+    std::fs::remove_file(&vad).expect("remove unverified");
+    place(&h.home, VAD);
     let until = Instant::now() + Duration::from_secs(5);
     loop {
         let (_, body) = transcribe(&h.home, &h.token, &wav(&[0; 16_000])).await;
@@ -702,7 +765,7 @@ async fn unload_off_reloads_after_a_timed_out_job() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reload_retries_a_model_that_failed_to_load() {
     let h = new_home("model = \"x-fail-load\"\n", false);
-    std::fs::write(h.home.models_dir().join("x-fail-load.gguf"), b"fake").expect("model");
+    place(&h.home, "x-fail-load.gguf");
     let d = launch(options(&h.home)).await;
     wait_state(&h.home, "ready").await;
     let (status, _) = transcribe(&h.home, &h.token, &wav(&[0; 16_000])).await;
@@ -781,7 +844,7 @@ async fn self_test_runs_once_per_build_and_model_file() {
         1,
         "a plain restart does not run it again"
     );
-    std::fs::write(h.home.models_dir().join("ok.gguf"), b"replaced").expect("replace");
+    place(&h.home, "ok.gguf");
     let until = Instant::now() + Duration::from_secs(10);
     while log_count(&h.home, "\"self_test_done\"") < 2 {
         assert!(
@@ -910,11 +973,7 @@ async fn a_failed_self_test_stays_until_the_model_file_changes() {
     o.selftest = Some(self_test_clips(11));
     let d = launch(o).await;
     wait_state(&h.home, "error").await;
-    std::fs::write(
-        h.home.models_dir().join(utter_daemon::daemon::VAD_FILE),
-        b"vad",
-    )
-    .expect("vad");
+    place(&h.home, VAD);
     let until = Instant::now() + Duration::from_millis(1500);
     while Instant::now() < until {
         assert_eq!(
@@ -925,13 +984,76 @@ async fn a_failed_self_test_stays_until_the_model_file_changes() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(log_count(&h.home, "\"result\":\"wrong_text\""), 1);
-    std::fs::write(h.home.models_dir().join("ok.gguf"), b"a new model").expect("model");
+    place(&h.home, "ok.gguf");
     let until = Instant::now() + Duration::from_secs(10);
     while log_count(&h.home, "\"result\":\"wrong_text\"") < 2 {
         assert!(Instant::now() < until, "a new model file is tested");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     wait_state(&h.home, "error").await;
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+/// Only a listed model that `utter models download` verified loads (spec 17d, M5-b).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_listed_verified_model_loads() {
+    let h = new_home(GOOD, false);
+    std::fs::write(h.home.models_dir().join("ok.gguf"), FAKE).expect("hand-placed file");
+    let d = launch(options(&h.home)).await;
+    let err = wait_state(&h.home, "error").await;
+    assert!(
+        err["detail"]
+            .as_str()
+            .is_some_and(|s| s.contains("not checked; run `utter models download ok`")),
+        "{err}"
+    );
+    let (status, _) = transcribe(&h.home, &h.token, &wav(&[0; 16_000])).await;
+    assert_eq!(status, 503, "an unverified file is never loaded");
+    std::fs::remove_file(h.home.models_dir().join("ok.gguf")).expect("remove");
+    place(&h.home, "ok.gguf");
+    wait_state(&h.home, "ready").await;
+
+    std::fs::write(h.home.models_dir().join("ok.gguf"), b"evil").expect("tamper");
+    let err = wait_state(&h.home, "error").await;
+    assert!(
+        err["detail"]
+            .as_str()
+            .is_some_and(|s| s.contains("changed")),
+        "{err}"
+    );
+
+    std::fs::write(h.home.config_file(), "model = \"stranger\"\n").expect("switch");
+    std::fs::write(h.home.models_dir().join("stranger.gguf"), FAKE).expect("file");
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let health = health(&h.home).await;
+        if health["detail"]
+            .as_str()
+            .is_some_and(|s| s.contains("not a model utter knows"))
+        {
+            break;
+        }
+        assert!(Instant::now() < until, "{health}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_model_not_tested_with_this_engine_is_refused() {
+    let h = new_home(GOOD, true);
+    let mut o = options(&h.home);
+    o.engine = "some later engine";
+    let d = launch(o).await;
+    let err = wait_state(&h.home, "error").await;
+    assert!(
+        err["detail"]
+            .as_str()
+            .is_some_and(|s| s.contains("not tested with this version")),
+        "{err}"
+    );
     d.handle.shutdown();
     let _ = d.task.await;
 }
