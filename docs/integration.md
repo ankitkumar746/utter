@@ -38,7 +38,7 @@ curl --unix-socket ~/.utter/utter.sock http://utter/v1/health
 ```
 
 ```json
-{"api": ["v1"], "version": "0.1.0+3f2c1ab9e0d4", "state": "ready",
+{"api": ["v1"], "version": "0.1.0", "build": "3f2c1ab9e0d4", "state": "ready",
  "models": [{"id": "parakeet-unified-en-0.6b-Q8_0", "loaded": true,
              "languages": ["en"], "hints": false}],
  "busy": false, "limits": {"max_audio_ms": 300000, "max_bytes": 10485760}}
@@ -58,7 +58,7 @@ curl --unix-socket ~/.utter/utter.sock http://utter/v1/health
 - `languages` and `hints` appear once the model has been loaded: the languages it knows,
   and whether your `hints` will be used (only when the model supports them and the user
   has turned them on).
-- `version` is utter's version plus a build ID.
+- `version` is utter's version (`x.y.z`); `build` identifies the exact build. Show them; don't parse `build`.
 - The host part of the URL (`utter` above) is ignored.
 
 ## Transcribing

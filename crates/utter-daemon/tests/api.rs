@@ -301,7 +301,12 @@ async fn health_fields_match_contract() {
     let env = start("ok.gguf").await;
     let r = health(&env).await;
     assert_eq!(r.body["api"], serde_json::json!(["v1"]));
-    assert_eq!(r.body["version"], utter_core::FULL_VERSION);
+    assert_eq!(
+        r.body["version"],
+        utter_core::VERSION,
+        "plain x.y.z, as pinned"
+    );
+    assert_eq!(r.body["build"], utter_core::BUILD_ID);
     assert_eq!(r.body["state"], "ready");
     assert_eq!(
         r.body["models"],
@@ -1259,7 +1264,8 @@ async fn status_shows_memory_speed_and_model() {
     assert_eq!(r.status, 200, "{r:?}");
     let b = &r.body;
     assert_eq!(b["state"], "ready", "{b}");
-    assert_eq!(b["version"], utter_core::FULL_VERSION);
+    assert_eq!(b["version"], utter_core::VERSION);
+    assert_eq!(b["build"], utter_core::BUILD_ID);
     assert_eq!(b["model"]["id"], "m-1", "{b}");
     assert_eq!(b["model"]["loaded"], true, "{b}");
     assert!(

@@ -27,6 +27,8 @@ pub enum LogEvent {
     DaemonStarted {
         /// utter's version.
         version: &'static str,
+        /// The build ID.
+        build: &'static str,
     },
     /// The daemon is shutting down.
     DaemonStopping,
@@ -195,7 +197,12 @@ impl LogEvent {
 
     fn fields(&self) -> Vec<(&'static str, Value<'_>)> {
         match self {
-            LogEvent::DaemonStarted { version } => vec![("version", Value::Str(version))],
+            LogEvent::DaemonStarted { version, build } => {
+                vec![
+                    ("version", Value::Str(version)),
+                    ("build", Value::Str(build)),
+                ]
+            }
             LogEvent::DaemonStopping => vec![],
             LogEvent::RequestRejected { status, code } => {
                 vec![
@@ -502,7 +509,10 @@ mod tests {
 
     fn all_events() -> Vec<LogEvent> {
         vec![
-            LogEvent::DaemonStarted { version: "0.1.0" },
+            LogEvent::DaemonStarted {
+                version: "0.1.0",
+                build: "0123456789ab",
+            },
             LogEvent::DaemonStopping,
             LogEvent::RequestRejected {
                 status: 401,

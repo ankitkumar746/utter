@@ -178,7 +178,8 @@ pub fn health(app: &App) -> Value {
     );
     let mut out = json!({
         "api": ["v1"],
-        "version": utter_core::FULL_VERSION,
+        "version": utter_core::VERSION,
+        "build": utter_core::BUILD_ID,
         "state": state,
         "models": models,
         "busy": snap.busy || app.pools.working_busy(),
@@ -274,7 +275,8 @@ fn status(app: &App, req: &Request<Incoming>) -> Resp {
         .unwrap_or(Value::Null);
     let mut out = json!({
         "state": health["state"],
-        "version": utter_core::FULL_VERSION,
+        "version": utter_core::VERSION,
+        "build": utter_core::BUILD_ID,
         "model": model,
         "busy": health["busy"],
         "memory": {

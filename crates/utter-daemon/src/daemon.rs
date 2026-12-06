@@ -221,7 +221,8 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
     logger.log(
         LogLevel::Info,
         LogEvent::DaemonStarted {
-            version: utter_core::FULL_VERSION,
+            version: utter_core::VERSION,
+            build: utter_core::BUILD_ID,
         },
     );
 
