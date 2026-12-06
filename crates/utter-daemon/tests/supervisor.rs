@@ -759,3 +759,92 @@ async fn worker_spawn_waits_for_the_spawn_lock() {
         .expect("job runs once the lock is free");
     holder.join().expect("holder");
 }
+
+/// Runs the fake's "start a helper process" command and returns the helper's pid.
+async fn start_helper(s: &Supervisor) -> u32 {
+    let done = s.transcribe(command(7, 0)).await.expect("helper job");
+    done.transcript
+        .raw
+        .strip_prefix("helper ")
+        .and_then(|p| p.parse().ok())
+        .expect("helper pid")
+}
+
+async fn assert_gone(pid: u32) {
+    wait_for("helper process ended", || !pid_alive(pid)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_environment_is_only_the_allow_list() {
+    let (s, _) = start("ok.gguf");
+    let done = s.transcribe(command(8, 0)).await.expect("env job");
+    let names: Vec<&str> = done
+        .transcript
+        .raw
+        .split(',')
+        .filter(|n| !n.is_empty())
+        .collect();
+    let allowed = ["HOME", "TMPDIR", "LANG", "GGML_NO_BACKTRACE"];
+    assert!(
+        names.iter().all(|n| allowed.contains(n)),
+        "unexpected variables reached the worker: {names:?}"
+    );
+    assert!(names.contains(&"GGML_NO_BACKTRACE"), "{names:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn helper_process_dies_with_worker_on_timeout() {
+    let (s, _) = start("ok.gguf");
+    let helper = start_helper(&s).await;
+    let mut hang = command(2, 0);
+    hang.limit = Duration::from_millis(300);
+    assert!(matches!(s.transcribe(hang).await, Err(JobError::Timeout)));
+    assert_gone(helper).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn helper_process_dies_with_worker_on_crash() {
+    let (s, _) = start("ok.gguf");
+    let helper = start_helper(&s).await;
+    let _ = s.transcribe(command(1, 0)).await;
+    assert_gone(helper).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn helper_process_dies_with_worker_on_unload() {
+    let (s, _) = start("ok.gguf");
+    let helper = start_helper(&s).await;
+    s.request_unload();
+    assert_gone(helper).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn helper_process_dies_with_worker_on_end_worker() {
+    let (s, _) = start("ok.gguf");
+    let helper = start_helper(&s).await;
+    let pid = s.snapshot().worker_pid.expect("pid");
+    s.end_worker(pid);
+    assert_gone(helper).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn helper_process_dies_with_worker_on_shutdown() {
+    let (s, _) = start("ok.gguf");
+    let helper = start_helper(&s).await;
+    s.shutdown().await;
+    assert_gone(helper).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn helper_process_dies_with_worker_on_cancel() {
+    let (s, _) = start("ok.gguf");
+    let s = Arc::new(s);
+    let helper = start_helper(&s).await;
+    let task = tokio::spawn({
+        let s = s.clone();
+        async move { s.transcribe(command(2, 0)).await }
+    });
+    wait_for("busy", || s.snapshot().busy).await;
+    task.abort();
+    assert_gone(helper).await;
+}

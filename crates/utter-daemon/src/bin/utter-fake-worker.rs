@@ -5,7 +5,8 @@
 //! - the model file name: `fail-load`, `crash-load`, `hang-load`, `slow-load-<ms>`;
 //! - the audio: when the first sample is `0x7FAE`, the second picks a command
 //!   (1 exit, 2 hang, 3 sleep `arg * 10` ms, 4 bad audio, 5 print to stdout,
-//!   6 allocate and keep `arg` MB), where `arg` is the third sample;
+//!   6 allocate and keep `arg` MB, 7 start a `sleep` helper process and answer its pid,
+//!   8 answer the names of its environment variables), where `arg` is the third sample;
 //! - `--hello-proto N` announces another protocol version;
 //! - `--print-on-start` prints to stdout while the engine is constructed;
 //! - `--garbage-hello` sends bytes that are not a frame before anything else.
@@ -80,6 +81,20 @@ impl Engine for FakeEngine {
                 3 => std::thread::sleep(Duration::from_millis(arg * 10)),
                 4 => return Err(EngineError::BadAudio(WorkerText::new("fake bad audio"))),
                 5 => println!("noise the engine prints on stdout"),
+                7 => {
+                    let helper = std::process::Command::new("/bin/sleep")
+                        .arg("600")
+                        .spawn()
+                        .map_err(|e| EngineError::Internal(WorkerText::new(e.to_string())))?;
+                    return Ok(text(format!("helper {}", helper.id())));
+                }
+                8 => {
+                    let mut names: Vec<String> = std::env::vars_os()
+                        .map(|(k, _)| k.to_string_lossy().into_owned())
+                        .collect();
+                    names.sort();
+                    return Ok(text(names.join(",")));
+                }
                 6 => {
                     let mut block = vec![0u8; usize::try_from(arg).unwrap_or(0) * 1_048_576];
                     for byte in block.iter_mut().step_by(4096) {
@@ -91,16 +106,20 @@ impl Engine for FakeEngine {
             }
         }
         let ms = samples.len() as u64 * 1000 / 16_000;
-        Ok(Transcript {
-            raw: format!("fake transcript of {ms} ms"),
-            lang: "en".into(),
-            hints_used: false,
-        })
+        Ok(text(format!("fake transcript of {ms} ms")))
     }
 
     fn unload(&mut self) {
         self.model = None;
         self.held.clear();
+    }
+}
+
+fn text(raw: String) -> Transcript {
+    Transcript {
+        raw,
+        lang: "en".into(),
+        hints_used: false,
     }
 }
 

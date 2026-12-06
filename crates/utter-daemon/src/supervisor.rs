@@ -42,6 +42,22 @@ pub struct WorkerSpawn {
     pub args: Vec<OsString>,
 }
 
+/// Environment variables passed on to the worker, when the daemon has them. Everything
+/// else is cleared.
+const WORKER_ENV: [&str; 3] = ["HOME", "TMPDIR", "LANG"];
+
+/// Ends every process in the worker's process group (the worker and anything it
+/// started). The group's ID is the worker's pid. A group that is already gone is fine.
+fn kill_group(pid: Option<u32>) {
+    let Some(pid) = pid
+        .and_then(|p| i32::try_from(p).ok())
+        .and_then(rustix::process::Pid::from_raw)
+    else {
+        return;
+    };
+    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+}
+
 /// Settings for a [`Supervisor`].
 #[derive(Debug)]
 pub struct SupervisorConfig {
@@ -907,7 +923,19 @@ impl Owner {
 
     fn start_worker(&mut self) -> Result<(), JobError> {
         let mut command = Command::new(&self.spawn.program);
+        // The worker gets a cleared environment plus a short allow-list, so nothing in
+        // the daemon's environment (other programs' tokens, library paths the engine
+        // would honour) reaches the engine. Its own process group lets utter end any
+        // helper process it might start together with it.
+        command.env_clear();
+        for name in WORKER_ENV {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
         command
+            .env("GGML_NO_BACKTRACE", "1")
+            .process_group(0)
             .args(&self.spawn.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1004,6 +1032,7 @@ impl Owner {
     /// Ends the worker at once and reaps it.
     async fn kill_worker(&mut self, cause: ExitCause) {
         if let Some(mut w) = self.worker.take() {
+            kill_group(w.child.id());
             let _ = w.child.start_kill();
             let status = w.child.wait().await.ok().map(exit_info);
             self.event(Event::WorkerExited { cause, status });
@@ -1014,13 +1043,16 @@ impl Owner {
     /// Reaps a worker that is exiting by itself, ending it if it does not within 500 ms.
     async fn reap_worker(&mut self, cause: ExitCause) {
         if let Some(mut w) = self.worker.take() {
+            let group = w.child.id();
             let status = match timeout(Duration::from_millis(500), w.child.wait()).await {
                 Ok(Ok(status)) => Some(status),
                 _ => {
+                    kill_group(group);
                     let _ = w.child.start_kill();
                     w.child.wait().await.ok()
                 }
             };
+            kill_group(group);
             self.event(Event::WorkerExited {
                 cause,
                 status: status.map(exit_info),
@@ -1035,14 +1067,17 @@ impl Owner {
             let Worker {
                 mut child, stdin, ..
             } = w;
+            let group = child.id();
             drop(stdin);
             let status = match timeout(Duration::from_millis(250), child.wait()).await {
                 Ok(Ok(status)) => Some(status),
                 _ => {
+                    kill_group(group);
                     let _ = child.start_kill();
                     child.wait().await.ok()
                 }
             };
+            kill_group(group);
             self.event(Event::WorkerExited {
                 cause: ExitCause::Unloaded,
                 status: status.map(exit_info),
