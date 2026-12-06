@@ -194,54 +194,210 @@ pub fn load_config(path: &Path) -> Result<Config, ConfigError> {
     }
 }
 
-/// `text` with the `model` setting set to `id`: an existing `model = ...` line is
-/// replaced, otherwise the setting is added at the top. Comments and every other line are
-/// kept. A file that is not valid settings is refused rather than rewritten.
-pub fn with_model(text: &str, id: &ModelId) -> Result<String, SetError> {
-    let before = parse_config(text)?;
-    let setting = format!("model = \"{id}\"");
-    let is_model = |line: &str| {
+/// What kind of value a setting takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// `true` or `false`.
+    Bool,
+    /// A whole number (its range is checked with the rest of the file).
+    Number,
+    /// `error`, `warn`, `info` or `debug`.
+    Level,
+    /// A model ID (set with `utter models use`).
+    Model,
+}
+
+/// One setting: its key, kind and a line for people.
+#[derive(Debug)]
+pub struct Setting {
+    /// The key in `config.toml`.
+    pub key: &'static str,
+    /// What it takes.
+    pub kind: Kind,
+    /// What it does.
+    pub about: &'static str,
+}
+
+/// Every setting, in the order `utter config list` shows them.
+pub const SETTINGS: &[Setting] = &[
+    Setting {
+        key: "model",
+        kind: Kind::Model,
+        about: "the active model (set with `utter models use`)",
+    },
+    Setting {
+        key: "idle_unload_minutes",
+        kind: Kind::Number,
+        about: "minutes idle before the model is unloaded, 0 to 1440; 0 = never",
+    },
+    Setting {
+        key: "keep_recordings",
+        kind: Kind::Number,
+        about: "recent recordings kept, 0 to 10",
+    },
+    Setting {
+        key: "trim_silence",
+        kind: Kind::Bool,
+        about: "trim silence before transcribing",
+    },
+    Setting {
+        key: "use_hints",
+        kind: Kind::Bool,
+        about: "pass apps' vocabulary hints to the model",
+    },
+    Setting {
+        key: "notifications",
+        kind: Kind::Bool,
+        about: "show a notification when utter has a problem",
+    },
+    Setting {
+        key: "log_level",
+        kind: Kind::Level,
+        about: "error, warn, info or debug",
+    },
+    Setting {
+        key: "log_max_files",
+        kind: Kind::Number,
+        about: "rotated log files kept, 1 to 50",
+    },
+    Setting {
+        key: "log_max_size_mb",
+        kind: Kind::Number,
+        about: "size of each log file in MB, 1 to 100",
+    },
+    Setting {
+        key: "memory_target_mb",
+        kind: Kind::Number,
+        about: "the worker's normal memory ceiling in MB",
+    },
+    Setting {
+        key: "memory_limit_mb",
+        kind: Kind::Number,
+        about: "the worker is ended above this, in MB; above memory_target_mb",
+    },
+    Setting {
+        key: "max_connections",
+        kind: Kind::Number,
+        about: "connections that may wait at once, 2 to 64",
+    },
+];
+
+/// The setting called `key`.
+pub fn setting(key: &str) -> Option<&'static Setting> {
+    SETTINGS.iter().find(|s| s.key == key)
+}
+
+/// A value typed by a person, as TOML value text for `setting`; or what is wrong.
+pub fn value_text(setting: &Setting, input: &str) -> Result<String, String> {
+    let input = input.trim();
+    match setting.kind {
+        Kind::Bool => match input {
+            "true" | "false" => Ok(input.to_owned()),
+            _ => Err(format!(
+                "'{}' takes true or false, not '{input}'",
+                setting.key
+            )),
+        },
+        Kind::Number => input
+            .parse::<u32>()
+            .map(|n| n.to_string())
+            .map_err(|_| format!("'{}' takes a whole number, not '{input}'", setting.key)),
+        Kind::Level => match input {
+            "error" | "warn" | "info" | "debug" => Ok(format!("\"{input}\"")),
+            _ => Err(format!(
+                "'{}' takes error, warn, info or debug, not '{input}'",
+                setting.key
+            )),
+        },
+        Kind::Model => input
+            .parse::<ModelId>()
+            .map(|id| format!("\"{id}\""))
+            .map_err(|_| format!("'{input}' is not a model ID")),
+    }
+}
+
+impl Config {
+    /// A setting's value as people write it; `None` for an unknown key or no model.
+    pub fn value_of(&self, key: &str) -> Option<String> {
+        Some(match key {
+            "model" => return self.model.as_ref().map(ToString::to_string),
+            "idle_unload_minutes" => self.idle_unload_minutes.to_string(),
+            "keep_recordings" => self.keep_recordings.to_string(),
+            "trim_silence" => self.trim_silence.to_string(),
+            "use_hints" => self.use_hints.to_string(),
+            "notifications" => self.notifications.to_string(),
+            "log_level" => self.log_level.as_str().to_owned(),
+            "log_max_files" => self.log_max_files.to_string(),
+            "log_max_size_mb" => self.log_max_size_mb.to_string(),
+            "memory_target_mb" => self.memory_target_mb.to_string(),
+            "memory_limit_mb" => self.memory_limit_mb.to_string(),
+            "max_connections" => self.max_connections.to_string(),
+            _ => return None,
+        })
+    }
+}
+
+/// `text` with `key` set to `value` (TOML value text, from [`value_text`]): an existing
+/// `key = ...` line is replaced (a comment after it kept), otherwise the setting is
+/// added at the top. Comments, line endings and every other line are kept. Refused when
+/// the file is not valid settings now, when the result would not be, or when anything
+/// but `key` would change.
+pub fn with_setting(text: &str, key: &'static str, value: &str) -> Result<String, SetError> {
+    parse_config(text)?;
+    let setting = format!("{key} = {value}");
+    let quoted = [key.to_owned(), format!("\"{key}\""), format!("'{key}'")];
+    let is_key = |line: &str| {
         let line = line.trim_start();
-        ["model", "\"model\"", "'model'"].iter().any(|key| {
-            line.strip_prefix(key)
+        quoted.iter().any(|k| {
+            line.strip_prefix(k.as_str())
                 .is_some_and(|rest| rest.trim_start().starts_with('='))
         })
     };
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    match lines.iter().position(|l| is_model(l)) {
+    match lines.iter().position(|l| is_key(l)) {
         Some(at) => {
-            // The old value is a valid model ID, which has no `#`: one after the `=`
-            // starts a comment, kept.
+            // Settings values (numbers, booleans, levels, model IDs) have no `#`: one
+            // after the `=` starts a comment, kept. The check below catches the rest.
             let old = &lines[at];
             let comment = old
                 .find('=')
                 .and_then(|eq| old[eq..].find('#').map(|h| old[eq + h..].to_owned()));
             lines[at] = match comment {
                 Some(c) => format!("{setting} {c}"),
-                None => setting,
+                None => setting.clone(),
             };
         }
-        None => lines.insert(0, setting),
+        None => lines.insert(0, setting.clone()),
     }
     // Keep the file's line endings (`str::lines` drops a `\r` before each `\n`).
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let mut out = lines.join(eol);
     out.push_str(eol);
-    let after = parse_config(&out)?;
-    let expected = Config {
-        model: Some(id.clone()),
-        ..before
+    parse_config(&out)?;
+    let table = |t: &str| {
+        t.parse::<toml::Table>()
+            .map_err(|_| SetError::NotOnlyThis(key))
     };
-    if after != expected {
-        return Err(SetError::NotOnlyModel);
+    let mut expected = table(text)?;
+    let new_value = table(&setting)?
+        .remove(key)
+        .ok_or(SetError::NotOnlyThis(key))?;
+    expected.insert(key.to_owned(), new_value);
+    if table(&out)? != expected {
+        return Err(SetError::NotOnlyThis(key));
     }
     Ok(out)
 }
 
-/// Sets `model` in the settings file at `path` (created if missing), one writer at a
-/// time (a lock file beside it), through a temporary file and a rename (mode 0600). The
-/// daemon picks the change up by itself.
-pub fn set_model(path: &Path, id: &ModelId) -> Result<(), SetError> {
+/// `text` with the `model` setting set to `id` (see [`with_setting`]).
+pub fn with_model(text: &str, id: &ModelId) -> Result<String, SetError> {
+    with_setting(text, "model", &format!("\"{id}\""))
+}
+
+/// Sets `key` to `value` in the settings file at `path` (created if missing), one
+/// writer at a time (a lock file beside it), through a temporary file and a rename (mode
+/// 0600). The daemon picks the change up by itself.
+pub fn set_setting(path: &Path, key: &'static str, value: &str) -> Result<(), SetError> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -254,17 +410,25 @@ pub fn set_model(path: &Path, id: &ModelId) -> Result<(), SetError> {
         .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
         .open(path.with_file_name(format!(".{name}.lock")))?;
     lock.lock()?;
-    // Not following a link, not waiting on a FIFO, size-capped: as the daemon reads it.
-    let text = match crate::statefile::read_capped(path, MAX_SETTINGS_BYTES) {
-        Ok(bytes) => {
-            String::from_utf8(bytes).map_err(|_| SetError::Io(io::ErrorKind::InvalidData.into()))?
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e.into()),
-    };
-    let out = with_model(&text, id)?;
+    let text = read_settings_text(path)?;
+    let out = with_setting(&text, key, value)?;
     crate::statefile::write_atomic(path, out.as_bytes())?;
     Ok(())
+}
+
+/// Sets `model` (see [`set_setting`]).
+pub fn set_model(path: &Path, id: &ModelId) -> Result<(), SetError> {
+    set_setting(path, "model", &format!("\"{id}\""))
+}
+
+/// The settings file's text as the daemon reads it: not following a link, not waiting
+/// on a FIFO, size-capped. Missing = empty.
+pub fn read_settings_text(path: &Path) -> io::Result<String> {
+    match crate::statefile::read_capped(path, MAX_SETTINGS_BYTES) {
+        Ok(bytes) => String::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData.into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Why the settings file could not be changed.
@@ -276,9 +440,9 @@ pub enum SetError {
     /// Reading or writing failed.
     #[error("{0}")]
     Io(#[from] io::Error),
-    /// The edit would have changed more than the model; the file is left alone.
-    #[error("config.toml is laid out in a way utter cannot edit safely; set `model` by hand")]
-    NotOnlyModel,
+    /// The edit would have changed more than this setting; the file is left alone.
+    #[error("config.toml is laid out in a way utter cannot edit safely; set `{0}` by hand")]
+    NotOnlyThis(&'static str),
 }
 
 /// Parses and checks settings text.
@@ -437,6 +601,53 @@ mod tests {
             );
         }
         assert_eq!(parse_config(&out).expect("valid").keep_recordings, 5);
+    }
+
+    #[test]
+    fn with_setting_changes_one_setting_and_checks_it() {
+        let text = "# mine\nkeep_recordings = 5 # five\n";
+        assert_eq!(
+            with_setting(text, "keep_recordings", "2").expect("edit"),
+            "# mine\nkeep_recordings = 2 # five\n"
+        );
+        assert_eq!(
+            with_setting(text, "trim_silence", "false").expect("add"),
+            "trim_silence = false\n# mine\nkeep_recordings = 5 # five\n"
+        );
+        let e = with_setting(text, "keep_recordings", "11").expect_err("bounds");
+        assert!(
+            e.to_string().contains("keep_recordings must be 0 to 10"),
+            "{e}"
+        );
+        let e = with_setting("", "memory_target_mb", "2000").expect_err("pair");
+        assert!(e.to_string().contains("memory_target_mb"), "{e}");
+        assert!(matches!(
+            with_setting("[t]\nx = 1\n", "trim_silence", "false"),
+            Err(SetError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn values_are_checked_against_the_setting_kind() {
+        let v = |k: &str, input: &str| value_text(setting(k).expect(k), input);
+        assert_eq!(v("trim_silence", "false").expect("bool"), "false");
+        assert_eq!(v("keep_recordings", "4").expect("num"), "4");
+        assert_eq!(v("log_level", "debug").expect("level"), "\"debug\"");
+        assert!(v("trim_silence", "no").is_err_and(|e| e.contains("true or false")));
+        assert!(v("keep_recordings", "-1").is_err_and(|e| e.contains("whole number")));
+        assert!(v("log_level", "loud").is_err_and(|e| e.contains("error, warn, info or debug")));
+        assert!(setting("nope").is_none());
+        let shown = Config::default();
+        assert_eq!(shown.value_of("idle_unload_minutes").as_deref(), Some("5"));
+        assert_eq!(shown.value_of("model"), None);
+        assert_eq!(shown.value_of("log_level").as_deref(), Some("info"));
+        for s in SETTINGS {
+            assert!(
+                s.key == "model" || shown.value_of(s.key).is_some(),
+                "{} has a value",
+                s.key
+            );
+        }
     }
 
     #[test]

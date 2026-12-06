@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 mod client;
 mod clients_cmd;
 mod cmd;
+mod config_cmd;
 mod log_cmd;
 mod models_cmd;
 mod running;
@@ -61,6 +62,11 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Reads and changes settings (`~/.utter/config.toml`).
+    Config {
+        #[command(subcommand)]
+        cmd: ConfigCmd,
+    },
     /// Manages the apps allowed to use utter (one token each).
     Clients {
         #[command(subcommand)]
@@ -70,6 +76,28 @@ enum Cmd {
     Models {
         #[command(subcommand)]
         cmd: ModelsCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigCmd {
+    /// Prints one setting's value.
+    Get {
+        /// The setting, such as `keep_recordings`.
+        key: String,
+    },
+    /// Changes one setting; the running utter applies it within 2 seconds.
+    Set {
+        /// The setting.
+        key: String,
+        /// The new value.
+        value: String,
+    },
+    /// Lists every setting and its value.
+    List {
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -138,6 +166,13 @@ fn main() -> ExitCode {
         Some(Cmd::Log { tail, follow, json }) => {
             run(|home, io| log_cmd::log(home, tail, follow, json, io, &|| false))
         }
+        Some(Cmd::Config { cmd }) => run(|home, io| match cmd {
+            ConfigCmd::Get { key } => config_cmd::get(home, &key, io),
+            ConfigCmd::Set { key, value } => {
+                config_cmd::set(home, utter_core::models::LIST, &key, &value, io)
+            }
+            ConfigCmd::List { json } => config_cmd::list(home, io, json),
+        }),
         Some(Cmd::Clients { cmd }) => run(|home, io| match cmd {
             ClientsCmd::Add { name } => clients_cmd::add(home, &name, io),
             ClientsCmd::List { json } => clients_cmd::list(home, io, json),
