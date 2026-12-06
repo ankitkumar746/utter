@@ -784,7 +784,15 @@ async fn worker_environment_is_only_the_allow_list() {
         .split(',')
         .filter(|n| !n.is_empty())
         .collect();
-    let allowed = ["HOME", "TMPDIR", "LANG", "GGML_NO_BACKTRACE"];
+    // macOS's CoreFoundation adds __CF_USER_TEXT_ENCODING to a process by itself (a
+    // text-encoding hint, not something the daemon passed on).
+    let allowed = [
+        "HOME",
+        "TMPDIR",
+        "LANG",
+        "GGML_NO_BACKTRACE",
+        "__CF_USER_TEXT_ENCODING",
+    ];
     assert!(
         names.iter().all(|n| allowed.contains(n)),
         "unexpected variables reached the worker: {names:?}"
