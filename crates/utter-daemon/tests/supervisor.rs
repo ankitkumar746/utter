@@ -1025,3 +1025,15 @@ async fn self_test_failure_is_reported_and_failed_self_test_is_an_error() {
     s.retry_load().await;
     assert_eq!(s.snapshot().state, State::Ready, "utter reload tries again");
 }
+
+/// The job's time is measured by utter around the whole exchange.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn job_time_is_measured_by_the_daemon() {
+    let (s, _) = start("ok.gguf");
+    s.transcribe(plain()).await.expect("load");
+    let t0 = std::time::Instant::now();
+    let done = s.transcribe(command(3, 30)).await.expect("job");
+    let wall = t0.elapsed().as_millis() as u64;
+    assert!(done.compute_ms >= 300, "{}", done.compute_ms);
+    assert!(done.compute_ms <= wall, "{} > {wall}", done.compute_ms);
+}
