@@ -20,8 +20,11 @@ use crate::health::ErrorReason;
 use crate::history::History;
 use crate::logger::Logger;
 use crate::pools::Pools;
+use crate::selftest::{Clips, Verdict};
 use crate::server::ServerOptions;
-use crate::supervisor::{Event, ExitCause, Supervisor, SupervisorConfig, WorkerSpawn};
+use crate::supervisor::{
+    Event, ExitCause, JobError, NotReadyWhy, Supervisor, SupervisorConfig, WorkerSpawn,
+};
 
 /// The silence detector's file in `models/` (until M5's model list names it). Loaded
 /// whenever it is there; a job runs untrimmed without it.
@@ -54,6 +57,8 @@ pub struct DaemonOptions {
     pub limit_cap: Option<Duration>,
     /// What one minute of `idle_unload_minutes` is (60 s; shorter in tests).
     pub idle_minute: Duration,
+    /// The self-test's clips; `None` skips the self-test (tests).
+    pub selftest: Option<Arc<Clips>>,
 }
 
 impl DaemonOptions {
@@ -72,6 +77,7 @@ impl DaemonOptions {
             body_window: Duration::from_secs(30),
             limit_cap: None,
             idle_minute: Duration::from_secs(60),
+            selftest: None,
         }
     }
 }
@@ -252,6 +258,7 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
         pools: pools.clone(),
         history,
         logger: logger.clone(),
+        speed: Arc::new(crate::speed::Active::default()),
     });
     let listener = {
         // No worker may inherit the listener before its close-on-exec flag is set.
@@ -283,6 +290,7 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
         model_seen: None,
         warm_pending: false,
         keep_warm,
+        self_test_tried: Arc::new(Mutex::new(None)),
     };
     let mut watcher = daemon
         .reload(Watcher::new(home.clone(), opts.settle), true)
@@ -482,6 +490,9 @@ struct Daemon {
     warm_pending: bool,
     /// Unload is off: a worker ended by a cancel or a time-out is started again.
     keep_warm: Arc<AtomicBool>,
+    /// The build and model file the self-test last started for (running or done), so it
+    /// runs once each; cleared by `utter reload`, or when it could not start.
+    self_test_tried: Arc<Mutex<Option<String>>>,
 }
 
 impl Daemon {
@@ -559,6 +570,14 @@ impl Daemon {
         let changed = self.model_seen.as_ref() != Some(&now);
         if changed {
             self.model_seen = Some(now);
+            let file = wanted
+                .as_ref()
+                .map(|id| crate::speed::path(&self.opts.home, id));
+            let record = {
+                let file = file.clone();
+                blocking(move || file.as_deref().map(crate::speed::load).unwrap_or_default()).await
+            };
+            self.app.speed.set(file, record);
             let spec = match (wanted.clone(), path) {
                 (Some(model_id), Some(model_path)) => Some(LoadSpec {
                     model_id,
@@ -580,6 +599,38 @@ impl Daemon {
             });
         }
         self.warm_pending = false;
+        if let (Some(clips), Some(sig)) = (self.opts.selftest.clone(), sig) {
+            self.maybe_self_test(clips, sig);
+        }
+    }
+
+    /// Starts the self-test if this build has not passed it on this model file, and it
+    /// has not been tried yet.
+    fn maybe_self_test(&mut self, clips: Arc<Clips>, sig: (i64, i64, u64, u64, u32)) {
+        let (mtime, nsec, size, ino, _) = sig;
+        let model_file = format!("{size}-{mtime}.{nsec}-{ino}");
+        let (file, record) = self.app.speed.current();
+        let Some(file) = file else { return };
+        if !record.needs_self_test(utter_core::BUILD_ID, &model_file)
+            || self.app.supervisor.snapshot().state != crate::health::State::Ready
+        {
+            return;
+        }
+        let key = format!("{}|{model_file}", utter_core::BUILD_ID);
+        {
+            let mut tried = lock(&self.self_test_tried);
+            if tried.as_deref() == Some(key.as_str()) {
+                return;
+            }
+            *tried = Some(key);
+        }
+        tokio::spawn(run_self_test(
+            self.app.clone(),
+            clips,
+            file,
+            model_file,
+            self.self_test_tried.clone(),
+        ));
     }
 
     /// Reloads what changed (or everything, when asked by a signal).
@@ -600,6 +651,7 @@ impl Daemon {
         })
         .await;
         if forced {
+            *lock(&self.self_test_tried) = None;
             self.app.supervisor.retry_load().await;
             // With unloading off, `sync_model` loads it again at once.
             self.warm_pending = true;
@@ -638,6 +690,66 @@ impl Daemon {
         self.set_state(|s| s.home_unsafe = !home_ok);
         self.sync_model().await;
         watcher
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Runs the self-test and acts on it (M4-b): wrong text is `error`; slow is logged and
+/// planned for; a pass is saved so it does not run again for this build and file.
+async fn run_self_test(
+    app: Arc<App>,
+    clips: Arc<Clips>,
+    file: std::path::PathBuf,
+    model_file: String,
+    tried: Arc<Mutex<Option<String>>>,
+) {
+    let done = |result: &'static str, rate: Option<f64>| {
+        app.logger.log(
+            if result == "passed" {
+                LogLevel::Info
+            } else {
+                LogLevel::Warn
+            },
+            LogEvent::SelfTestDone {
+                result,
+                ms_per_s: rate.map(|r| (r * 1000.0).round() as u64),
+            },
+        );
+    };
+    let jobs = match crate::selftest::jobs(&clips) {
+        Ok(jobs) => jobs,
+        Err(_) => return done("bad_clip", None),
+    };
+    match app.supervisor.self_test(jobs).await {
+        Ok(results) => match crate::selftest::judge(&clips, &results) {
+            Verdict::Passed { long_rate, slow } => {
+                let saved = app.speed.set_self_test(
+                    &file,
+                    crate::speed::SelfTestRecord {
+                        build: utter_core::BUILD_ID.to_owned(),
+                        model_file,
+                        long_rate,
+                    },
+                );
+                if saved {
+                    let speed = app.speed.clone();
+                    let _ = tokio::task::spawn_blocking(move || speed.save()).await;
+                }
+                done(if slow { "slow" } else { "passed" }, Some(long_rate));
+            }
+            Verdict::WrongText { .. } => {
+                app.supervisor.fail_self_test().await;
+                done("wrong_text", None);
+            }
+        },
+        // Something else was using the model: try again at the next poll.
+        Err(JobError::Busy { .. } | JobError::NotReady(NotReadyWhy::Loading)) => {
+            *lock(&tried) = None;
+        }
+        Err(_) => done("error", None),
     }
 }
 

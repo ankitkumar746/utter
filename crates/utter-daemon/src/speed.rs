@@ -13,6 +13,7 @@
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use utter_core::paths::UtterHome;
@@ -96,6 +97,64 @@ impl SpeedRecord {
         self.self_test
             .as_ref()
             .is_none_or(|t| t.build != build || t.model_file != model_file)
+    }
+}
+
+/// The active model's speed file, shared by the daemon and the API.
+#[derive(Debug, Default)]
+pub struct Active {
+    state: Mutex<(Option<PathBuf>, SpeedRecord)>,
+    /// Held while writing, so writes never interleave.
+    writing: Mutex<()>,
+}
+
+impl Active {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (Option<PathBuf>, SpeedRecord)> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The speed to plan with.
+    pub fn speed(&self) -> f64 {
+        self.lock().1.speed()
+    }
+
+    /// Switches to another model's file and record (`None`: no model).
+    pub fn set(&self, file: Option<PathBuf>, record: SpeedRecord) {
+        *self.lock() = (file, record);
+    }
+
+    /// The current file and a copy of its record.
+    pub fn current(&self) -> (Option<PathBuf>, SpeedRecord) {
+        self.lock().clone()
+    }
+
+    /// Adds a job's sample; `true` if it qualified (then the file should be saved).
+    pub fn add_sample(&self, compute_ms: u64, speech_ms: Option<u64>) -> bool {
+        self.lock().1.add_sample(compute_ms, speech_ms)
+    }
+
+    /// Records a passed self-test, if `file` is still the active model's.
+    pub fn set_self_test(&self, file: &Path, result: SelfTestRecord) -> bool {
+        let mut state = self.lock();
+        if state.0.as_deref() != Some(file) {
+            return false;
+        }
+        state.1.self_test = Some(result);
+        true
+    }
+
+    /// Writes the current record to its file (blocking; the latest state always wins).
+    pub fn save(&self) -> io::Result<()> {
+        let _writing = self
+            .writing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match self.current() {
+            (Some(path), record) => save(&path, &record),
+            (None, _) => Ok(()),
+        }
     }
 }
 

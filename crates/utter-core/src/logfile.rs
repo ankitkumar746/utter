@@ -81,6 +81,13 @@ pub enum LogEvent {
         /// The signal that ended it, if any.
         signal: Option<i32>,
     },
+    /// The self-test finished.
+    SelfTestDone {
+        /// "passed", "slow", "wrong_text", "error" or "bad_clip".
+        result: &'static str,
+        /// Milliseconds of compute per second of audio on the long run, when measured.
+        ms_per_s: Option<u64>,
+    },
     /// macOS's memory pressure level changed.
     PressureChanged {
         /// The new level, as a fixed name.
@@ -161,6 +168,7 @@ impl LogEvent {
             LogEvent::ConfigInvalid { .. } => "config_invalid",
             LogEvent::WorkerStarted { .. } => "worker_started",
             LogEvent::WorkerExited { .. } => "worker_exited",
+            LogEvent::SelfTestDone { .. } => "self_test_done",
             LogEvent::PressureChanged { .. } => "pressure_changed",
             LogEvent::MemoryOverTarget { .. } => "memory_over_target",
             LogEvent::ModelLoaded { .. } => "model_loaded",
@@ -203,6 +211,10 @@ impl LogEvent {
                 ("audio_ms", Value::Num(*audio_ms)),
                 ("ms", Value::Num(*ms)),
                 ("model", Value::Str(model.as_str())),
+            ],
+            LogEvent::SelfTestDone { result, ms_per_s } => vec![
+                ("result", Value::Str(result)),
+                ("ms_per_s", ms_per_s.map_or(Value::Null, Value::Num)),
             ],
             LogEvent::PressureChanged { level } => vec![("level", Value::Str(level))],
             LogEvent::MemoryOverTarget { mb } => vec![("mb", Value::Num(*mb))],

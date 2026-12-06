@@ -6,7 +6,8 @@
 //! - the audio: when the first sample is `0x7FAE`, the second picks a command
 //!   (1 exit, 2 hang, 3 sleep `arg * 10` ms, 4 bad audio, 5 print to stdout,
 //!   6 allocate and keep `arg` MB, 7 start a `sleep` helper process and answer its pid,
-//!   8 answer the names of its environment variables, 9 answer text marked incomplete),
+//!   8 answer the names of its environment variables, 9 answer text marked incomplete,
+//!   10 answer "word" once per second of audio, 11 answer the wrong words),
 //!   where `arg` is the third sample;
 //! - a load spec with a `vad_path` acts as if a silence detector were installed;
 //! - `--hello-proto N` announces another protocol version, `--hello-build B` another build;
@@ -96,6 +97,11 @@ impl Engine for FakeEngine {
                         .map_err(|e| EngineError::Internal(WorkerText::new(e.to_string())))?;
                     return Ok(text(format!("helper {}", helper.id())));
                 }
+                10 => {
+                    let seconds = samples.len() / 16_000;
+                    return Ok(text(vec!["word"; seconds].join(" ")));
+                }
+                11 => return Ok(text("nothing like the clip".into())),
                 9 => {
                     return Ok(Transcript {
                         incomplete: true,

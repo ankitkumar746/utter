@@ -90,6 +90,7 @@ async fn start_with(model: Option<&str>, settings: ApiSettings) -> Env {
         pools: pools.clone(),
         history,
         logger: logger.clone(),
+        speed: Default::default(),
     });
     let sock = home.socket();
     let listener = server::bind(&sock).expect("bind");
@@ -1135,4 +1136,27 @@ async fn hints_reach_the_engine_only_with_use_hints_on() {
     let r = transcribe_parts(&on, &[("audio", &plain_wav()), ("options", hints)]).await;
     assert_eq!(r.body["hints_used"], true, "{}", r.body);
     assert_eq!(health(&on).await.body["models"][0]["hints"], true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jobs_with_enough_speech_teach_the_speed() {
+    let env = start("ok-with-vad.gguf").await;
+    let file = env.home.state_dir().join("speed-m-1.json");
+    env.app.speed.set(Some(file.clone()), Default::default());
+    transcribe(&env, &wav(&[0; 16_000 * 2])).await;
+    assert!(
+        env.app.speed.current().1.samples.is_empty(),
+        "2 s is too short"
+    );
+    let r = transcribe(&env, &wav(&[0; 16_000 * 4])).await;
+    assert_eq!(r.body["speech_ms"], 4000, "{}", r.body);
+    assert_eq!(env.app.speed.current().1.samples.len(), 1);
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while !std::fs::read_to_string(&file).is_ok_and(|s| s.contains("samples\":[")) {
+        assert!(
+            std::time::Instant::now() < until,
+            "speed file never written"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }

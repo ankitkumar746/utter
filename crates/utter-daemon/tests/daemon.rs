@@ -719,3 +719,100 @@ async fn reload_retries_a_model_that_failed_to_load() {
     d.handle.shutdown();
     let _ = d.task.await;
 }
+
+fn self_test_clips(cmd: i16) -> std::sync::Arc<utter_daemon::selftest::Clips> {
+    let clip = |seconds: usize| {
+        let mut s = vec![0i16; seconds * 16_000];
+        s[0] = MAGIC;
+        s[1] = cmd;
+        utter_daemon::selftest::Clip {
+            wav: wav(&s).into(),
+            text: vec!["word"; seconds].join(" "),
+        }
+    };
+    std::sync::Arc::new(utter_daemon::selftest::Clips {
+        short: clip(2),
+        long: clip(3),
+    })
+}
+
+fn log_count(home: &UtterHome, needle: &str) -> usize {
+    std::fs::read_to_string(home.logs_dir().join("utter.log"))
+        .unwrap_or_default()
+        .matches(needle)
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn self_test_runs_once_per_build_and_model_file() {
+    let h = new_home(GOOD, true);
+    let mut o = options(&h.home);
+    o.selftest = Some(self_test_clips(10));
+    let d = launch(o.clone()).await;
+    let until = Instant::now() + Duration::from_secs(10);
+    while log_count(&h.home, "\"self_test_done\"") == 0 {
+        assert!(Instant::now() < until, "self-test never ran");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(log_count(&h.home, "\"result\":\"passed\""), 1);
+    let speed = h.home.state_dir().join("speed-ok.json");
+    wait_until("speed file", || speed.exists()).await;
+    let saved = std::fs::read_to_string(&speed).expect("speed file");
+    assert!(saved.contains(utter_core::BUILD_ID), "{saved}");
+    assert_eq!(health(&h.home).await["state"], "ready");
+    d.handle.shutdown();
+    let _ = d.task.await;
+
+    let d = launch(o).await;
+    wait_state(&h.home, "ready").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        log_count(&h.home, "\"self_test_done\""),
+        1,
+        "a plain restart does not run it again"
+    );
+    std::fs::write(h.home.models_dir().join("ok.gguf"), b"replaced").expect("replace");
+    let until = Instant::now() + Duration::from_secs(10);
+    while log_count(&h.home, "\"self_test_done\"") < 2 {
+        assert!(
+            Instant::now() < until,
+            "a replaced model file is tested again"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wrong_self_test_text_is_an_error_and_is_not_saved() {
+    let h = new_home(GOOD, true);
+    let mut o = options(&h.home);
+    o.selftest = Some(self_test_clips(11));
+    let d = launch(o).await;
+    let err = wait_state(&h.home, "error").await;
+    assert!(
+        err["detail"]
+            .as_str()
+            .is_some_and(|s| s.contains("self-test")),
+        "{err}"
+    );
+    assert_eq!(log_count(&h.home, "\"result\":\"wrong_text\""), 1);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        log_count(&h.home, "\"self_test_done\""),
+        1,
+        "not retried by polls"
+    );
+    let saved =
+        std::fs::read_to_string(h.home.state_dir().join("speed-ok.json")).unwrap_or_default();
+    assert!(!saved.contains(utter_core::BUILD_ID), "{saved}");
+    d.handle.reload();
+    let until = Instant::now() + Duration::from_secs(10);
+    while log_count(&h.home, "\"self_test_done\"") < 2 {
+        assert!(Instant::now() < until, "utter reload runs it again");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    d.handle.shutdown();
+    let _ = d.task.await;
+}

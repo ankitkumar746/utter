@@ -64,8 +64,6 @@ pub struct ApiSettings {
     pub use_hints: bool,
     /// How many recordings are kept.
     pub keep_recordings: u8,
-    /// Seconds of compute per second of audio.
-    pub speed: f64,
     /// The job limit's floor (30 s).
     pub job_floor: Duration,
     /// Time for the whole upload (30 s).
@@ -82,7 +80,6 @@ impl Default for ApiSettings {
             trim_silence: true,
             use_hints: false,
             keep_recordings: 3,
-            speed: crate::limit::DEFAULT_SPEED,
             job_floor: crate::limit::JOB_FLOOR,
             body_window: Duration::from_secs(30),
             load_estimate: crate::limit::DEFAULT_LOAD_ESTIMATE,
@@ -108,6 +105,8 @@ pub struct App {
     pub history: History,
     /// The log.
     pub logger: Logger,
+    /// The learned speed of the active model.
+    pub speed: Arc<crate::speed::Active>,
 }
 
 /// The request handler for the server.
@@ -301,14 +300,15 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
     };
     let id = new_id();
     let trim_silence = opts.trim_silence.unwrap_or(settings.trim_silence);
-    let mut limit = job_limit(info.duration_ms, settings.speed, settings.job_floor);
+    let speed = app.speed.speed();
+    let mut limit = job_limit(info.duration_ms, speed, settings.job_floor);
     if let Some(cap) = settings.limit_cap {
         limit = limit.min(cap);
     }
     let loaded = app.supervisor.snapshot().loaded;
     let expected = estimate(
         info.duration_ms,
-        settings.speed,
+        speed,
         (!loaded).then_some(settings.load_estimate),
     );
     let job = Job {
@@ -347,6 +347,10 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
             let raw = clean_text(&done.transcript.raw);
             let lang = clean_lang(&done.transcript.lang);
             let speech_ms = done.transcript.speech_ms;
+            if app.speed.add_sample(done.compute_ms, speech_ms) {
+                let speed = app.speed.clone();
+                tokio::task::spawn_blocking(move || speed.save());
+            }
             if trim_silence && speech_ms.is_none() {
                 app.logger
                     .log(LogLevel::Warn, LogEvent::SilenceTrimUnavailable);
