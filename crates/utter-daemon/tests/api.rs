@@ -92,6 +92,7 @@ async fn start_with(model: Option<&str>, settings: ApiSettings) -> Env {
         logger: logger.clone(),
         speed: Default::default(),
         bad: Default::default(),
+        draining: Default::default(),
     });
     let sock = home.socket();
     let listener = server::bind(&sock).expect("bind");
@@ -1288,5 +1289,96 @@ async fn a_recording_that_times_out_twice_is_refused_with_the_timeout() {
     assert!(
         started.elapsed() < Duration::from_millis(250),
         "answered at once"
+    );
+}
+
+// ---------- refusals drain the upload first (Q1 = A) ----------
+
+/// Sends the whole request the way most HTTP libraries do (no waiting after the
+/// headers); `None` if writing failed, as a strict client would then give up.
+async fn send_strict(env: &Env, head: &str, body: &[u8]) -> Option<Reply> {
+    let mut s = UnixStream::connect(&env.sock).await.expect("connect");
+    s.write_all(head.as_bytes()).await.ok()?;
+    s.write_all(body).await.ok()?;
+    Some(read_reply(&mut s).await)
+}
+
+fn big_upload() -> Vec<u8> {
+    multipart(&[("audio", &wav(&vec![0i16; 16_000 * 150]))])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn busy_refusal_reaches_a_client_that_sends_everything() {
+    let env = start("ok.gguf").await;
+    let env = Arc::new(env);
+    let first = tokio::spawn({
+        let env = env.clone();
+        async move { transcribe(&env, &command_wav(3, 150)).await }
+    });
+    wait_for("busy", || env.app.supervisor.snapshot().busy).await;
+    let body = big_upload();
+    let head = post_head(
+        Some(&env.token),
+        body.len(),
+        &format!("multipart/form-data; boundary={BOUNDARY}"),
+    );
+    let r = send_strict(&env, &head, &body)
+        .await
+        .expect("the whole upload was accepted");
+    assert_error(&r, 429, "busy");
+    assert!(r.header("retry-after").is_some(), "{r:?}");
+    assert_eq!(first.await.expect("join").status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unauthorized_refusal_reaches_a_client_that_sends_everything() {
+    let env = start("ok.gguf").await;
+    let body = big_upload();
+    let head = post_head(
+        Some("not-a-token"),
+        body.len(),
+        &format!("multipart/form-data; boundary={BOUNDARY}"),
+    );
+    let r = send_strict(&env, &head, &body)
+        .await
+        .expect("the whole upload was accepted");
+    assert_error(&r, 401, "unauthorized");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_asks_first_is_refused_without_sending_audio() {
+    let env = start("ok.gguf").await;
+    let body = big_upload();
+    let head = post_head(
+        Some("not-a-token"),
+        body.len(),
+        &format!("multipart/form-data; boundary={BOUNDARY}"),
+    )
+    .replace("\r\n\r\n", "\r\nExpect: 100-continue\r\n\r\n");
+    let mut s = UnixStream::connect(&env.sock).await.expect("connect");
+    s.write_all(head.as_bytes()).await.expect("head");
+    let r = read_reply(&mut s).await;
+    assert_error(&r, 401, "unauthorized");
+    assert!(!r.head.contains("100 Continue"), "{r:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stalled_upload_is_refused_after_the_drain_window() {
+    let env = start("ok.gguf").await;
+    let head = post_head(
+        Some("not-a-token"),
+        5_000_000,
+        &format!("multipart/form-data; boundary={BOUNDARY}"),
+    );
+    let mut s = UnixStream::connect(&env.sock).await.expect("connect");
+    s.write_all(head.as_bytes()).await.expect("head");
+    s.write_all(&[0u8; 1000]).await.expect("some body");
+    let started = Instant::now();
+    let r = read_reply(&mut s).await;
+    assert_error(&r, 401, "unauthorized");
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_millis(1_500) && waited < Duration::from_secs(4),
+        "{waited:?}"
     );
 }

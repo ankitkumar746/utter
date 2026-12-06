@@ -1,11 +1,12 @@
 //! The contract's two endpoints: `GET /v1/health` and `POST /v1/transcribe`.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::{Method, Request, Response};
 use serde_json::{Value, json};
@@ -112,6 +113,8 @@ pub struct App {
     pub speed: Arc<crate::speed::Active>,
     /// Recordings that keep failing.
     pub bad: crate::badjobs::BadJobs,
+    /// A refused upload is being drained (one at a time).
+    pub draining: std::sync::atomic::AtomicBool,
 }
 
 /// The request handler for the server.
@@ -298,28 +301,12 @@ fn status(app: &App, req: &Request<Incoming>) -> Resp {
 }
 
 async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp {
-    if let Some(why) = daemon_reason(&app.state.load()) {
-        return reject(app, 503, ErrorCode::NotReady, &why);
-    }
-    let Some(client) = authorize(app, &req) else {
-        return unauthorized(app);
-    };
-    let snap = app.supervisor.snapshot();
-    match snap.state {
-        State::Loading => {
-            return reject(app, 503, ErrorCode::NotReady, LOADING);
+    let (client, _working) = match admit(app, &req, &conn) {
+        Ok(admitted) => admitted,
+        Err(refusal) => {
+            drain(app, req).await;
+            return *refusal;
         }
-        State::Error(reason) => return reject(app, 503, ErrorCode::NotReady, reason.detail()),
-        State::Ready => {}
-    }
-    if snap.busy {
-        return busy(app, retry_after(&snap));
-    }
-    if content_length(&req).is_some_and(|n| n > MAX_BODY_BYTES) {
-        return reject(app, 413, ErrorCode::TooLarge, TOO_LARGE);
-    }
-    let Some(_working) = conn.to_working() else {
-        return busy(app, 1);
     };
     let settings = app.settings.load_full();
     let Some(boundary) = req
@@ -533,6 +520,85 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
             r
         }
     }
+}
+
+/// The checks made before reading the body: the client and a working slot, or the
+/// refusal.
+fn admit(
+    app: &App,
+    req: &Request<Incoming>,
+    conn: &Conn,
+) -> Result<(ClientName, crate::pools::Working), Box<Resp>> {
+    if let Some(why) = daemon_reason(&app.state.load()) {
+        return Err(Box::new(reject(app, 503, ErrorCode::NotReady, &why)));
+    }
+    let Some(client) = authorize(app, req) else {
+        return Err(Box::new(unauthorized(app)));
+    };
+    let snap = app.supervisor.snapshot();
+    match snap.state {
+        State::Loading => return Err(Box::new(reject(app, 503, ErrorCode::NotReady, LOADING))),
+        State::Error(reason) => {
+            return Err(Box::new(reject(
+                app,
+                503,
+                ErrorCode::NotReady,
+                reason.detail(),
+            )));
+        }
+        State::Ready => {}
+    }
+    if snap.busy {
+        return Err(Box::new(busy(app, retry_after(&snap))));
+    }
+    if content_length(req).is_some_and(|n| n > MAX_BODY_BYTES) {
+        return Err(Box::new(reject(app, 413, ErrorCode::TooLarge, TOO_LARGE)));
+    }
+    match conn.to_working() {
+        Some(working) => Ok((client, working)),
+        None => Err(Box::new(busy(app, 1))),
+    }
+}
+
+/// How long a refused upload is read and thrown away before the refusal is sent.
+pub const DRAIN_WINDOW: Duration = Duration::from_secs(2);
+
+/// Reads and throws away a refused request's body (at most its declared length, at most
+/// [`DRAIN_WINDOW`], one request at a time), so a client that sends everything without
+/// waiting can finish writing and read the refusal (Q1). Not for a client that sent
+/// `Expect: 100-continue`: reading would invite the upload it never needs to send.
+async fn drain(app: &App, req: Request<Incoming>) {
+    let asks_first = req
+        .headers()
+        .get(hyper::header::EXPECT)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"));
+    let Some(len) = content_length(&req).filter(|n| *n > 0 && *n <= MAX_BODY_BYTES) else {
+        return;
+    };
+    if asks_first
+        || app
+            .draining
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+    {
+        return;
+    }
+    let mut body = req.into_body();
+    let mut read = 0u64;
+    let window = tokio::time::sleep(DRAIN_WINDOW);
+    tokio::pin!(window);
+    while read < len {
+        tokio::select! {
+            frame = body.frame() => match frame {
+                Some(Ok(frame)) => {
+                    read += frame.data_ref().map_or(0, |d| d.len() as u64);
+                }
+                _ => break,
+            },
+            () = &mut window => break,
+        }
+    }
+    app.draining.store(false, Ordering::Release);
 }
 
 const LOADING: &str = "utter is loading the model; try again shortly";
