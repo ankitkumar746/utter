@@ -648,6 +648,12 @@ pub fn engine_check(
     clip: &utter_daemon::selftest::Clip,
     io: &mut Out<'_>,
 ) -> Result<(), CmdError> {
+    // A folder others can change could have the model swapped under the engine.
+    d.home.check().map_err(|e| {
+        CmdError(format!(
+            "--engine skipped: utter's folder is not private ({e})"
+        ))
+    })?;
     let config = utter_core::config::load_config(&d.home.config_file())
         .map_err(|e| CmdError(format!("the settings file has a problem: {}", e.detail())))?;
     let never_unloads = config.idle_unload_minutes == 0;
@@ -1272,5 +1278,18 @@ mod tests {
         std::fs::rename(&utter.socket, home.socket()).expect("socket");
         let (_, r, _, _) = run_engine(&doctor_for(&home, &list), "x");
         assert!(r.is_err_and(|e| e.0.contains("utter stop")));
+    }
+
+    #[test]
+    fn engine_check_refuses_an_unsafe_home() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, home) = home();
+        let list = test_list();
+        set_up(&home, &list);
+        std::fs::set_permissions(home.models_dir(), std::fs::Permissions::from_mode(0o777))
+            .expect("open");
+        let (_, r, loaded, _) = run_engine(&doctor_for(&home, &list), "the quick brown fox");
+        assert!(r.is_err_and(|e| e.0.contains("not private")), "refused");
+        assert!(!loaded);
     }
 }
