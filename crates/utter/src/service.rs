@@ -163,6 +163,8 @@ impl Service<'_> {
     /// Writes the plist if it is missing or differs. Returns whether it changed.
     fn write_plist(&self) -> Result<bool, CmdError> {
         check_program(&self.program)?;
+        // launchd opens `logs/stderr.log` before utter runs, and does not create folders.
+        self.home.ensure()?;
         let text = self.plist_text();
         let now = utter_core::statefile::read_capped(&self.plist, 65_536).ok();
         if now.as_deref() == Some(text.as_bytes()) {
@@ -706,6 +708,15 @@ mod tests {
             .expect("bootout");
         assert!(boot > out + 3, "{calls:?}");
         assert!(!calls.iter().any(|c| c.contains("failed")));
+    }
+
+    #[test]
+    fn install_creates_the_logs_folder_launchd_writes_stderr_into() {
+        let s = setup();
+        std::fs::remove_dir(s.home.logs_dir()).expect("no logs folder yet");
+        let fake = Fake::new(None);
+        let _ = run(|io| service(&s, &fake).install(io));
+        assert!(s.home.logs_dir().is_dir(), "launchd does not create it");
     }
 
     #[test]
