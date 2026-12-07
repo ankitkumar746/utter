@@ -244,7 +244,7 @@ impl LogEvent {
                 ("result", Value::Str(result)),
                 ("ms_per_s", ms_per_s.map_or(Value::Null, Value::Num)),
             ],
-            LogEvent::PressureChanged { level } => vec![("level", Value::Str(level))],
+            LogEvent::PressureChanged { level } => vec![("pressure", Value::Str(level))],
             LogEvent::MemoryOverTarget { mb } => vec![("mb", Value::Num(*mb))],
             LogEvent::TranscribeFailed { client, id, code } => vec![
                 ("client", Value::Str(client.as_str())),
@@ -585,7 +585,58 @@ mod tests {
                 event: "connection_refused",
                 count: 12,
             },
+            done(),
+            LogEvent::SilenceTrimUnavailable,
+            LogEvent::SelfTestDone {
+                result: "passed",
+                ms_per_s: Some(40),
+            },
+            LogEvent::PressureChanged { level: "warning" },
+            LogEvent::MemoryOverTarget { mb: 900 },
+            LogEvent::ModelRefused { reason: "missing" },
+            LogEvent::ClientsUnreadable,
+            LogEvent::JobStopRequested,
         ]
+    }
+
+    /// `all_events` has every kind of event: a new kind fails to compile here until it
+    /// is given a number, and the test below fails until `all_events` has one.
+    fn kind(e: &LogEvent) -> usize {
+        match e {
+            LogEvent::DaemonStarted { .. } => 0,
+            LogEvent::DaemonStopping => 1,
+            LogEvent::RequestRejected { .. } => 2,
+            LogEvent::TranscribeDone { .. } => 3,
+            LogEvent::SilenceTrimUnavailable => 4,
+            LogEvent::TranscribeFailed { .. } => 5,
+            LogEvent::ConfigInvalid { .. } => 6,
+            LogEvent::WorkerStarted { .. } => 7,
+            LogEvent::WorkerExited { .. } => 8,
+            LogEvent::SelfTestDone { .. } => 9,
+            LogEvent::PressureChanged { .. } => 10,
+            LogEvent::MemoryOverTarget { .. } => 11,
+            LogEvent::ModelLoaded { .. } => 12,
+            LogEvent::SpawnFailed { .. } => 13,
+            LogEvent::EnteredError { .. } => 14,
+            LogEvent::LeftError => 15,
+            LogEvent::ModelRefused { .. } => 16,
+            LogEvent::ClientsUnreadable => 17,
+            LogEvent::JobStopRequested => 18,
+            LogEvent::HistoryWriteFailed { .. } => 19,
+            LogEvent::HistorySkipped { .. } => 20,
+            LogEvent::ClientsLoaded { .. } => 21,
+            LogEvent::ConfigReloaded => 22,
+            LogEvent::ConnectionRefused { .. } => 23,
+            LogEvent::Suppressed { .. } => 24,
+        }
+    }
+
+    #[test]
+    fn all_events_has_every_kind() {
+        let mut seen: Vec<usize> = all_events().iter().map(kind).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen, (0..25).collect::<Vec<_>>());
     }
 
     #[test]
@@ -633,6 +684,30 @@ mod tests {
                 assert!(obj.contains_key(key), "{line} lacks {key}");
             }
         }
+    }
+
+    #[test]
+    fn no_event_field_reuses_a_line_key() {
+        for event in all_events() {
+            for (key, _) in event.fields() {
+                assert!(
+                    !matches!(key, "ts" | "level" | "event"),
+                    "{} has a field {key}, which hides the line's own",
+                    event.name()
+                );
+            }
+        }
+        let line = format_line(
+            fixed_time(),
+            LogLevel::Info,
+            &LogEvent::PressureChanged { level: "warning" },
+        );
+        assert!(
+            line.ends_with(
+                "\"level\":\"info\",\"event\":\"pressure_changed\",\"pressure\":\"warning\"}"
+            ),
+            "{line}"
+        );
     }
 
     #[test]
