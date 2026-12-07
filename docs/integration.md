@@ -10,12 +10,15 @@ means, without a new version (`/v2`).
 ## Connecting
 
 - **Socket:** `~/.utter/utter.sock` (or `$UTTER_HOME/utter.sock`). Plain HTTP/1.1 over a
-  unix domain socket. There is no TCP port.
+  unix domain socket. There is no TCP port. macOS limits a socket path to 103 bytes, so a
+  very long `UTTER_HOME` cannot be used.
 - **Who can connect:** only processes running as the same macOS user as utter. Other
   users' connections are closed without a reply.
 - **Token:** every request except health needs `Authorization: Bearer <token>`. Each app
-  has its own token, in `~/.utter/clients/<name>.token`. Your app reads its token from that
-  file and sends it as is (64 hex characters).
+  has its own token, in `~/.utter/clients/<name>.token` (or
+  `$UTTER_HOME/clients/<name>.token`). Your app reads its token from that file, removes
+  any whitespace around it (a file made by hand may end in a newline), and sends the 64
+  hex characters.
 
 The user creates your app's token with:
 
@@ -63,7 +66,8 @@ curl --unix-socket ~/.utter/utter.sock http://utter/v1/health
   minute), `error` as unavailable with its `detail`, and `ready` as available. `"v1"`
   missing from `api` means this utter cannot serve your app.
 - **Offline** means a check failed: the socket file is missing, the connection is
-  refused, or no answer came within 1 second. Show utter as offline only after **two
+  refused or closed without an answer, no answer came within 1 second, or the answer was
+  not a 200 with JSON. Show utter as offline only after **two
   failed checks in a row**, so a restart (`utter restart` takes a few seconds) does not
   flicker. Checking every 5 seconds while your app's utter indicator is visible is
   plenty; health costs utter almost nothing.
@@ -125,7 +129,9 @@ and let the user cancel instead.
 The body is `multipart/form-data` with:
 
 - part **`audio`** (required): WAV, PCM signed 16-bit little-endian, 16 kHz, mono. At
-  most 5 minutes and 10 MB (10,485,760 bytes).
+  most 5 minutes and 10 MB (10,485,760 bytes) for the audio part itself; the whole body
+  may be up to 256 KiB more, for the options and multipart framing. Read the limits from
+  health's `limits` (`max_audio_ms`, `max_bytes`) rather than hard-coding them.
 - part **`options`** (optional): JSON, at most 64 KiB.
   - `lang`: a language code such as `"en"` or `"pt-BR"`. Leave it out to let the model
     decide.
@@ -167,7 +173,12 @@ A success is 200:
 Silence and noise give empty or near-empty text, not an error.
 
 **One job at a time**, across all apps. If another job is running you get 429 with a
-`Retry-After` header (seconds); wait that long and try again.
+`Retry-After` header (seconds); wait that long and try again. Give up after about 2
+minutes of 429 or 503 answers and tell the user utter is busy or not ready.
+
+If the connection closes **after your whole upload was sent** and no reply came, treat it
+like a 500: something went wrong inside utter, and the same audio should not be sent
+again automatically.
 
 **Closing the connection cancels the job.** utter notices and frees itself for the next
 request. Closing only your sending side (a "half-close", `shutdown(SHUT_WR)`) counts as
@@ -190,7 +201,7 @@ status.
 | 415 | `bad_format` | Not 16-bit PCM, 16 kHz, mono WAV (including MP3, M4A, Ogg, FLAC or AIFF files) | Convert first |
 | 429 | `busy` | Another job is running (has `Retry-After`) | Wait `Retry-After` seconds, then retry |
 | 500 | `internal` | utter failed during the request (for example its speech worker crashed), or the user stopped the job with `utter cancel` | **Never retry automatically with the same audio**; let the user try again |
-| 503 | `not_ready` | utter is starting, loading the model, testing it, in `error`, or stopping | Check health; retry when it says `ready` |
+| 503 | `not_ready` | utter is starting, testing its model (health says `loading`), in `error`, or stopping. A model load after an idle unload does not cause it: that request waits and is served | Check health; retry when it says `ready` |
 | 504 | `timeout` | The job took longer than utter's limit for this machine (never under 30 s) | **Never retry automatically with the same audio**; try a shorter recording |
 
 **A recording that fails twice is refused.** If the same audio crashes, times out or runs
@@ -203,10 +214,12 @@ for a request that isn't valid HTTP, and 431 for headers over 64 KiB.
 ## Connection timing
 
 - One request per connection; utter closes the connection after answering.
-- After connecting you have **1 second** to send your request; utter never drops you
-  within that time.
-- utter closes a connection that has sent nothing for **2 seconds**, and when many
-  connections are waiting it may close one that has been silent for over 1 second.
+- After connecting you have **1 second** to start sending your request (its first
+  bytes); utter never drops you within that time.
+- utter closes a connection that has sent nothing at all for **2 seconds**, and when many
+  connections are waiting it may close one that has been silent for over 1 second. This
+  is only about the start: once your request has arrived, waiting for the reply has no
+  such limit.
 - The whole upload must arrive within **30 seconds** of the request starting.
 
 ## Early errors and large uploads
@@ -217,13 +230,15 @@ HTTP library finishes writing and sees the reply. This happens for one refused r
 at a time; if several are refused at once, the others are answered straight away and
 may see "broken pipe". A 413 is always answered straight away.
 
-Better still, send `Expect: 100-continue` and wait for utter's go-ahead before sending the
-body. utter then answers an error at once and you never send the audio. curl does this
-by itself for bodies over 1 MB; many HTTP libraries have an option for it.
+Better still, send `Expect: 100-continue` and wait for utter's go-ahead (`HTTP/1.1 100
+Continue`) before sending the body. utter then answers an error at once and you never
+send the audio. curl does this by itself for bodies over 1 MB, waiting up to a second for
+the go-ahead before sending anyway; many HTTP libraries have an option for it.
 
 If you still see a broken pipe or a reset connection during upload, treat it as "utter
-refused this request" and call health to see why. Do not resend the same audio more than
-once on that account.
+refused this request". Health cannot tell you which refusal it was (a 401, or a 429 that
+has ended): wait until health says `ready` and not `busy`, then resend once. If that
+fails the same way, re-read your token file and tell the user.
 
 ## Loading ahead: `POST /v1/warm`
 
