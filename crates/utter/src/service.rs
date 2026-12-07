@@ -379,6 +379,7 @@ impl Service<'_> {
                 "utter is not running under launchd, so there is nothing to stop (an utter started by hand stops its job with Ctrl-C)".into(),
             ));
         }
+        let was_busy = busy(self.home);
         let (ok, text) = self.launchctl(&["kill", "SIGUSR1", &self.target()])?;
         if !ok {
             return Err(CmdError(format!(
@@ -386,10 +387,17 @@ impl Service<'_> {
                 crate::cmd::printable(text.trim())
             )));
         }
-        writeln!(
-            io.out,
-            "Asked utter to stop the running job; its model is unloaded and loads again on the next request."
-        )?;
+        if was_busy {
+            writeln!(
+                io.out,
+                "Asked utter to stop the running job; its model is unloaded and loads again on the next request."
+            )?;
+        } else {
+            writeln!(
+                io.out,
+                "No job was running; utter unloaded its model, which loads again on the next request."
+            )?;
+        }
         Ok(())
     }
 }
@@ -643,7 +651,7 @@ mod tests {
         let fake = Fake::new(Some(Some(42)));
         let (out, r) = run(|io| service(&s, &fake).cancel(io));
         r.expect("cancel");
-        assert!(out.contains("stop the running job"));
+        assert!(out.contains("No job was running"), "{out}");
         assert!(
             fake.calls()
                 .contains(&"kill SIGUSR1 gui/501/local.utter".to_owned())
@@ -717,6 +725,22 @@ mod tests {
         let fake = Fake::new(None);
         let _ = run(|io| service(&s, &fake).install(io));
         assert!(s.home.logs_dir().is_dir(), "launchd does not create it");
+    }
+
+    #[test]
+    fn cancel_says_whether_a_job_was_running() {
+        let s = setup();
+        let fake = Fake::new(Some(Some(42)));
+        let utter = crate::client::tests::fake_utter(|_| {
+            crate::client::tests::json_reply(
+                200,
+                &serde_json::json!({"state": "busy", "busy": true}),
+            )
+        });
+        std::fs::rename(&utter.socket, s.home.socket()).expect("socket into the home");
+        let (out, r) = run(|io| service(&s, &fake).cancel(io));
+        r.expect("cancel");
+        assert!(out.contains("Asked utter to stop the running job"), "{out}");
     }
 
     #[test]
