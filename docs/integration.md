@@ -17,15 +17,19 @@ means, without a new version (`/v2`).
   has its own token, in `~/.utter/clients/<name>.token`. Your app reads its token from that
   file and sends it as is (64 hex characters).
 
-Until `utter clients add <name>` exists, make a token by hand:
+The user creates your app's token with:
 
 ```sh
-(umask 077; openssl rand -hex 32 > ~/.utter/clients/myapp.token)
+utter clients add myapp
 ```
 
-The name is 1 to 32 characters of `a-z`, `0-9` and `-`, not starting with `-`. The file
-must be yours and mode 0600. utter picks up new and deleted tokens within about 2 seconds
-(or right away on `SIGHUP`). Deleting the file revokes the token.
+The name is 1 to 32 characters of `a-z`, `0-9` and `-`, not starting with `-`. utter
+picks up new, rotated and revoked tokens within about 2 seconds (`utter clients add`,
+`rotate` and `revoke` wait until it has). `utter clients rotate myapp` replaces the token,
+so read the file again when you get 401. A token file made by hand works too: 64 hex
+characters, owned by the user, mode 0600, for example
+`(umask 077; openssl rand -hex 32 > ~/.utter/clients/myapp.token)`. Deleting the file
+revokes the token.
 
 The token identifies your app and lets the user revoke it. It does not protect against
 other software already running as the same user, since that software could read the file
@@ -140,7 +144,7 @@ status.
 | 413 | `too_large` | Over 10 MB or 5 minutes | Send a shorter recording |
 | 415 | `bad_format` | Not 16-bit PCM, 16 kHz, mono WAV (including MP3, M4A, Ogg, FLAC or AIFF files) | Convert first |
 | 429 | `busy` | Another job is running (has `Retry-After`) | Wait `Retry-After` seconds, then retry |
-| 500 | `internal` | utter failed during the request (for example its speech worker crashed) | Don't retry automatically; let the user try again |
+| 500 | `internal` | utter failed during the request (for example its speech worker crashed), or the user stopped it with `utter cancel` | Don't retry automatically; let the user try again |
 | 503 | `not_ready` | utter is starting, loading the model, testing it, in `error`, or stopping | Check health; retry when it says `ready` |
 | 504 | `timeout` | The job took longer than utter's limit for this machine (never under 30 s) | Don't retry automatically; try a shorter recording |
 

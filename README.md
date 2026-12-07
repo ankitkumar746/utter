@@ -5,7 +5,8 @@ Local speech-to-text for the Mac, with a small local API for other apps.
 utter runs a speech model on your own Mac. Nothing is sent to a cloud service. Other apps
 on the same Mac talk to it over a private socket that only your user account can reach.
 
-**Status: under development.** Not ready for use yet.
+**Status: under development.** It works from the command line; the apps that use it come
+later.
 
 ## Requirements
 
@@ -28,6 +29,126 @@ To build from source you also need:
   ```
   The exact Rust version is pinned in `rust-toolchain.toml` and installed automatically
   on the first build.
+
+## Installing
+
+```sh
+git clone https://github.com/ankitkumar746/utter.git && cd utter
+brew bundle      # build tools (see Requirements)
+just install     # builds utter and puts it in ~/.cargo/bin
+utter setup      # checks the Mac, gets the model, starts utter at every login
+```
+
+`utter setup` asks before each step. It creates `~/.utter` (private to you) and a client
+token for the `utter` command itself, offers the default model's download (you accept
+its licence there; a correct file already in `~/.utter/models` is used without
+downloading), makes it the active model, and starts utter as a login service. macOS then
+shows a one-time "Background Activity" notice for utter: that is the login service.
+`--yes` answers every step except the licence, which only you can accept, at a terminal.
+
+To update: `git pull`, `just install`, then `utter restart`. To remove utter:
+`utter service uninstall`, delete `~/.cargo/bin/utter`, and delete `~/.utter` (models,
+tokens, settings and kept recordings).
+
+## Using utter
+
+Every command has `--help`, and fails with a message saying what to do next. Commands
+that print data take `--json`.
+
+### Running
+
+```sh
+utter start                # start utter now, and at every login (installs the login service)
+utter stop                 # stop it until `utter start` or the next login
+utter restart              # a new utter process: how a newly installed utter is put to use
+utter cancel               # stop the transcription running now, and unload the model
+utter status               # running or not, state, model, memory, speed
+utter service status       # what launchd has: installed, running, its process
+utter service uninstall    # stop utter and remove the login service
+```
+
+utter runs under launchd (like a systemd service): `stop` and `restart` let a
+transcription in progress finish for up to 15 seconds. The app whose transcription
+`cancel` stops gets an error saying it was stopped from the command line; the model loads
+again on the next request.
+
+### Transcribing a file
+
+```sh
+utter transcribe recording.wav            # prints the text
+utter transcribe recording.wav --json     # the full reply
+```
+
+The file must be a WAV, 16 kHz, mono, 16-bit, at most 10 MB (about 5 minutes).
+`--lang`, `--no-trim` and `--no-keep` change one request.
+
+### Settings
+
+```sh
+utter config list                  # every setting and its value ("(default)" when unchanged)
+utter config get keep_recordings
+utter config set keep_recordings 5
+```
+
+Settings live in `~/.utter/config.toml`; you can also edit it by hand. The running utter
+applies changes within 2 seconds; a file with a mistake is ignored (utter keeps its last
+good settings and `utter status` says what is wrong).
+
+| Setting | Default | What it does |
+|---|---|---|
+| `idle_unload_minutes` | 5 | Minutes without use before the model is unloaded; 0 = never (keeps about 1 GB in use) |
+| `keep_recordings` | 3 | Recent recordings kept, with their text (0 to 10) |
+| `trim_silence` | true | Cut silence before transcribing |
+| `use_hints` | false | Pass apps' vocabulary hints to the model |
+| `notifications` | true | A macOS notification when utter has a problem |
+| `log_level` | info | Lowest level written to the log |
+| `log_max_files`, `log_max_size_mb` | 5, 5 | Log files kept, and the size of each |
+| `memory_target_mb`, `memory_limit_mb` | 450, 1536 | The speech worker's normal ceiling, and the limit above which it is ended |
+| `max_connections` | 3 | Connections that may wait to send their request at once |
+
+The model is chosen with `utter models use`, not `config set`.
+
+### Apps
+
+Each app that uses utter has its own token (see [docs/integration.md](docs/integration.md)).
+
+```sh
+utter clients add myapp      # creates ~/.utter/clients/myapp.token; the app reads it from there
+utter clients list
+utter clients rotate myapp   # a new token; the old one stops working
+utter clients revoke myapp   # the app can no longer use utter
+```
+
+The `utter` command has its own token, `cli`, made by `utter setup`; revoking it needs
+`--force`.
+
+### Kept recordings and the log
+
+```sh
+utter history list     # the last few recordings utter kept, with their text
+utter history clear    # delete them (asks first; --yes to skip the question)
+utter log              # the last 20 log lines; --tail N for more, -f to follow
+```
+
+The log has no audio and no text from recordings.
+
+### When something is wrong
+
+```sh
+utter doctor            # checks folders, settings, the model file's checksum, the service and memory
+utter doctor --fix      # also removes leftover temporary token files
+utter doctor --engine   # also loads the model here and transcribes a built-in clip
+```
+
+Each problem comes with the command that fixes it. `--engine` shows the speech engine's
+own messages; it refuses while utter has its model loaded (two at once may not fit in 8
+GB): `utter cancel` unloads it first.
+
+When utter has a problem (a broken settings file, a model that fails to load, a worker
+that keeps crashing), macOS shows a notification, at most once per problem every 10
+minutes (none for "no model chosen"). macOS shows these as coming from Script Editor,
+and clicking one opens an empty Script Editor window: close it and run `utter status`.
+`utter config set notifications false` turns them off.
 
 ## Models
 

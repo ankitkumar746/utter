@@ -29,9 +29,10 @@ test-model:
     cargo test -p utter-engine --features real-engine --test real -- --ignored --test-threads=1
     cargo test -p utter --test real_daemon -- --ignored --nocapture --test-threads=1
 
-# Install the `utter` program into ~/.cargo/bin (what the login service runs).
+# Install the `utter` program into ~/.cargo/bin (what the login service runs). Engine
+# build settings from the shell are cleared, so the installed program is the tested one.
 install:
-    cargo install --path crates/utter --locked
+    env -u TRANSCRIBE_DIR -u CMAKE_ARGS -u TRANSCRIBE_CMAKE_ARGS cargo install --path crates/utter --locked
 
 # Dependency licences, security advisories and sources.
 deny:
