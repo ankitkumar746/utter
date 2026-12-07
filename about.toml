@@ -1,5 +1,6 @@
 # Dependency credits: `just notices` writes THIRD-PARTY-LICENSES.md from the dependency
-# tree. The accepted licences match deny.toml.
+# tree. The accepted licences are deny.toml's, minus GPL-3.0-or-later and
+# AGPL-3.0-or-later (utter's own licence; its crates are not third-party).
 accepted = [
     "MIT",
     "Apache-2.0",
@@ -10,6 +11,7 @@ accepted = [
     "Zlib",
     "Unicode-3.0",
 ]
+targets = ["aarch64-apple-darwin"]
 ignore-dev-dependencies = true
 ignore-build-dependencies = false
 

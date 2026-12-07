@@ -68,14 +68,17 @@ deny:
 
 # Write THIRD-PARTY-LICENSES.md (the Rust libraries' licences) from the dependency tree.
 notices:
-    cargo about generate --workspace about.hbs -o THIRD-PARTY-LICENSES.md
+    cargo about generate --frozen --workspace about.hbs -o THIRD-PARTY-LICENSES.md
 
 # Fails when THIRD-PARTY-LICENSES.md is out of date (run `just notices`).
 notices-check:
     #!/bin/sh
     tmp=$(mktemp)
     trap 'rm -f "$tmp"' EXIT
-    cargo about generate --workspace about.hbs -o "$tmp" 2>/dev/null || exit 1
+    if ! cargo about generate --frozen --workspace about.hbs -o "$tmp"; then
+        echo "could not generate the licence list (is cargo-about installed? brew bundle)" >&2
+        exit 1
+    fi
     if ! cmp -s "$tmp" THIRD-PARTY-LICENSES.md; then
         echo "THIRD-PARTY-LICENSES.md is out of date; run \`just notices\`" >&2
         exit 1

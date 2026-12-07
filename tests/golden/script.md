@@ -9,17 +9,18 @@ never go into this repo, and the test never prints their text.
 ## How to record
 
 1. Open QuickTime Player and choose File → New Audio Recording. Use the microphone you
-   normally use. (QuickTime saves only to your Mac; Voice Memos may copy recordings to
-   iCloud.)
+   normally use.
 2. Read the **Text** as written, following the **How** note, then stop and save the
-   recording (File → Save). Small slips are fine: see step 4.
+   recording (File → Save). Small slips are fine: see step 4. In the Save dialog, pick
+   a folder that is only on this Mac, such as Downloads, not iCloud Drive (and not
+   Desktop or Documents if iCloud syncs them), so the recording is never uploaded.
 3. Add the recording:
 
    ```
    just golden-add <name> <file>
    ```
 
-   For example: `just golden-add numbers-phone ~/Desktop/numbers-phone.m4a`. It
+   For example: `just golden-add numbers-phone ~/Downloads/numbers-phone.m4a`. It
    converts the audio, checks the recording's length and level, and saves its own copy
    with the clip's text. Then delete the original file (move it to the Bin and empty
    it), so only the private copy is left.

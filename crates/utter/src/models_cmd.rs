@@ -149,7 +149,7 @@ pub fn list(ctx: &mut Ctx<'_>, json: bool) -> Result<(), CmdError> {
                     "licence_url": e.licence_url,
                     "languages": e.languages,
                     "hints": e.hints,
-                    "accuracy_measured": e.words_wrong_per_mille.is_some(),
+                    "accuracy_measured": e.kind == Kind::SilenceDetector || e.words_wrong_per_mille.is_some(),
                     "words_wrong_percent": e.words_wrong_per_mille.map(|p| f64::from(p) / 10.0),
                 })
             })
@@ -583,6 +583,13 @@ pub(crate) mod tests {
         assert_eq!(first["words_wrong_percent"], serde_json::Value::Null);
         assert_eq!(v["models"][1]["words_wrong_percent"], 1.4);
         assert_eq!(v["models"][1]["accuracy_measured"], true);
+        // The silence detector has no word accuracy; it was checked when listed (unchanged
+        // from before the share of words wrong was added).
+        assert_eq!(v["models"][2]["accuracy_measured"], true);
+        assert_eq!(
+            v["models"][2]["words_wrong_percent"],
+            serde_json::Value::Null
+        );
         assert_eq!(first["verified"], true);
         assert_eq!(v["models"][1]["status"], "not_downloaded");
     }
