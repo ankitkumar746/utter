@@ -1039,3 +1039,89 @@ async fn job_time_is_measured_by_the_daemon() {
     assert!(done.compute_ms >= 300, "{}", done.compute_ms);
     assert!(done.compute_ms <= wall, "{} > {wall}", done.compute_ms);
 }
+
+// ---------- stopping the job from the command line (`utter cancel`) ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_mid_job_fails_it_unloads_and_counts_nothing() {
+    let (s, _) = start("ok.gguf");
+    let s = Arc::new(s);
+    for round in 0..4 {
+        let task = tokio::spawn({
+            let s = s.clone();
+            async move { s.transcribe(command(3, 300)).await }
+        });
+        wait_for("busy and loaded", || {
+            s.snapshot().busy && s.snapshot().loaded
+        })
+        .await;
+        let pid = s.snapshot().worker_pid.expect("pid");
+        s.stop_job();
+        assert!(
+            matches!(
+                task.await.expect("join"),
+                Err(JobError::Failed(FailCause::Stopped))
+            ),
+            "round {round}"
+        );
+        assert!(!pid_alive(pid), "the worker is ended");
+        assert!(!s.snapshot().loaded, "the model is unloaded");
+        assert_eq!(
+            s.snapshot().state,
+            State::Ready,
+            "not a crash, round {round}"
+        );
+    }
+    s.transcribe(plain())
+        .await
+        .expect("the next job loads again");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_while_idle_unloads_the_model() {
+    let (s, _) = start("ok.gguf");
+    s.transcribe(plain()).await.expect("job");
+    let pid = s.snapshot().worker_pid.expect("pid");
+    s.stop_job();
+    wait_for("unloaded", || !s.snapshot().loaded).await;
+    assert!(!pid_alive(pid));
+    assert_eq!(s.snapshot().state, State::Ready);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_during_a_load_ends_it() {
+    let (s, _) = start("slow-load-1500.gguf");
+    let s = Arc::new(s);
+    let task = tokio::spawn({
+        let s = s.clone();
+        async move { s.transcribe(plain()).await }
+    });
+    wait_for("busy", || s.snapshot().busy).await;
+    s.stop_job();
+    assert!(matches!(
+        task.await.expect("join"),
+        Err(JobError::Failed(FailCause::Stopped))
+    ));
+    assert!(!s.snapshot().loaded);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_model_switch_waiting_for_the_job_applies_after_a_stop() {
+    let (s, _) = start("ok.gguf");
+    let s = Arc::new(s);
+    let task = tokio::spawn({
+        let s = s.clone();
+        async move { s.transcribe(command(3, 300)).await }
+    });
+    wait_for("busy and loaded", || {
+        s.snapshot().busy && s.snapshot().loaded
+    })
+    .await;
+    s.set_model(Some(spec("ok.gguf", "m-2")));
+    s.stop_job();
+    assert!(task.await.expect("join").is_err());
+    assert_eq!(
+        s.transcribe(plain()).await.expect("job").model.as_str(),
+        "m-2"
+    );
+}

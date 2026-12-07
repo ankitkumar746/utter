@@ -9,6 +9,7 @@ pub mod history;
 pub mod limit;
 pub mod logger;
 pub mod memory;
+pub mod notify;
 pub mod pools;
 pub mod selftest;
 pub mod server;

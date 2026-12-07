@@ -91,6 +91,7 @@ mod tests {
             JobError::Failed(FailCause::LoadTimeout),
             JobError::Failed(FailCause::Protocol),
             JobError::Failed(FailCause::Engine),
+            JobError::Failed(FailCause::Stopped),
             JobError::BadAudio,
             JobError::BadOptions,
             JobError::Busy { retry_after_s: 1 },

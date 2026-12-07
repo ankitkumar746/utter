@@ -144,6 +144,9 @@ pub enum FailCause {
     Protocol,
     /// The engine reported a failure.
     Engine,
+    /// The job was stopped from the command line (`utter cancel`). Not the recording's
+    /// fault and not a crash.
+    Stopped,
 }
 
 /// Why a job was not run.
@@ -202,6 +205,8 @@ pub enum ExitCause {
     Protocol,
     /// Ended because it went over the hard memory limit.
     MemoryLimit,
+    /// Ended from the command line (`utter cancel`), with any job it was doing.
+    Stopped,
 }
 
 /// How a process ended, as far as the system says.
@@ -272,6 +277,8 @@ enum Urgent {
     EndWorker(u32),
     /// End the worker and stop the supervisor now.
     Abort(oneshot::Sender<()>),
+    /// End the running job, load or self-test and the worker (`utter cancel`).
+    Stop,
 }
 
 enum Request {
@@ -409,6 +416,13 @@ impl Supervisor {
     /// and the supervisor stays in `error` (`MemoryLimit`) for the cool-down.
     pub fn end_worker(&self, pid: u32) {
         let _ = self.urgent.send(Urgent::EndWorker(pid));
+    }
+
+    /// Ends the running job (or load, or self-test) and the worker at once, freeing the
+    /// model's memory; the job fails with [`FailCause::Stopped`]. Idle, it unloads the
+    /// model. Not a crash, and the supervisor carries on (`utter cancel`).
+    pub fn stop_job(&self) {
+        let _ = self.urgent.send(Urgent::Stop);
     }
 
     /// Ends the worker and stops the supervisor at once, even mid-job or mid-load. A job
@@ -679,8 +693,11 @@ impl Owner {
             self.publish();
             let idle_deadline = self.idle_deadline();
             let wake = tokio::select! {
-                r = self.requests.recv() => Wake::Request(r),
+                // Urgent first: a stop that arrived during the last request is handled
+                // before the next job starts, never inside it.
+                biased;
                 u = self.urgent.recv() => Wake::Urgent(u),
+                r = self.requests.recv() => Wake::Request(r),
                 s = wait_exit(&mut self.worker) => Wake::Exited(s),
                 () = sleep_until_opt(self.cooldown_until) => Wake::CooldownOver,
                 () = sleep_until_opt(idle_deadline) => Wake::IdleOver,
@@ -732,6 +749,7 @@ impl Owner {
                 }
             }
             Urgent::Abort(ack) => self.abort_ack = Some(ack),
+            Urgent::Stop => self.kill_worker(ExitCause::Stopped).await,
         }
     }
 
@@ -915,6 +933,7 @@ impl Owner {
                 let cause = match urgent {
                     Urgent::EndWorker(_) => FailCause::MemoryLimit,
                     Urgent::Abort(_) => FailCause::Aborted,
+                    Urgent::Stop => FailCause::Stopped,
                 };
                 self.on_urgent(urgent).await;
                 self.kill_worker(ExitCause::Unloaded).await;
@@ -1116,9 +1135,13 @@ impl Owner {
                 Err(JobError::Failed(FailCause::Protocol))
             }
             LoadStep::Urgent(urgent) => {
+                let cause = match urgent {
+                    Urgent::Stop => FailCause::Stopped,
+                    _ => FailCause::Aborted,
+                };
                 self.on_urgent(urgent).await;
                 self.kill_worker(ExitCause::Unloaded).await;
-                Err(JobError::Failed(FailCause::Aborted))
+                Err(JobError::Failed(cause))
             }
         }
     }

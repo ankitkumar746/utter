@@ -3,6 +3,7 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -113,6 +114,7 @@ fn options(home: &UtterHome) -> DaemonOptions {
     o.limit_cap = Some(Duration::from_secs(5));
     o.models = test_models();
     o.engine = ENGINE;
+    o.notifier = utter_daemon::notify::Notifier::Off;
     o
 }
 
@@ -500,6 +502,48 @@ fn real_sighup_and_sigterm() {
     let status = child.wait().expect("wait");
     assert!(status.success(), "{status:?}");
     assert!(!h.home.socket().exists());
+}
+
+#[test]
+fn sigusr1_stops_the_running_job_and_utter_carries_on() {
+    let h = new_home(GOOD, true);
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_utter-test-daemon"))
+        .arg(h.home.root())
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn test daemon");
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    rt.block_on(async {
+        wait_until("socket", || h.home.socket().exists()).await;
+        wait_state(&h.home, "ready").await;
+        let job = tokio::spawn({
+            let home = h.home.clone();
+            let token = h.token.clone();
+            async move { transcribe(&home, &token, &command_wav(3, 1000)).await }
+        });
+        // The job sleeps 10 s in the fake engine; give it time to start.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let pid = rustix::process::Pid::from_raw(child.id() as i32).expect("pid");
+        let sent = Instant::now();
+        rustix::process::kill_process(pid, rustix::process::Signal::USR1).expect("usr1");
+        let (status, body) = job.await.expect("join");
+        assert!(sent.elapsed() < Duration::from_secs(3), "stopped at once");
+        assert_eq!(status, 500, "{body}");
+        assert_eq!(body["error"], "internal");
+        assert!(
+            body["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("stopped from the command line")),
+            "{body}"
+        );
+        assert_eq!(health(&h.home).await["state"], "ready");
+        let (status, _) = transcribe(&h.home, &h.token, &wav(&[0; 1600])).await;
+        assert_eq!(status, 200, "the next request works");
+        let log = std::fs::read_to_string(h.home.logs_dir().join("utter.log")).unwrap_or_default();
+        assert!(log.contains("\"job_stop_requested\""), "{log}");
+        rustix::process::kill_process(pid, rustix::process::Signal::TERM).expect("term");
+    });
+    assert!(child.wait().expect("wait").success());
 }
 
 #[test]
@@ -960,6 +1004,103 @@ async fn a_slow_self_test_is_not_saved_and_runs_again_later() {
         "ready",
         "slow is not an error"
     );
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+/// Entering `error` shows one notification (here: a broken settings file); staying in
+/// it, or the same problem again soon, shows none; `notifications = false` silences it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn entering_error_notifies_once() {
+    let h = new_home(GOOD, true);
+    let shown = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let mut o = options(&h.home);
+    o.notifier = utter_daemon::notify::Notifier::Custom({
+        let shown = shown.clone();
+        Arc::new(move |t: &str| shown.lock().expect("lock").push(t.to_owned()))
+    });
+    o.notify_every = Duration::from_millis(50);
+    let d = launch(o).await;
+    wait_state(&h.home, "ready").await;
+    std::fs::write(h.home.config_file(), "keep_recordings = 99\n").expect("bad");
+    wait_state(&h.home, "error").await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    std::fs::write(h.home.config_file(), GOOD).expect("good");
+    wait_state(&h.home, "ready").await;
+    std::fs::write(h.home.config_file(), "keep_recordings = 99\n").expect("bad again");
+    wait_state(&h.home, "error").await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let texts = shown.lock().expect("lock").clone();
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains("keep_recordings"), "{texts:?}");
+    std::fs::write(
+        h.home.config_file(),
+        format!("{GOOD}notifications = false\n"),
+    )
+    .expect("off");
+    wait_state(&h.home, "ready").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    std::fs::remove_file(h.home.models_dir().join("ok.gguf")).expect("model gone");
+    wait_state(&h.home, "error").await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(shown.lock().expect("lock").len(), 1, "the setting is off");
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+/// Shutting down while a job runs is not a problem to report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_with_a_job_running_does_not_notify() {
+    let h = new_home(GOOD, true);
+    let shown = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let mut o = options(&h.home);
+    o.notifier = utter_daemon::notify::Notifier::Custom({
+        let shown = shown.clone();
+        Arc::new(move |t: &str| shown.lock().expect("lock").push(t.to_owned()))
+    });
+    o.notify_every = Duration::from_millis(20);
+    let d = launch(o).await;
+    wait_state(&h.home, "ready").await;
+    let job = tokio::spawn({
+        let (home, token) = (h.home.clone(), h.token.clone());
+        async move { transcribe(&home, &token, &command_wav(3, 100)).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    d.handle.shutdown();
+    let _ = job.await;
+    let _ = d.task.await;
+    assert!(shown.lock().expect("lock").is_empty(), "{:?}", shown.lock());
+}
+
+/// A self-test stopped from the command line is not an error and runs again later (not
+/// at once: the stop freed the model's memory on purpose).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_self_test_runs_again_later() {
+    let h = new_home(GOOD, true);
+    let mut o = options(&h.home);
+    o.selftest = Some(self_test_clips_with(10, 140, 1, 1));
+    o.self_test_retry = Duration::from_millis(1500);
+    let d = launch(o).await;
+    wait_state(&h.home, "loading").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    d.handle.stop_job();
+    let until = Instant::now() + Duration::from_secs(10);
+    while log_count(&h.home, "\"result\":\"stopped\"") < 1 {
+        assert!(Instant::now() < until, "no stopped self-test");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(health(&h.home).await["state"], "ready", "not an error");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        log_count(&h.home, "\"self_test_done\""),
+        1,
+        "not again at once"
+    );
+    let until = Instant::now() + Duration::from_secs(20);
+    while log_count(&h.home, "\"self_test_done\"") < 2 {
+        assert!(Instant::now() < until, "stopped self-test not retried");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     d.handle.shutdown();
     let _ = d.task.await;
 }

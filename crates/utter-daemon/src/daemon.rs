@@ -26,7 +26,7 @@ use crate::pools::Pools;
 use crate::selftest::{Clips, Verdict};
 use crate::server::ServerOptions;
 use crate::supervisor::{
-    Event, ExitCause, JobError, NotReadyWhy, Supervisor, SupervisorConfig, WorkerSpawn,
+    Event, ExitCause, FailCause, JobError, NotReadyWhy, Supervisor, SupervisorConfig, WorkerSpawn,
 };
 
 /// How the daemon runs. Every time is a field so tests can shorten it.
@@ -67,6 +67,10 @@ pub struct DaemonOptions {
     pub models: Vec<Entry>,
     /// This build's engine, checked against each model's tested engines.
     pub engine: &'static str,
+    /// How problems are shown to the person (macOS notifications).
+    pub notifier: crate::notify::Notifier,
+    /// How often the state is checked for notifications (1 s).
+    pub notify_every: Duration,
 }
 
 impl DaemonOptions {
@@ -90,6 +94,8 @@ impl DaemonOptions {
             self_test_retry: Duration::from_secs(15 * 60),
             models: utter_core::models::LIST.to_vec(),
             engine: utter_engine::ENGINE_VERSION,
+            notifier: crate::notify::Notifier::Osascript,
+            notify_every: Duration::from_secs(1),
         }
     }
 }
@@ -122,11 +128,54 @@ pub enum DaemonError {
     },
 }
 
+impl DaemonError {
+    /// A failure that starting again cannot fix (the home, the socket path, another
+    /// daemon). Under launchd the daemon exits 0 after one notification for these, so
+    /// launchd does not start it again and again (I4).
+    pub fn is_permanent(&self) -> bool {
+        match self {
+            DaemonError::Home(HomeError::Io { .. }) => false,
+            DaemonError::Home(_)
+            | DaemonError::AlreadyRunning { .. }
+            | DaemonError::SocketPathTooLong { .. } => true,
+            DaemonError::Io { .. } => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::*;
+
+    #[test]
+    fn only_failures_a_restart_cannot_fix_are_permanent() {
+        assert!(DaemonError::AlreadyRunning { pid: Some(1) }.is_permanent());
+        assert!(DaemonError::SocketPathTooLong { len: 200 }.is_permanent());
+        assert!(DaemonError::Home(HomeError::NoHome).is_permanent());
+        assert!(
+            !DaemonError::Home(HomeError::Io {
+                path: "/x".into(),
+                source: io::Error::other("disk full"),
+            })
+            .is_permanent(),
+            "a disk error may pass"
+        );
+        assert!(
+            !DaemonError::Io {
+                what: "x",
+                source: io::Error::other("disk"),
+            }
+            .is_permanent()
+        );
+    }
+}
+
 /// Receives reload and shutdown requests. Only the binaries connect these to signals.
 #[derive(Debug)]
 pub struct Control {
     reload: mpsc::UnboundedReceiver<()>,
     shutdown: mpsc::UnboundedReceiver<()>,
+    stop_job: mpsc::UnboundedReceiver<()>,
 }
 
 /// Sends reload and shutdown requests to a running daemon.
@@ -134,6 +183,7 @@ pub struct Control {
 pub struct ControlHandle {
     reload: mpsc::UnboundedSender<()>,
     shutdown: mpsc::UnboundedSender<()>,
+    stop_job: mpsc::UnboundedSender<()>,
 }
 
 impl ControlHandle {
@@ -147,29 +197,49 @@ impl ControlHandle {
     pub fn shutdown(&self) {
         let _ = self.shutdown.send(());
     }
+
+    /// Stops the running job and the worker (`utter cancel`). Handled by its own task,
+    /// so it works while the main loop waits for a job (a model switch).
+    pub fn stop_job(&self) {
+        let _ = self.stop_job.send(());
+    }
 }
 
 /// A connected pair.
 pub fn control() -> (ControlHandle, Control) {
     let (reload_tx, reload) = mpsc::unbounded_channel();
     let (shutdown_tx, shutdown) = mpsc::unbounded_channel();
+    let (stop_job_tx, stop_job) = mpsc::unbounded_channel();
     (
         ControlHandle {
             reload: reload_tx,
             shutdown: shutdown_tx,
+            stop_job: stop_job_tx,
         },
-        Control { reload, shutdown },
+        Control {
+            reload,
+            shutdown,
+            stop_job,
+        },
     )
 }
 
-/// Connects SIGHUP to reload and SIGTERM and SIGINT to shutdown. Call before anything
-/// records the process ID, since SIGHUP's default action ends the process. Must run
+/// Connects SIGHUP to reload, SIGTERM and SIGINT to shutdown, and SIGUSR1 to stopping
+/// the running job (`utter cancel`, sent by launchd). Call before anything records the
+/// process ID, since SIGHUP's and SIGUSR1's default action ends the process. Must run
 /// inside the tokio runtime.
 pub fn wire_signals(handle: ControlHandle) -> io::Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut hup = signal(SignalKind::hangup())?;
     let mut term = signal(SignalKind::terminate())?;
     let mut int = signal(SignalKind::interrupt())?;
+    let mut usr1 = signal(SignalKind::user_defined1())?;
+    let stop_job = handle.clone();
+    tokio::spawn(async move {
+        while usr1.recv().await.is_some() {
+            stop_job.stop_job();
+        }
+    });
     let reload = handle.clone();
     tokio::spawn(async move {
         while hup.recv().await.is_some() {
@@ -274,6 +344,22 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
         draining: std::sync::atomic::AtomicBool::new(false),
         last_job: Mutex::new(None),
     });
+    tokio::spawn({
+        let (supervisor, logger) = (supervisor.clone(), logger.clone());
+        let mut requests = control.stop_job;
+        async move {
+            while requests.recv().await.is_some() {
+                logger.log(LogLevel::Info, LogEvent::JobStopRequested);
+                supervisor.stop_job();
+            }
+        }
+    });
+    tokio::spawn(watch_for_notifications(
+        app.clone(),
+        opts.notifier.clone(),
+        opts.notify_every,
+        spawn_lock.clone(),
+    ));
     let (memory_stop, memory_stopped) = watch::channel(false);
     tokio::spawn(watch_memory(app.clone(), opts.memory_poll, memory_stopped));
     let listener = {
@@ -631,6 +717,7 @@ impl Daemon {
             job_floor: self.opts.job_floor,
             body_window: self.opts.body_window,
             limit_cap: self.opts.limit_cap,
+            notifications: c.notifications,
             ..ApiSettings::default()
         }));
         self.app.logger.set_level(c.log_level);
@@ -917,14 +1004,7 @@ async fn run_self_test(
                 slow: true,
             } => {
                 done("slow", Some(long_rate));
-                let key = lock(&tried).clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(retry).await;
-                    let mut tried = lock(&tried);
-                    if *tried == key {
-                        *tried = None;
-                    }
-                });
+                retry_later(&tried, retry);
             }
             Verdict::Passed { long_rate, .. } => {
                 let saved = app.speed.set_self_test(
@@ -950,8 +1030,60 @@ async fn run_self_test(
         Err(JobError::Busy { .. } | JobError::NotReady(NotReadyWhy::Loading)) => {
             *lock(&tried) = None;
         }
+        // Stopped from the command line, which also freed the model's memory: not an
+        // error, and not again at once.
+        Err(JobError::Failed(FailCause::Stopped)) => {
+            done("stopped", None);
+            retry_later(&tried, retry);
+        }
         Err(_) => done("error", None),
     }
+}
+
+/// Shows a notification when utter enters `error` (see [`crate::notify::Gate`]). Runs
+/// until the process ends; reads health only, so it never waits on a job.
+async fn watch_for_notifications(
+    app: Arc<App>,
+    notifier: crate::notify::Notifier,
+    every: Duration,
+    spawn_lock: Arc<Mutex<()>>,
+) {
+    if matches!(notifier, crate::notify::Notifier::Off) {
+        return;
+    }
+    let mut gate = crate::notify::Gate::new(crate::notify::QUIET_FOR);
+    loop {
+        tokio::time::sleep(every).await;
+        // Starting and stopping show as `error` in health, but are not problems.
+        if app.state.load().phase != Phase::Running {
+            continue;
+        }
+        let health = crate::api::health(&app);
+        let enabled = app.settings.load().notifications;
+        let text = gate.observe(
+            health["state"].as_str().unwrap_or(""),
+            health["detail"].as_str(),
+            enabled,
+            std::time::Instant::now(),
+        );
+        if let Some(text) = text {
+            let (notifier, lock) = (notifier.clone(), spawn_lock.clone());
+            tokio::task::spawn_blocking(move || notifier.show(&text, Some(&lock)));
+        }
+    }
+}
+
+/// Lets the self-test run again after `retry`, unless another model or file took over.
+fn retry_later(tried: &Arc<Mutex<Option<String>>>, retry: Duration) {
+    let key = lock(tried).clone();
+    let tried = tried.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(retry).await;
+        let mut tried = lock(&tried);
+        if *tried == key {
+            *tried = None;
+        }
+    });
 }
 
 /// Writes the supervisor's events to the log, and loads the model again after a cancel
@@ -1020,6 +1152,7 @@ fn exit_name(cause: ExitCause) -> &'static str {
         ExitCause::LoadFailed => "load_failed",
         ExitCause::Protocol => "protocol",
         ExitCause::MemoryLimit => "memory_limit",
+        ExitCause::Stopped => "stopped",
     }
 }
 

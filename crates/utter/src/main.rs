@@ -13,6 +13,7 @@ mod log_cmd;
 mod models_cmd;
 mod peer;
 mod running;
+mod service;
 
 #[derive(Debug, Parser)]
 #[command(name = "utter", version, about = "Local speech-to-text for the Mac")]
@@ -29,6 +30,19 @@ enum Cmd {
     /// Runs the daemon in the foreground (launchd starts it; `utter start` arrives later).
     #[command(hide = true)]
     Daemon,
+    /// Starts utter (installing the login service if needed).
+    Start,
+    /// Stops utter until `utter start` or the next login.
+    Stop,
+    /// Restarts utter (puts a newly installed utter to use).
+    Restart,
+    /// Stops the running job and unloads the model.
+    Cancel,
+    /// Installs, removes or shows the login service.
+    Service {
+        #[command(subcommand)]
+        cmd: ServiceCmd,
+    },
     /// Shows whether utter is running, its state, model, memory and speed.
     Status {
         /// Machine-readable output.
@@ -83,6 +97,20 @@ enum Cmd {
     Models {
         #[command(subcommand)]
         cmd: ModelsCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ServiceCmd {
+    /// Makes utter start at login, and starts it now.
+    Install,
+    /// Stops utter and removes the login service.
+    Uninstall,
+    /// Shows whether the login service is installed and running.
+    Status {
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -189,6 +217,15 @@ fn main() -> ExitCode {
         Some(Cmd::Log { tail, follow, json }) => {
             run(|home, io| log_cmd::log(home, tail, follow, json, io, &|| false))
         }
+        Some(Cmd::Start) => with_service(|svc, io| svc.start(io)),
+        Some(Cmd::Stop) => with_service(|svc, io| svc.stop(io)),
+        Some(Cmd::Restart) => with_service(|svc, io| svc.restart(io)),
+        Some(Cmd::Cancel) => with_service(|svc, io| svc.cancel(io)),
+        Some(Cmd::Service { cmd }) => with_service(|svc, io| match cmd {
+            ServiceCmd::Install => svc.install(io),
+            ServiceCmd::Uninstall => svc.uninstall(io),
+            ServiceCmd::Status { json } => svc.status(io, json),
+        }),
         Some(Cmd::Config { cmd }) => run(|home, io| match cmd {
             ConfigCmd::Get { key } => config_cmd::get(home, &key, io),
             ConfigCmd::Set { key, value } => {
@@ -263,6 +300,38 @@ fn run(
         )
     });
     finish(result)
+}
+
+/// Runs a service command for the default home with the real launchctl.
+fn with_service(
+    f: impl FnOnce(&service::Service<'_>, &mut cmd::Out<'_>) -> Result<(), cmd::CmdError>,
+) -> ExitCode {
+    run(|home, io| {
+        service::require_default_home(home)?;
+        if !home.root().exists() {
+            return Err(cmd::CmdError(format!(
+                "{} does not exist yet; run `utter setup`",
+                home.root().display()
+            )));
+        }
+        let user_home = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| cmd::CmdError("HOME is not set".into()))?;
+        let program = std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .map_err(|e| cmd::CmdError(format!("cannot find the utter program: {e}")))?;
+        let svc = service::Service {
+            home,
+            plist: user_home
+                .join("Library/LaunchAgents")
+                .join(format!("{}.plist", service::LABEL)),
+            program,
+            uid: rustix::process::getuid().as_raw(),
+            launchd: &service::RealLaunchd,
+            start_wait: service::START_WAIT,
+        };
+        f(&svc, io)
+    })
 }
 
 fn finish(result: Result<(), cmd::CmdError>) -> ExitCode {
@@ -355,12 +424,41 @@ fn run_daemon() -> ExitCode {
         opts.selftest = Some(std::sync::Arc::new(self_test_clips()));
         match run(opts, ctl).await {
             Ok(()) => ExitCode::SUCCESS,
+            // Starting again would fail the same way: say so once, and exit 0 so launchd
+            // does not restart utter in a loop (its KeepAlive restarts failures only).
+            Err(e)
+                if e.is_permanent() && started_by_launchd(std::env::var_os("XPC_SERVICE_NAME")) =>
+            {
+                eprintln!("utter: {e}");
+                let text = format!("utter could not start: {e}");
+                let _ = tokio::task::spawn_blocking(move || {
+                    utter_daemon::notify::Notifier::Osascript.show(&text, None);
+                })
+                .await;
+                ExitCode::SUCCESS
+            }
             Err(e) => {
                 eprintln!("utter: {e}");
                 ExitCode::from(1)
             }
         }
     })
+}
+
+/// Whether launchd started this process as utter's login service (launchd names the
+/// service in `XPC_SERVICE_NAME`). A daemon run by hand fails the usual way instead.
+fn started_by_launchd(service: Option<std::ffi::OsString>) -> bool {
+    service.is_some_and(|s| s == service::LABEL)
+}
+
+#[cfg(test)]
+mod launchd_tests {
+    #[test]
+    fn only_the_login_service_counts_as_launchd() {
+        assert!(super::started_by_launchd(Some("local.utter".into())));
+        assert!(!super::started_by_launchd(Some("0".into())));
+        assert!(!super::started_by_launchd(None));
+    }
 }
 
 /// The self-test's built-in clips: LibriSpeech dev-clean excerpts (CC BY 4.0; see
