@@ -63,7 +63,8 @@ pub fn check(d: &Doctor<'_>, progress: &mut dyn Write) -> Vec<Finding> {
         );
         return f.0;
     }
-    match home.check() {
+    let safe = home.check();
+    match &safe {
         Ok(()) => f.ok(
             "folder",
             format!("{} is private to you", home.root().display()),
@@ -88,7 +89,8 @@ pub fn check(d: &Doctor<'_>, progress: &mut dyn Write) -> Vec<Finding> {
         _ => f.ok("parents", "the folders above are yours".into()),
     }
     let config = settings(home, &mut f);
-    token(home, d.fix, &mut f);
+    // Nothing is removed from a folder others may be able to change.
+    token(home, d.fix && safe.is_ok(), &mut f);
     model(d, config.as_ref(), progress, &mut f);
     running(d, &mut f);
     service(d, &mut f);
@@ -155,9 +157,20 @@ fn folders_access(home: &UtterHome, f: &mut Findings) {
         home.state_dir(),
         home.logs_dir(),
     ];
-    let with_acl: Vec<_> = folders
-        .iter()
-        .filter(|p| p.exists() && has_acl(p))
+    let existing: Vec<_> = folders.iter().filter(|p| p.exists()).collect();
+    if let Some(unknown) = existing.iter().find(|p| has_acl(p).is_none()) {
+        f.problem_no_fix(
+            "access",
+            format!(
+                "could not check {} for access rules (ACLs)",
+                unknown.display()
+            ),
+        );
+        return;
+    }
+    let with_acl: Vec<_> = existing
+        .into_iter()
+        .filter(|p| has_acl(p) == Some(true))
         .collect();
     match with_acl.first() {
         None => f.ok(
@@ -187,13 +200,15 @@ fn folders_access(home: &UtterHome, f: &mut Findings) {
 /// Whether the folder has an access-control list: `ls -e` lists its entries as
 /// ` 0: ...` lines after the folder's own (the `+` after the mode is hidden by `@` when
 /// the folder also has extended attributes).
-fn has_acl(path: &Path) -> bool {
+fn has_acl(path: &Path) -> Option<bool> {
     std::process::Command::new("/bin/ls")
         .arg("-lde")
         .arg(path)
         .env_clear()
         .output()
-        .is_ok_and(|o| {
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
             String::from_utf8_lossy(&o.stdout).lines().skip(1).any(|l| {
                 l.trim_start()
                     .split_once(':')
@@ -222,7 +237,7 @@ fn settings(home: &UtterHome, f: &mut Findings) -> Option<utter_core::config::Co
                 "settings",
                 format!("{}: {}", path.display(), printable(&problem)),
                 format!(
-                    "fix {} by hand; utter keeps its last good settings meanwhile",
+                    "fix {} by hand; until then utter refuses transcriptions",
                     path.display()
                 ),
             );
@@ -232,8 +247,16 @@ fn settings(home: &UtterHome, f: &mut Findings) -> Option<utter_core::config::Co
 }
 
 fn token(home: &UtterHome, fix: bool, f: &mut Findings) {
-    if home.clients_dir().join("cli.token").exists() {
+    let cli: utter_core::clients::ClientName = "cli".parse().expect("a valid name");
+    let store = utter_core::clients::ClientStore::new(home);
+    if store.read(&cli).is_some() {
         f.ok("token", "the utter command has its client token".into());
+    } else if home.clients_dir().join("cli.token").exists() {
+        f.problem(
+            "token",
+            "the utter command's token file is damaged or not private (mode 0600)".into(),
+            "utter clients rotate cli",
+        );
     } else {
         f.problem(
             "token",
@@ -241,7 +264,6 @@ fn token(home: &UtterHome, fix: bool, f: &mut Findings) {
             "utter clients add cli",
         );
     }
-    let store = utter_core::clients::ClientStore::new(home);
     if !home.clients_dir().exists() {
         f.ok("leftovers", "no leftover token files".into());
         return;
@@ -337,7 +359,7 @@ fn model(
     let _ = writeln!(
         progress,
         "Checking {id}'s checksum ({} MB)...",
-        entry.size.div_ceil(1 << 20)
+        crate::models_cmd::mb(entry.size)
     );
     match utter_core::verified::hash_file(&path, |_| {}) {
         Ok(r) if r.sha256 == entry.sha256 => {
@@ -397,6 +419,20 @@ fn running(d: &Doctor<'_>, f: &mut Findings) {
             f.problem("running", "utter is not running".into(), start);
             return;
         }
+        Err(crate::client::ClientError::NotOurs(_)) => {
+            f.problem(
+                "running",
+                format!(
+                    "{} belongs to another user; nothing was sent to it",
+                    d.home.socket().display()
+                ),
+                format!(
+                    "find out who made it (`ls -l {}`), and remove it",
+                    shell_path(&d.home.socket())
+                ),
+            );
+            return;
+        }
         Err(e) => {
             f.problem("running", format!("utter does not answer: {e}"), start);
             return;
@@ -417,10 +453,15 @@ fn running(d: &Doctor<'_>, f: &mut Findings) {
     if health["version"].as_str() != Some(utter_core::VERSION)
         || health["build"].as_str() != Some(utter_core::BUILD_ID)
     {
+        let fix = if d.service == ServiceView::NotForThisHome {
+            "stop the `utter daemon` you started, and start it again"
+        } else {
+            "utter restart"
+        };
         f.note(
             "build",
             "the running utter is another build than this command".into(),
-            Some("utter restart".into()),
+            Some(fix.into()),
         );
     }
 }
@@ -453,7 +494,7 @@ fn service(d: &Doctor<'_>, f: &mut Findings) {
         ),
     }
     let stderr = d.home.logs_dir().join("stderr.log");
-    if let Ok(bytes) = utter_core::statefile::read_capped(&stderr, 1 << 20)
+    if let Some(bytes) = tail(&stderr, 64 << 10)
         && let Some(last) = String::from_utf8_lossy(&bytes)
             .lines()
             .rev()
@@ -471,9 +512,38 @@ fn service(d: &Doctor<'_>, f: &mut Findings) {
     }
 }
 
+/// The last `max` bytes of a file (not following a link).
+fn tail(path: &Path, max: u64) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path)
+        .ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(max))).ok()?;
+    let mut bytes = Vec::new();
+    file.take(max).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
 /// `utter doctor`: prints the findings; fails when there is a problem.
+#[cfg(test)]
 pub fn doctor(d: &Doctor<'_>, io: &mut Out<'_>, json: bool) -> Result<(), CmdError> {
     let findings = check(d, io.err);
+    report(&findings, io, json)
+}
+
+/// Whether the model check passed (`--engine` loads only a model that did).
+pub fn model_ok(findings: &[Finding]) -> bool {
+    findings
+        .iter()
+        .any(|f| f.check == "model" && f.level == Level::Ok)
+}
+
+/// Prints the findings; fails when there is a problem.
+pub fn report(findings: &[Finding], io: &mut Out<'_>, json: bool) -> Result<(), CmdError> {
     let problems = findings
         .iter()
         .filter(|f| f.level == Level::Problem)
@@ -503,7 +573,7 @@ pub fn doctor(d: &Doctor<'_>, io: &mut Out<'_>, json: bool) -> Result<(), CmdErr
             serde_json::json!({ "findings": list, "problems": problems })
         )?;
     } else {
-        for f in &findings {
+        for f in findings {
             let label = match f.level {
                 Level::Ok => "ok",
                 Level::Note => "note",
@@ -529,6 +599,45 @@ pub fn doctor(d: &Doctor<'_>, io: &mut Out<'_>, json: bool) -> Result<(), CmdErr
     }
 }
 
+/// Whether the running utter leaves room for a second model: not running, or `ready`
+/// or `error` with no model loaded and no job. Anything else (starting, loading, a job,
+/// no clear answer) is refused.
+fn daemon_leaves_room(home: &UtterHome, never_unloads: bool) -> Result<(), CmdError> {
+    let reply = crate::client::Client::with_token(home.socket(), None)
+        .get("/v1/health", crate::client::QUICK);
+    let health = match reply {
+        Err(crate::client::ClientError::NotRunning) => return Ok(()),
+        Err(e) => {
+            return Err(CmdError(format!(
+                "cannot tell whether the running utter has its model loaded ({e}); try again"
+            )));
+        }
+        Ok(r) => r.body,
+    };
+    if health["models"][0]["loaded"] == true {
+        let how = if never_unloads {
+            "`utter stop` (with idle_unload_minutes = 0 it reloads at once after `utter cancel`), then `utter start` afterwards"
+        } else {
+            "`utter cancel` unloads it (it loads again on the next request)"
+        };
+        return Err(CmdError(format!(
+            "the running utter has its model loaded, and two at once may not fit in memory; {how}, then run this again"
+        )));
+    }
+    let state = printable(health["state"].as_str().unwrap_or("unknown"));
+    if health["busy"] == true || !matches!(state.as_str(), "ready" | "error") {
+        return Err(CmdError(format!(
+            "the running utter is {}; run this again when `utter status` shows it idle",
+            if health["busy"] == true {
+                "busy"
+            } else {
+                state.as_str()
+            }
+        )));
+    }
+    Ok(())
+}
+
 /// `utter doctor --engine`: loads the chosen model here, in the foreground, and
 /// transcribes the built-in 10-second clip, so the engine's own messages show. Refused
 /// while the running utter has its model loaded, or memory pressure is critical: two
@@ -539,22 +648,15 @@ pub fn engine_check(
     clip: &utter_daemon::selftest::Clip,
     io: &mut Out<'_>,
 ) -> Result<(), CmdError> {
-    let health = crate::client::Client::with_token(d.home.socket(), None)
-        .get("/v1/health", crate::client::QUICK)
-        .map(|r| r.body)
-        .unwrap_or_default();
-    if health["models"][0]["loaded"] == true {
-        return Err(CmdError(
-            "the running utter has its model loaded, and two at once may not fit in memory; `utter cancel` unloads it (it loads again on the next request), then run this again".into(),
-        ));
-    }
+    let config = utter_core::config::load_config(&d.home.config_file())
+        .map_err(|e| CmdError(format!("the settings file has a problem: {}", e.detail())))?;
+    let never_unloads = config.idle_unload_minutes == 0;
+    daemon_leaves_room(d.home, never_unloads)?;
     if d.pressure == "critical" {
         return Err(CmdError(
             "macOS memory pressure is critical; close some apps, then run this again".into(),
         ));
     }
-    let config = utter_core::config::load_config(&d.home.config_file())
-        .map_err(|e| CmdError(format!("the settings file has a problem: {}", e.detail())))?;
     let id = config
         .model
         .ok_or_else(|| CmdError("no model chosen; see `utter models list`".into()))?;
@@ -593,6 +695,11 @@ pub fn engine_check(
             ))
         })?;
     let loaded = started.elapsed();
+    // utter may have started loading its own model meanwhile: do not keep two.
+    if let Err(e) = daemon_leaves_room(d.home, never_unloads) {
+        engine.unload();
+        return Err(e);
+    }
     let started = std::time::Instant::now();
     let result = engine.transcribe(
         &audio.samples,
@@ -919,6 +1026,7 @@ mod tests {
     struct FakeEngine {
         says: &'static str,
         loaded: bool,
+        ever_loaded: bool,
     }
 
     impl utter_engine::Engine for FakeEngine {
@@ -928,6 +1036,7 @@ mod tests {
         ) -> Result<utter_core::types::EngineInfo, utter_engine::EngineError> {
             assert!(spec.model_check.is_some(), "loads only the checked file");
             self.loaded = true;
+            self.ever_loaded = true;
             Ok(utter_core::types::EngineInfo {
                 model_id: spec.model_id.clone(),
                 languages: vec!["en".into()],
@@ -975,10 +1084,15 @@ mod tests {
         }
     }
 
-    fn run_engine(d: &Doctor<'_>, says: &'static str) -> (String, Result<(), CmdError>, bool) {
+    /// Output, result, whether the engine was ever loaded, and whether it still is.
+    fn run_engine(
+        d: &Doctor<'_>,
+        says: &'static str,
+    ) -> (String, Result<(), CmdError>, bool, bool) {
         let mut engine = FakeEngine {
             says,
             loaded: false,
+            ever_loaded: false,
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let r = engine_check(
@@ -990,7 +1104,12 @@ mod tests {
                 err: &mut err,
             },
         );
-        (String::from_utf8(out).expect("utf8"), r, engine.loaded)
+        (
+            String::from_utf8(out).expect("utf8"),
+            r,
+            engine.ever_loaded,
+            engine.loaded,
+        )
     }
 
     #[test]
@@ -999,14 +1118,14 @@ mod tests {
         let list = test_list();
         set_up(&home, &list);
         let d = doctor_for(&home, &list);
-        let (out, r, still_loaded) = run_engine(&d, "The quick brown fox.");
+        let (out, r, _, still_loaded) = run_engine(&d, "The quick brown fox.");
         r.expect("works");
         assert!(
             out.contains("The engine works") && out.contains("0% of words wrong"),
             "{out}"
         );
         assert!(!still_loaded, "the model is unloaded after");
-        let (_, r, _) = run_engine(&d, "something else entirely");
+        let (_, r, _, _) = run_engine(&d, "something else entirely");
         assert!(r.is_err_and(|e| e.0.contains("words wrong")));
     }
 
@@ -1022,13 +1141,136 @@ mod tests {
             )
         });
         std::fs::rename(&utter.socket, home.socket()).expect("socket");
-        let (_, r, loaded) = run_engine(&doctor_for(&home, &list), "x");
+        let (_, r, loaded, _) = run_engine(&doctor_for(&home, &list), "x");
         assert!(r.is_err_and(|e| e.0.contains("utter cancel")));
         assert!(!loaded, "nothing loaded");
         std::fs::remove_file(home.socket()).expect("gone");
         let mut d = doctor_for(&home, &list);
         d.pressure = "critical";
-        let (_, r, _) = run_engine(&d, "x");
+        let (_, r, _, _) = run_engine(&d, "x");
         assert!(r.is_err_and(|e| e.0.contains("critical")));
+    }
+
+    #[test]
+    fn an_unsafe_home_is_reported_and_nothing_is_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, home) = home();
+        let list = test_list();
+        set_up(&home, &list);
+        let tmp = home.clients_dir().join(".app.tmp-0123456789ab");
+        std::fs::write(&tmp, "x").expect("leftover");
+        std::fs::set_permissions(home.root(), std::fs::Permissions::from_mode(0o755))
+            .expect("open");
+        let mut d = doctor_for(&home, &list);
+        d.fix = true;
+        let f = check(&d, &mut std::io::sink());
+        assert_eq!(level(&f, "folder"), Level::Problem, "{f:?}");
+        assert!(tmp.exists(), "--fix does nothing in an unsafe home");
+        assert!(f.len() > 3, "the other checks still run: {f:?}");
+    }
+
+    #[test]
+    fn a_damaged_token_file_is_a_problem() {
+        let (_d, home) = home();
+        let list = test_list();
+        set_up(&home, &list);
+        std::fs::write(home.clients_dir().join("cli.token"), "x").expect("damage");
+        let f = check(&doctor_for(&home, &list), &mut std::io::sink());
+        let t = f.iter().find(|f| f.check == "token").expect("token");
+        assert_eq!(t.level, Level::Problem, "{t:?}");
+        assert_eq!(t.fix.as_deref(), Some("utter clients rotate cli"));
+    }
+
+    #[test]
+    fn broken_settings_say_utter_stops_transcribing() {
+        let (_d, home) = home();
+        let list = test_list();
+        set_up(&home, &list);
+        std::fs::write(home.config_file(), "keep_recordings = 99\n").expect("bad");
+        let f = check(&doctor_for(&home, &list), &mut std::io::sink());
+        let s = f.iter().find(|f| f.check == "settings").expect("settings");
+        assert!(
+            s.fix
+                .as_deref()
+                .is_some_and(|x| x.contains("refuses transcriptions")),
+            "{s:?}"
+        );
+    }
+
+    #[test]
+    fn an_answering_utter_in_error_or_another_build_is_explained_safely() {
+        let (_d, home) = home();
+        let list = test_list();
+        set_up(&home, &list);
+        let utter = crate::client::tests::fake_utter(|_| {
+            crate::client::tests::json_reply(
+                200,
+                &serde_json::json!({"state": "error", "detail": "bad\u{1b}[2J thing", "version": "0.0.1", "build": "x"}),
+            )
+        });
+        std::fs::rename(&utter.socket, home.socket()).expect("socket");
+        let mut d = doctor_for(&home, &list);
+        d.service = ServiceView::NotForThisHome;
+        let f = check(&d, &mut std::io::sink());
+        let r = f.iter().find(|f| f.check == "running").expect("running");
+        assert_eq!(r.level, Level::Problem);
+        assert!(
+            r.detail.contains("bad") && !r.detail.contains('\u{1b}'),
+            "{r:?}"
+        );
+        let b = f.iter().find(|f| f.check == "build").expect("build");
+        assert!(
+            b.fix.as_deref().is_some_and(|x| !x.contains("restart")),
+            "dev home: {b:?}"
+        );
+    }
+
+    #[test]
+    fn the_last_stderr_line_is_read_from_the_end_of_a_big_file() {
+        let (_d, home) = home();
+        let list = test_list();
+        set_up(&home, &list);
+        let mut big = "x".repeat(2 << 20);
+        big.push_str("\npanicked at the end\n");
+        std::fs::write(home.logs_dir().join("stderr.log"), big).expect("stderr");
+        let f = check(&doctor_for(&home, &list), &mut std::io::sink());
+        let e = f.iter().find(|f| f.check == "stderr").expect("stderr");
+        assert!(e.detail.contains("panicked at the end"), "{e:?}");
+    }
+
+    #[test]
+    fn engine_check_refuses_while_utter_loads_or_cannot_be_asked() {
+        let (_d, home) = home();
+        let list = test_list();
+        set_up(&home, &list);
+        for body in [
+            serde_json::json!({"state": "loading", "models": [{"id": "m-small", "loaded": false}]}),
+            serde_json::json!({"state": "starting"}),
+            serde_json::json!({"state": "ready", "busy": true, "models": [{"id": "m-small", "loaded": false}]}),
+        ] {
+            let utter = crate::client::tests::fake_utter(move |_| {
+                crate::client::tests::json_reply(200, &body)
+            });
+            std::fs::rename(&utter.socket, home.socket()).expect("socket");
+            let (_, r, loaded, _) = run_engine(&doctor_for(&home, &list), "the quick brown fox");
+            assert!(r.is_err(), "refused");
+            assert!(!loaded, "never loaded");
+            std::fs::remove_file(home.socket()).expect("gone");
+        }
+        // Never unloads by itself: `utter stop` is the advice.
+        std::fs::write(
+            home.config_file(),
+            "model = \"m-small\"\nidle_unload_minutes = 0\n",
+        )
+        .expect("cfg");
+        let utter = crate::client::tests::fake_utter(|_| {
+            crate::client::tests::json_reply(
+                200,
+                &serde_json::json!({"state": "ready", "models": [{"id": "m-small", "loaded": true}]}),
+            )
+        });
+        std::fs::rename(&utter.socket, home.socket()).expect("socket");
+        let (_, r, _, _) = run_engine(&doctor_for(&home, &list), "x");
+        assert!(r.is_err_and(|e| e.0.contains("utter stop")));
     }
 }

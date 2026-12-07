@@ -73,7 +73,7 @@ fn compatible(ctx: &Ctx<'_>, e: &Entry) -> Result<(), CmdError> {
 }
 
 /// Megabytes as Finder shows them (1,000,000 bytes, rounded).
-fn mb(bytes: u64) -> u64 {
+pub(crate) fn mb(bytes: u64) -> u64 {
     bytes.saturating_add(500_000) / 1_000_000
 }
 

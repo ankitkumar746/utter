@@ -32,7 +32,13 @@ test-model: model-memory-free
 # Refuses while the running utter has its model loaded: two at once may not fit in 8 GB.
 model-memory-free:
     #!/bin/sh
-    if curl -s --max-time 2 --unix-socket "${UTTER_HOME:-$HOME/.utter}/utter.sock" http://utter/v1/health 2>/dev/null | grep -q '"loaded":true'; then
+    health=$(curl -s --max-time 2 --unix-socket "${UTTER_HOME:-$HOME/.utter}/utter.sock" http://utter/v1/health 2>/dev/null)
+    code=$?
+    if [ "$code" = 28 ]; then
+        echo "utter did not answer within 2 s, so it may be loading its model; try again shortly" >&2
+        exit 1
+    fi
+    if printf '%s' "$health" | grep -q '"loaded":true'; then
         echo "utter has its model loaded; run \`utter cancel\` (it unloads it), then try again" >&2
         exit 1
     fi

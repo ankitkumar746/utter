@@ -28,7 +28,7 @@ fn current(home: &UtterHome) -> Result<Config, CmdError> {
         .map_err(|e| CmdError(format!("{}: {e}", path.display())))?;
     config::parse_config(&text).map_err(|e| {
         CmdError(format!(
-            "{}; fix {} by hand (utter keeps its last good settings meanwhile)",
+            "{}; fix {} by hand (until then utter refuses transcriptions)",
             e.detail(),
             path.display()
         ))

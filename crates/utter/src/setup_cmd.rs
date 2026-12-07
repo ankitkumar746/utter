@@ -57,10 +57,18 @@ pub fn setup(ctx: &mut Ctx<'_>, yes: bool, mac: &Mac, start: Start<'_>) -> Resul
     )?;
     let store = utter_core::clients::ClientStore::new(ctx.home);
     let cli: utter_core::clients::ClientName = "cli".parse().map_err(|_| CmdError("cli".into()))?;
-    if ctx.home.clients_dir().join("cli.token").exists() {
+    if store.read(&cli).is_some() {
         writeln!(
             ctx.out,
             "Client token for the utter command: already there."
+        )?;
+    } else if ctx.home.clients_dir().join("cli.token").exists() {
+        store
+            .rotate(&cli)
+            .map_err(|e| CmdError(format!("cannot replace the utter command's token: {e}")))?;
+        writeln!(
+            ctx.out,
+            "Client token for the utter command: replaced (the old file was damaged or not private)."
         )?;
     } else {
         store
@@ -79,59 +87,8 @@ pub fn setup(ctx: &mut Ctx<'_>, yes: bool, mac: &Mac, start: Start<'_>) -> Resul
         })?
         .model
         .map(|m| m.as_str().to_owned());
-    let default = ctx
-        .list
-        .iter()
-        .find(|e| e.kind == Kind::Speech)
-        .ok_or_else(|| CmdError("this utter lists no speech model".into()))?;
-    let entry = match &chosen {
-        Some(id) => ctx
-            .list
-            .iter()
-            .find(|e| e.id == id.as_str())
-            .unwrap_or(default),
-        None => default,
-    };
-    let id = entry.id;
     let mut left: Vec<String> = Vec::new();
-    let ready = |ctx: &Ctx<'_>| utter_core::download::is_verified(ctx.home, entry);
-    if ready(ctx) {
-        writeln!(ctx.out, "Model {id}: already downloaded and checked.")?;
-    } else {
-        let accepted = utter_core::licences::load(&utter_core::licences::path(ctx.home));
-        let licence_ok = ctx
-            .list
-            .iter()
-            .filter(|e| e.id == id || e.kind == Kind::SilenceDetector)
-            .all(|e| accepted.has(e.id));
-        if !licence_ok && !ctx.interactive {
-            writeln!(
-                ctx.out,
-                "Model {id}: not downloaded. Its licence must be accepted by you, at a terminal: run `utter models download {id}`, then `utter setup` again."
-            )?;
-            left.push(format!("utter models download {id}"));
-        } else if ask(
-            ctx,
-            &format!("Download {id} ({} MB)?", entry.size.div_ceil(1 << 20)),
-            yes,
-        )? {
-            crate::models_cmd::download(ctx, Some(id), false)?;
-        } else {
-            writeln!(ctx.out, "Skipped. Later: utter models download {id}")?;
-            left.push(format!("utter models download {id}"));
-        }
-    }
-
-    if chosen.is_some() {
-        writeln!(ctx.out, "Model in use: {id}.")?;
-    } else if ready(ctx) {
-        if ask(ctx, &format!("Use {id} for transcription?"), yes)? {
-            crate::models_cmd::use_model(ctx, id)?;
-        } else {
-            writeln!(ctx.out, "Skipped. Later: utter models use {id}")?;
-            left.push(format!("utter models use {id}"));
-        }
-    }
+    model_steps(ctx, yes, chosen.as_deref(), &mut left)?;
 
     match start {
         None => writeln!(
@@ -165,6 +122,81 @@ pub fn setup(ctx: &mut Ctx<'_>, yes: bool, mac: &Mac, start: Start<'_>) -> Resul
     Ok(())
 }
 
+/// The model steps: download (or adopt) the chosen model, or the default one, then make
+/// it the active model. What is not done goes to `left`.
+fn model_steps(
+    ctx: &mut Ctx<'_>,
+    yes: bool,
+    chosen: Option<&str>,
+    left: &mut Vec<String>,
+) -> Result<(), CmdError> {
+    let default = ctx
+        .list
+        .iter()
+        .find(|e| e.kind == Kind::Speech)
+        .ok_or_else(|| CmdError("this utter lists no speech model".into()))?;
+    let entry = match chosen {
+        None => default,
+        Some(id) => match ctx.list.iter().find(|e| e.id == id) {
+            Some(e) => e,
+            None => {
+                writeln!(
+                    ctx.out,
+                    "Model in use: {}, which this utter does not know; see `utter models list`.",
+                    crate::cmd::printable(id)
+                )?;
+                left.push("utter models list".into());
+                return Ok(());
+            }
+        },
+    };
+    let id = entry.id;
+    let ready = |ctx: &Ctx<'_>| utter_core::download::is_verified(ctx.home, entry);
+    if ready(ctx) {
+        writeln!(ctx.out, "Model {id}: already downloaded and checked.")?;
+    } else {
+        let accepted = utter_core::licences::load(&utter_core::licences::path(ctx.home));
+        let licence_ok = ctx
+            .list
+            .iter()
+            .filter(|e| e.id == id || e.kind == Kind::SilenceDetector)
+            .all(|e| accepted.has(e.id));
+        if !licence_ok && !ctx.interactive {
+            writeln!(
+                ctx.out,
+                "Model {id}: not downloaded. Its licence must be accepted by you, at a terminal: run `utter models download {id}`, then `utter setup` again."
+            )?;
+        } else if ask(
+            ctx,
+            &format!("Download {id} ({} MB)?", crate::models_cmd::mb(entry.size)),
+            yes,
+        )? {
+            // The licence is asked here, at the terminal, whatever `--yes` says (m12).
+            if let Err(e) = crate::models_cmd::download(ctx, Some(id), false) {
+                writeln!(ctx.out, "Model {id}: not downloaded ({}).", e.0)?;
+            }
+        } else {
+            writeln!(ctx.out, "Skipped.")?;
+        }
+        if !ready(ctx) {
+            left.push(format!("utter models download {id}"));
+        }
+    }
+    if chosen.is_some() {
+        writeln!(ctx.out, "Model in use: {id}.")?;
+    } else if ready(ctx) {
+        if ask(ctx, &format!("Use {id} for transcription?"), yes)? {
+            crate::models_cmd::use_model(ctx, id)?;
+        } else {
+            writeln!(ctx.out, "Skipped.")?;
+            left.push(format!("utter models use {id}"));
+        }
+    } else {
+        left.push(format!("utter models use {id}"));
+    }
+    Ok(())
+}
+
 /// Asks a yes-or-no question whose answer defaults to yes; `--yes` answers it.
 fn ask(ctx: &mut Ctx<'_>, question: &str, yes: bool) -> Result<bool, CmdError> {
     if yes {
@@ -174,7 +206,11 @@ fn ask(ctx: &mut Ctx<'_>, question: &str, yes: bool) -> Result<bool, CmdError> {
     write!(ctx.err, "{question} [Y/n] ")?;
     ctx.err.flush()?;
     let mut answer = String::new();
-    ctx.input.read_line(&mut answer)?;
+    // End of input (Ctrl-D) is no: only an empty line takes the default.
+    if ctx.input.read_line(&mut answer)? == 0 {
+        writeln!(ctx.err)?;
+        return Ok(false);
+    }
     Ok(matches!(answer.trim(), "" | "y" | "Y" | "yes" | "Yes"))
 }
 
@@ -288,8 +324,9 @@ mod tests {
         assert!(r.out.contains("utter models download m-small"), "{}", r.out);
         assert!(r.out.contains("utter start"), "{}", r.out);
         assert!(
-            r.out
-                .contains("Still to do: utter models download m-small; utter start"),
+            r.out.contains(
+                "Still to do: utter models download m-small; utter models use m-small; utter start"
+            ),
             "{}",
             r.out
         );
@@ -352,5 +389,59 @@ mod tests {
         r.result.expect("setup");
         assert_eq!(chosen(&home).as_deref(), Some("m-other"), "not replaced");
         assert!(r.out.contains("m-other"), "{}", r.out);
+    }
+
+    #[test]
+    fn yes_at_a_terminal_still_asks_for_the_licence_and_a_no_is_respected() {
+        let (_d, home) = home();
+        // --yes answers the steps; the licence question gets "n".
+        let r = run(&home, "n\n", true, true, MAC, true);
+        r.result.expect("setup goes on");
+        assert!(r.err.contains("[y/N]"), "the licence is asked: {}", r.err);
+        assert!(!home.models_dir().join("m-small.gguf").exists());
+        assert!(!utter_core::licences::load(&utter_core::licences::path(&home)).has("m-small"));
+        assert_eq!(r.started, 1, "later steps still offered");
+        assert!(
+            r.out
+                .contains("Still to do: utter models download m-small; utter models use m-small"),
+            "{}",
+            r.out
+        );
+    }
+
+    #[test]
+    fn end_of_input_is_no() {
+        let (_d, home) = home();
+        let r = run(&home, "", true, false, MAC, true);
+        r.result.expect("setup");
+        assert_eq!(r.started, 0, "Ctrl-D does not install the login service");
+    }
+
+    #[test]
+    fn a_damaged_cli_token_is_replaced() {
+        let (_d, home) = home();
+        home.ensure().expect("home");
+        std::fs::write(home.clients_dir().join("cli.token"), "x").expect("damage");
+        let r = run(&home, "n\nn\n", true, false, MAC, true);
+        r.result.expect("setup");
+        assert!(r.out.contains("replaced"), "{}", r.out);
+        utter_core::clients::ClientStore::new(&home)
+            .read(&"cli".parse().expect("name"))
+            .expect("a working token");
+    }
+
+    #[test]
+    fn a_chosen_model_this_utter_does_not_know_is_not_hidden() {
+        let (_d, home) = home();
+        home.ensure().expect("home");
+        std::fs::write(home.config_file(), "model = \"gone\"\n").expect("cfg");
+        let r = run(&home, "n\n", true, false, MAC, true);
+        r.result.expect("setup");
+        assert!(
+            r.out.contains("gone") && r.out.contains("utter models list"),
+            "{}",
+            r.out
+        );
+        assert!(!r.out.contains("Model in use: m-small"), "{}", r.out);
     }
 }

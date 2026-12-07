@@ -64,7 +64,7 @@ enum Cmd {
         fix: bool,
         /// Also load the model here and transcribe a built-in clip, showing the
         /// engine's own messages (refused while utter has its model loaded).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "json")]
         engine: bool,
     },
     /// Shows whether utter is running, its state, model, memory and speed.
@@ -273,7 +273,8 @@ fn main() -> ExitCode {
             ClientsCmd::Rotate { name } => clients_cmd::rotate(home, &name, io),
         }),
         Some(Cmd::Setup { yes }) => run_setup(yes),
-        Some(Cmd::Doctor { json, fix, engine }) => run(|home, io| {
+        // Doctor reports an unsafe home as a finding rather than refusing to look.
+        Some(Cmd::Doctor { json, fix, engine }) => run_unchecked(|home, io| {
             let service = match service::require_default_home(home) {
                 Err(_) => service::ServiceView::NotForThisHome,
                 Ok(()) => {
@@ -290,10 +291,14 @@ fn main() -> ExitCode {
                 pressure: utter_daemon::memory::pressure().as_str(),
                 fix,
             };
-            let checked = doctor_cmd::doctor(&d, io, json);
+            let findings = doctor_cmd::check(&d, io.err);
+            let checked = doctor_cmd::report(&findings, io, json);
             if engine {
-                if !json {
-                    writeln!(io.out)?;
+                writeln!(io.out)?;
+                if !doctor_cmd::model_ok(&findings) {
+                    return Err(cmd::CmdError(
+                        "--engine skipped: the model check above did not pass".into(),
+                    ));
                 }
                 let mut real = utter_engine::transcribe_cpp::TranscribeCpp::new();
                 doctor_cmd::engine_check(&d, &mut real, &self_test_clips().short, io)?;
@@ -334,6 +339,25 @@ fn home() -> Result<utter_core::paths::UtterHome, cmd::CmdError> {
         home.check()?;
     }
     Ok(home)
+}
+
+/// Like [`run`], for a home that may be unsafe (`utter doctor` reports it).
+fn run_unchecked(
+    f: impl FnOnce(&utter_core::paths::UtterHome, &mut cmd::Out<'_>) -> Result<(), cmd::CmdError>,
+) -> ExitCode {
+    let result = utter_core::paths::UtterHome::resolve()
+        .map_err(cmd::CmdError::from)
+        .and_then(|home| {
+            let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
+            f(
+                &home,
+                &mut cmd::Out {
+                    out: &mut out,
+                    err: &mut err,
+                },
+            )
+        });
+    finish(result)
 }
 
 /// Runs a command with the home, stdout and stderr; prints its error and sets the exit

@@ -44,7 +44,8 @@ token for the `utter` command itself, offers the default model's download (you a
 its licence there; a correct file already in `~/.utter/models` is used without
 downloading), makes it the active model, and starts utter as a login service. macOS then
 shows a one-time "Background Activity" notice for utter: that is the login service.
-`--yes` answers every step except the licence, which only you can accept, at a terminal.
+`utter setup --yes` answers every step except the licence: setup asks for that at a
+terminal, and without one tells you to run `utter models download <model>`.
 
 To update: `git pull`, `just install`, then `utter restart`. To remove utter:
 `utter service uninstall`, delete `~/.cargo/bin/utter`, and delete `~/.utter` (models,
@@ -91,8 +92,8 @@ utter config set keep_recordings 5
 ```
 
 Settings live in `~/.utter/config.toml`; you can also edit it by hand. The running utter
-applies changes within 2 seconds; a file with a mistake is ignored (utter keeps its last
-good settings and `utter status` says what is wrong).
+applies changes within 2 seconds. While the file has a mistake, utter refuses
+transcriptions and `utter status` says what is wrong.
 
 | Setting | Default | What it does |
 |---|---|---|
