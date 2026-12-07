@@ -5,3 +5,9 @@
 .DS_Store
 /spikes/**/target/
 /.superpowers/
+*.m4a
+*.aiff
+*.aif
+*.caf
+*.mp3
+*.flac

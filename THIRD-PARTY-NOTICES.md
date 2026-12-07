@@ -17,6 +17,29 @@ into the `utter` program for its self-test:
 - Changes: utterances joined (with 0.3 s of silence between them) into one clip;
   transcripts kept as published.
 
+## LibriSpeech (golden test clips)
+
+`tests/golden/public/` holds 27 clips from the LibriSpeech ASR corpus, test-clean
+part, used only by the golden accuracy test (not built into the program):
+
+- one clip per utterance, named by its utterance ID: 1089-134686-0004,
+  1188-133604-0016, 121-127105-0000, 1221-135766-0001, 1284-1181-0007,
+  1320-122612-0004, 1580-141083-0001, 1995-1836-0004, 2094-142345-0029,
+  2300-131720-0034, 237-126133-0011, 260-123288-0026, 2830-3980-0075, 2961-961-0013,
+  3570-5694-0014, 3575-170457-0046, 3729-6852-0011, 4077-13751-0003, 4446-2271-0017,
+  4507-16021-0044, 4992-41806-0010, 5105-28241-0015, 5639-40744-0033, 61-70968-0011,
+  6930-75918-0014, 672-122797-0021;
+- `4992-23283-long.wav`: utterances 4992-23283-0000 to -0017, in that order.
+
+- Source: LibriSpeech ASR corpus by Vassil Panayotov, Guoguo Chen, Daniel Povey and
+  Sanjeev Khudanpur, <https://www.openslr.org/12>, read from LibriVox public-domain
+  audiobooks.
+- Licence: Creative Commons Attribution 4.0 International (CC BY 4.0),
+  <https://creativecommons.org/licenses/by/4.0/>.
+- Changes: converted from FLAC to 16-bit WAV (same 16 kHz rate); the long clip joins its
+  utterances with 0.3 s of silence; transcripts kept as published (in
+  `tests/golden/public/clips.toml`).
+
 ## Silero VAD (not shipped; downloaded by the user)
 
 The silence detector `ggml-silero-v6.2.0.bin` is not part of this repository. It is the
