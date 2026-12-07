@@ -4,23 +4,25 @@ These are the clips you record of your own voice. utter's golden test compares w
 writes with the **Text** of each clip.
 
 The recordings stay on your Mac in `~/Library/Application Support/utter/golden/`. They
-never go into this repo.
+never go into this repo, and the test never prints their text.
 
 ## How to record
 
-1. Record each clip in Voice Memos or QuickTime Player (File → New Audio Recording),
-   with the microphone you normally use.
-2. Read the **Text** as written, following the **How** note. Small slips are fine: if
-   you say something different, edit the text afterwards (see below).
+1. Open QuickTime Player and choose File → New Audio Recording. Use the microphone you
+   normally use. (QuickTime saves only to your Mac; Voice Memos may copy recordings to
+   iCloud.)
+2. Read the **Text** as written, following the **How** note, then stop and save the
+   recording (File → Save). Small slips are fine: see step 4.
 3. Add the recording:
 
    ```
    just golden-add <name> <file>
    ```
 
-   For example: `just golden-add numbers-phone ~/Downloads/New\ Recording.m4a`. It
-   converts the audio, checks the recording's length and level, and saves it with the
-   clip's text. You can delete the original file afterwards.
+   For example: `just golden-add numbers-phone ~/Desktop/numbers-phone.m4a`. It
+   converts the audio, checks the recording's length and level, and saves its own copy
+   with the clip's text. Then delete the original file (move it to the Bin and empty
+   it), so only the private copy is left.
 4. If you said something different from the Text, correct `<name>.txt` in the folder
    above so that it holds exactly what you said.
 
@@ -52,11 +54,11 @@ Text: Scale the deployment from three replicas to twelve, and keep the memory li
 
 ### path-slash
 How: say "slash" and "dot" as words.
-Text: Open slash etc slash hosts and add a line for the proxmox node.
+Text: Open slash etc slash hosts and add a line for the new server.
 
 ### path-home
 How: say "tilde", "slash" and "dot" as words.
-Text: The settings file is tilde slash dot utter slash config dot toml.
+Text: The settings file is tilde slash dot config slash app dot toml.
 
 ### comma-words
 How: say "comma" and "full stop" as words.
@@ -65,7 +67,7 @@ Note: the measure of spoken punctuation.
 
 ### k8s-mesh
 How: say k8s the way you normally do ("k eight s" or "kates").
-Text: Our k8s cluster uses istio for the service mesh and argocd for deployments.
+Text: A k8s cluster can use istio for the service mesh and argocd for deployments.
 Hints: k8s, istio, argocd
 
 ### k8s-kubectl
@@ -78,20 +80,19 @@ How: as written.
 Text: Bump the helm chart to the next version, sync it with argocd, and watch the istio sidecar come up.
 Hints: helm, argocd, istio
 
-### homelab
+### servers
 How: as written.
-Text: SSH into the proxmox host, check the ZFS pool, and restart the nginx container.
-Hints: SSH, proxmox, ZFS, nginx
+Text: SSH into the server, check the disk pool, and restart the web container.
+Hints: SSH
 
 ### acronyms
 How: say each acronym as letters.
 Text: The API returns JSON over HTTPS, the CLI reads YAML, and the VM gets its address from DHCP.
 Hints: API, JSON, HTTPS, CLI, YAML, VM, DHCP
 
-### observability
+### monitoring
 How: as written.
-Text: Grafana shows the dashboards, Prometheus scrapes the metrics, and Loki keeps the logs.
-Hints: Grafana, Prometheus, Loki
+Text: One tool shows the dashboards, another collects the metrics, and a third keeps the logs.
 
 ### fast
 How: as fast as you can while staying clear.
@@ -111,7 +112,7 @@ Text: Music is playing while I speak, and utter should write down only what I sa
 
 ### long-read
 How: read the whole passage at your normal pace, with normal pauses. About two minutes.
-Text: I want to describe how my week went, so that I have a record of it. On Monday I spent most of the morning on the homelab. The proxmox host had been slow for days, and it turned out that one disk in the ZFS pool was failing. I ordered a replacement and moved the important containers to the other node. In the afternoon I worked on the k8s cluster. The argocd sync kept failing because a secret had expired, so I rotated it, and after that everything came back. On Tuesday I had three meetings, which left little time for real work. The second one was useful: we agreed to move the logging stack to Loki and to keep Prometheus for metrics. On Wednesday I wrote documentation, which nobody enjoys, but it saves time later. On Thursday I finally fixed the backup script. It had been copying the same folder twice and filling the disk. Friday was quiet. I read about speech recognition, and about how models are measured by the share of words they get wrong. That is, in fact, what this recording is for.
+Text: This is a longer reading, so that the test has one clip that runs for a couple of minutes. It describes an ordinary week of work on computers. On Monday most of the morning went on a slow server. It had been slow for days, and in the end one of its disks turned out to be failing. A replacement was ordered, and the important services were moved to another machine. In the afternoon the work moved to the k8s cluster. The argocd sync kept failing because a secret had expired, so the secret was replaced, and after that everything came back. On Tuesday there were three meetings, which left little time for real work. The second one was useful: it settled where the logs should go and how long to keep them. On Wednesday the day went on documentation, which nobody enjoys, but it saves time later. On Thursday a backup script was finally fixed. It had been copying the same folder twice and filling the disk. Friday was quiet. It was a good day to read about speech recognition, and about how models are measured by the share of words they get wrong. That is, in fact, what this recording is for.
 
 ### silence
 How: record ten seconds of your room without speaking.
