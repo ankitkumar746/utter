@@ -6,7 +6,7 @@ default:
     @just --list
 
 # Everything that must pass before a push.
-check: fmt-check lint test deny test-model
+check: fmt-check lint test deny test-model golden
 
 # Formatting, without changing files.
 fmt-check:
@@ -28,6 +28,20 @@ test:
 test-model: model-memory-free
     cargo test -p utter-engine --features real-engine --test real -- --ignored --test-threads=1
     cargo test -p utter --test real_daemon -- --ignored --nocapture --test-threads=1
+
+# Golden accuracy run: every public clip and your recordings, scored against the
+# baselines. `--compare` adds the smaller model and hints on. See docs/development.md.
+golden *args: model-memory-free
+    cargo build -q -p utter --bin utter
+    cargo run -q -p utter --example golden -- {{args}}
+
+# Golden run that saves its results as the new baselines (look at them first).
+golden-accept: (golden "--accept")
+
+# Add one of your recordings to the private golden folder.
+[positional-arguments]
+golden-add name recording *rest:
+    cargo run -q -p utter --example golden -- add "$@"
 
 # Refuses while the running utter has its model loaded: two at once may not fit in 8 GB.
 model-memory-free:

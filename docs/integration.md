@@ -10,12 +10,15 @@ means, without a new version (`/v2`).
 ## Connecting
 
 - **Socket:** `~/.utter/utter.sock` (or `$UTTER_HOME/utter.sock`). Plain HTTP/1.1 over a
-  unix domain socket. There is no TCP port.
+  unix domain socket. There is no TCP port. macOS limits a socket path to 103 bytes, so a
+  very long `UTTER_HOME` cannot be used.
 - **Who can connect:** only processes running as the same macOS user as utter. Other
   users' connections are closed without a reply.
 - **Token:** every request except health needs `Authorization: Bearer <token>`. Each app
-  has its own token, in `~/.utter/clients/<name>.token`. Your app reads its token from that
-  file and sends it as is (64 hex characters).
+  has its own token, in `~/.utter/clients/<name>.token` (or
+  `$UTTER_HOME/clients/<name>.token`). Your app reads its token from that file, removes
+  any whitespace around it (a file made by hand may end in a newline), and sends the 64
+  hex characters.
 
 The user creates your app's token with:
 
@@ -31,9 +34,16 @@ characters, owned by the user, mode 0600, for example
 `(umask 077; openssl rand -hex 32 > ~/.utter/clients/myapp.token)`. Deleting the file
 revokes the token.
 
+If the token file does not exist, utter is not set up for your app yet: tell the user to
+run `utter clients add <your app's name>` (or `utter setup`, which makes the `cli` token
+for the `utter` command itself).
+
 The token identifies your app and lets the user revoke it. It does not protect against
 other software already running as the same user, since that software could read the file
 too.
+
+**Sandboxed apps** (Mac App Store, App Sandbox) cannot reach `~/.utter` at all: neither
+the socket nor the token file. utter works with apps that are not sandboxed.
 
 ## Checking whether utter is available
 
@@ -51,8 +61,16 @@ curl --unix-socket ~/.utter/utter.sock http://utter/v1/health
 - No token is needed, so your app can show utter's status before it is set up.
 - Health always answers within 100 ms, even while a model loads or a job runs. Use it
   for an online/offline indicator.
-- Treat anything other than `"state": "ready"`, or `"v1"` missing from `api`, as offline.
-  `state` is one of `starting`, `loading`, `ready`, `error`.
+- `state` is one of `starting`, `loading`, `ready`, `error`. Treat anything other than
+  `ready`, or `"v1"` missing from `api`, as offline: don't send work. How you word it
+  for the user is up to you; for example `starting` and `loading` as "getting ready" (a
+  first start or a model test takes about half a minute) and `error` with its `detail`.
+- A **failed check** is when the socket file is missing, the connection is
+  refused or closed without an answer, no answer came within 1 second, or the answer was
+  not a 200 with JSON. Show utter as offline for that reason only after **two
+  failed checks in a row**, so a restart (`utter restart` takes a few seconds) does not
+  flicker. Checking every 5 seconds while your app's utter indicator is visible is
+  plenty; health costs utter almost nothing.
 - In `error`, health also has `detail`: a short sentence for a person ("no model
   chosen; see `utter models list`, then ..."). Show it; don't parse it.
 - `busy: true` means a request now would get 429.
@@ -77,10 +95,44 @@ curl --unix-socket ~/.utter/utter.sock \
 
 (The header is read from a file so the token does not appear in the process list.)
 
+Without curl, this is the whole request on the socket. Send a `Content-Length` (a
+chunked body is accepted too, but then an early refusal cannot wait for your upload):
+
+```text
+POST /v1/transcribe HTTP/1.1
+Host: utter
+Authorization: Bearer 3f9c...(64 hex characters)
+Content-Type: multipart/form-data; boundary=XyZ
+Content-Length: 213470
+
+--XyZ
+Content-Disposition: form-data; name="audio"; filename="clip.wav"
+Content-Type: audio/wav
+
+<the WAV file's bytes>
+--XyZ
+Content-Disposition: form-data; name="options"
+Content-Type: application/json
+
+{"lang": "en"}
+--XyZ--
+```
+
+Lines end in `\r\n`. utter answers with a `Content-Length` and closes the connection.
+
+**Timeouts on your side.** A transcription answers in about a tenth of the recording's
+length on an Apple-silicon Mac, plus up to a second (or a few) if the model has to load.
+utter limits jobs itself and answers 504 when one runs too long (`GET /v1/status` shows
+the limit for a 1-minute clip), so give your read a generous timeout, such as 4 minutes
+(a model load may take up to a minute, and a 5-minute clip's limit on a slow Mac up to
+about 3), and let the user cancel instead.
+
 The body is `multipart/form-data` with:
 
 - part **`audio`** (required): WAV, PCM signed 16-bit little-endian, 16 kHz, mono. At
-  most 5 minutes and 10 MB (10,485,760 bytes).
+  most 5 minutes and 10 MB (10,485,760 bytes) for the audio part itself; the whole body
+  may be up to 256 KiB more, for the options and multipart framing. Read the limits from
+  health's `limits` (`max_audio_ms`, `max_bytes`) rather than hard-coding them.
 - part **`options`** (optional): JSON, at most 64 KiB.
   - `lang`: a language code such as `"en"` or `"pt-BR"`. Leave it out to let the model
     decide.
@@ -122,7 +174,12 @@ A success is 200:
 Silence and noise give empty or near-empty text, not an error.
 
 **One job at a time**, across all apps. If another job is running you get 429 with a
-`Retry-After` header (seconds); wait that long and try again.
+`Retry-After` header (seconds); wait that long and try again. Give up after about 2
+minutes of 429 or 503 answers and tell the user utter is busy or not ready.
+
+If the connection closes **after your whole upload was sent** and no reply came, treat it
+like a 500: something went wrong inside utter, and the same audio should not be sent
+again automatically.
 
 **Closing the connection cancels the job.** utter notices and frees itself for the next
 request. Closing only your sending side (a "half-close", `shutdown(SHUT_WR)`) counts as
@@ -144,9 +201,9 @@ status.
 | 413 | `too_large` | Over 10 MB or 5 minutes | Send a shorter recording |
 | 415 | `bad_format` | Not 16-bit PCM, 16 kHz, mono WAV (including MP3, M4A, Ogg, FLAC or AIFF files) | Convert first |
 | 429 | `busy` | Another job is running (has `Retry-After`) | Wait `Retry-After` seconds, then retry |
-| 500 | `internal` | utter failed during the request (for example its speech worker crashed), or the user stopped it with `utter cancel` | Don't retry automatically; let the user try again |
-| 503 | `not_ready` | utter is starting, loading the model, testing it, in `error`, or stopping | Check health; retry when it says `ready` |
-| 504 | `timeout` | The job took longer than utter's limit for this machine (never under 30 s) | Don't retry automatically; try a shorter recording |
+| 500 | `internal` | utter failed during the request (for example its speech worker crashed), or the user stopped the job with `utter cancel` | **Never retry automatically with the same audio**; let the user try again |
+| 503 | `not_ready` | utter is starting, testing its model (health says `loading`), in `error`, or stopping. A model load after an idle unload does not cause it: that request waits and is served | Check health; retry when it says `ready` |
+| 504 | `timeout` | The job took longer than utter's limit for this machine (never under 30 s) | **Never retry automatically with the same audio**; try a shorter recording |
 
 **A recording that fails twice is refused.** If the same audio crashes, times out or runs
 out of memory twice, utter answers it at once with the same error instead of trying a
@@ -158,10 +215,12 @@ for a request that isn't valid HTTP, and 431 for headers over 64 KiB.
 ## Connection timing
 
 - One request per connection; utter closes the connection after answering.
-- After connecting you have **1 second** to send your request; utter never drops you
-  within that time.
-- utter closes a connection that has sent nothing for **2 seconds**, and when many
-  connections are waiting it may close one that has been silent for over 1 second.
+- After connecting you have **1 second** to start sending your request (its first
+  bytes); utter never drops you within that time.
+- utter closes a connection that has sent nothing at all for **2 seconds**, and when many
+  connections are waiting it may close one that has been silent for over 1 second. This
+  is only about the start: once your request has arrived, waiting for the reply has no
+  such limit.
 - The whole upload must arrive within **30 seconds** of the request starting.
 
 ## Early errors and large uploads
@@ -172,12 +231,15 @@ HTTP library finishes writing and sees the reply. This happens for one refused r
 at a time; if several are refused at once, the others are answered straight away and
 may see "broken pipe". A 413 is always answered straight away.
 
-Better still, send `Expect: 100-continue` and wait for utter's go-ahead before sending the
-body. utter then answers an error at once and you never send the audio. curl does this
-by itself for bodies over 1 MB; many HTTP libraries have an option for it.
+Better still, send `Expect: 100-continue` and wait for utter's go-ahead (`HTTP/1.1 100
+Continue`) before sending the body. utter then answers an error at once and you never
+send the audio. curl does this by itself for bodies over 1 MB, waiting up to a second for
+the go-ahead before sending anyway; many HTTP libraries have an option for it.
 
-If you still see a broken pipe during upload, treat it as "utter refused this request"
-and call health to see why.
+If you still see a broken pipe or a reset connection during upload, treat it as "utter
+refused this request". Health cannot tell you which refusal it was (a 401, or a 429 that
+has ended): wait until health says `ready` and not `busy`, then resend once. If that
+fails the same way, re-read your token file and tell the user.
 
 ## Loading ahead: `POST /v1/warm`
 
@@ -213,6 +275,24 @@ grow, so read only what you need.
 - After an idle unload, the next request loads the model again first (under a second
   normally, a few seconds if macOS dropped the model file from its cache).
 
+## What utter protects, and what it does not
+
+- Only your macOS user can connect, and each app needs its own token. Recordings and
+  text never leave the Mac; utter's only network use is a model download the user starts.
+- utter does not protect against software already running as the same user (it can read
+  token files and the recording history), or against the administrator (root).
+- utter's speech worker runs as the same user; if a crafted recording ever took it over,
+  it could do what that user can.
+- By default utter keeps the last 3 recordings and their text in `~/.utter/history/`
+  (`keep_recordings`, 0 to keep none; send `"keep": false` for a recording that must not
+  be kept). Time Machine and other backups copy `~/.utter` like any folder, including
+  tokens and kept recordings.
+- utter's log (`~/.utter/logs/utter.log`) records when and how long each job ran, its
+  length, the app's name and errors, never audio or text. If utter or its worker
+  crashes, macOS may write a crash report (in `~/Library/Logs/DiagnosticReports/`);
+  it does not contain the recording, but can contain file paths and a few raw values
+  from memory.
+
 ## Changes
 
 - 2026-11-30: first version of this guide.
@@ -220,3 +300,6 @@ grow, so read only what you need.
   option; `languages` and `hints` per model in health; `POST /v1/warm` and
   `GET /v1/status`; hints only with the user's `use_hints`; refused uploads are drained;
   recordings that fail twice are refused; cold starts.
+- 2026-12-07: guide only, no API change: when to show utter as offline, timeouts, a raw
+  request, sandboxed apps, missing token files, what utter protects; `utter cancel`
+  answers the cancelled request with 500.

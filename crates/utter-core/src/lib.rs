@@ -19,6 +19,7 @@ pub mod statefile;
 pub mod types;
 pub mod verified;
 pub mod wav;
+pub mod wer;
 
 /// The version of utter, as set in the workspace manifest.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

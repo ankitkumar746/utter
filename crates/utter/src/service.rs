@@ -302,13 +302,24 @@ impl Service<'_> {
         let until = Instant::now() + self.start_wait;
         loop {
             let pid = self.loaded()?.flatten();
-            if pid.is_some() && pid != old && answers(self.home) {
+            let state = if pid.is_some() && pid != old {
+                health_state(self.home)
+            } else {
+                None
+            };
+            // `starting` means its client tokens are not loaded yet: a command now gets 401.
+            if state.as_ref().is_some_and(|s| s != "starting") {
                 writeln!(io.out, "utter is running; `utter status` shows its state.")?;
                 return Ok(());
             }
             if Instant::now() >= until {
+                let what = if state.is_some() {
+                    "did not finish starting"
+                } else {
+                    "did not answer"
+                };
                 return Err(CmdError(format!(
-                    "utter did not answer within {} s; see `utter log` and {}",
+                    "utter {what} within {} s; see `utter log` and {}",
                     self.start_wait.as_secs(),
                     self.home.logs_dir().join("stderr.log").display()
                 )));
@@ -408,6 +419,14 @@ fn answers(home: &UtterHome) -> bool {
         Client::with_token(home.socket(), None).get("/v1/health", crate::client::QUICK),
         Err(ClientError::NotRunning)
     )
+}
+
+/// The `state` utter's health reports, or `None` when nothing answers.
+fn health_state(home: &UtterHome) -> Option<String> {
+    Client::with_token(home.socket(), None)
+        .get("/v1/health", crate::client::QUICK)
+        .ok()
+        .map(|r| r.body["state"].as_str().unwrap_or("").to_owned())
 }
 
 /// Whether utter says a job is running.
@@ -780,6 +799,39 @@ mod tests {
         let (out, r) = run(|io| service(&s, &fake).cancel(io));
         r.expect("cancel");
         assert!(out.contains("Asked utter to stop the running job"), "{out}");
+    }
+
+    #[test]
+    fn restart_waits_until_utter_has_finished_starting() {
+        let s = setup();
+        let fake = Fake::new(None);
+        service(&s, &fake).write_plist().expect("plist");
+        fake.set(Some(Some(42)));
+        let utter = crate::client::tests::fake_utter(|_| {
+            crate::client::tests::json_reply(200, &serde_json::json!({"state": "starting"}))
+        });
+        std::fs::rename(&utter.socket, s.home.socket()).expect("socket into the home");
+        // Until it has loaded its clients, a command right after `restart` gets 401.
+        let (_, r) = run(|io| service(&s, &fake).restart(io));
+        assert!(
+            r.is_err_and(|e| e.0.contains("did not finish starting")),
+            "a utter stuck in `starting` is not reported as running"
+        );
+    }
+
+    #[test]
+    fn restart_reports_a_ready_utter() {
+        let s = setup();
+        let fake = Fake::new(None);
+        service(&s, &fake).write_plist().expect("plist");
+        fake.set(Some(Some(42)));
+        let utter = crate::client::tests::fake_utter(|_| {
+            crate::client::tests::json_reply(200, &serde_json::json!({"state": "ready"}))
+        });
+        std::fs::rename(&utter.socket, s.home.socket()).expect("socket into the home");
+        let (out, r) = run(|io| service(&s, &fake).restart(io));
+        r.expect("start");
+        assert!(out.contains("utter is running"), "{out}");
     }
 
     #[test]

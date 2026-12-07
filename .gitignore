@@ -1,7 +1,14 @@
 /target/
 *.wav
-!tests/golden/**/*.wav
+!tests/golden/public/*.wav
 !crates/utter/assets/selftest/*.wav
 .DS_Store
 /spikes/**/target/
 /.superpowers/
+*.m4a
+*.aiff
+*.aif
+*.caf
+*.mp3
+*.flac
+tests/golden/baseline.tmp
