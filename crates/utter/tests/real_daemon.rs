@@ -310,3 +310,36 @@ fn real_daemon_self_tests_then_transcribes_with_trimming() {
     let (status, _) = http(&sock, &transcribe_request(&token, &audio));
     assert_eq!(status, 401, "the revoked token is refused");
 }
+
+#[test]
+#[ignore = "needs the installed model; run with `just test-model`"]
+fn real_doctor_engine_transcribes_the_built_in_clip() {
+    let model = installed().join(format!("{MODEL}.gguf"));
+    assert!(model.exists(), "see docs/development.md");
+    let tmp = tempfile::Builder::new()
+        .prefix("ud")
+        .tempdir_in("/tmp")
+        .expect("tempdir");
+    let home = UtterHome::at(tmp.path().join("h"));
+    home.ensure().expect("home");
+    let to = home.models_dir().join(format!("{MODEL}.gguf"));
+    std::fs::hard_link(&model, &to).expect("link (same disk as ~/.utter)");
+    verify(&home, &to);
+    std::fs::write(home.config_file(), format!("model = \"{MODEL}\"\n")).expect("config");
+    let out = Command::new(env!("CARGO_BIN_EXE_utter"))
+        .args(["doctor", "--engine"])
+        .env("UTTER_HOME", home.root())
+        .output()
+        .expect("doctor");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("The engine works."),
+        "{text}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        text.contains("model      ") && text.contains("checksum matches"),
+        "{text}"
+    );
+    println!("{text}");
+}

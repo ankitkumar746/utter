@@ -53,6 +53,10 @@ enum Cmd {
         /// Remove leftover temporary token files.
         #[arg(long)]
         fix: bool,
+        /// Also load the model here and transcribe a built-in clip, showing the
+        /// engine's own messages (refused while utter has its model loaded).
+        #[arg(long)]
+        engine: bool,
     },
     /// Shows whether utter is running, its state, model, memory and speed.
     Status {
@@ -259,7 +263,7 @@ fn main() -> ExitCode {
             ClientsCmd::Revoke { name, force } => clients_cmd::revoke(home, &name, force, io),
             ClientsCmd::Rotate { name } => clients_cmd::rotate(home, &name, io),
         }),
-        Some(Cmd::Doctor { json, fix }) => run(|home, io| {
+        Some(Cmd::Doctor { json, fix, engine }) => run(|home, io| {
             let service = match service::require_default_home(home) {
                 Err(_) => service::ServiceView::NotForThisHome,
                 Ok(()) => {
@@ -276,7 +280,15 @@ fn main() -> ExitCode {
                 pressure: utter_daemon::memory::pressure().as_str(),
                 fix,
             };
-            doctor_cmd::doctor(&d, io, json)
+            let checked = doctor_cmd::doctor(&d, io, json);
+            if engine {
+                if !json {
+                    writeln!(io.out)?;
+                }
+                let mut real = utter_engine::transcribe_cpp::TranscribeCpp::new();
+                doctor_cmd::engine_check(&d, &mut real, &self_test_clips().short, io)?;
+            }
+            checked
         }),
         Some(Cmd::Status { json }) => run(|home, io| {
             let client = client::Client::for_home(home);

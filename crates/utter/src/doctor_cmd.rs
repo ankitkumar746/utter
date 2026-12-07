@@ -242,6 +242,10 @@ fn token(home: &UtterHome, fix: bool, f: &mut Findings) {
         );
     }
     let store = utter_core::clients::ClientStore::new(home);
+    if !home.clients_dir().exists() {
+        f.ok("leftovers", "no leftover token files".into());
+        return;
+    }
     match store.leftovers() {
         Ok(left) if left.is_empty() => f.ok("leftovers", "no leftover token files".into()),
         Ok(left) if fix => {
@@ -373,6 +377,10 @@ fn running(d: &Doctor<'_>, f: &mut Findings) {
             loaded: Some(Some(_)),
             ..
         } => "utter restart",
+        // The login service runs the default home only.
+        ServiceView::NotForThisHome => {
+            "`utter daemon` in a terminal (this UTTER_HOME is for development)"
+        }
         _ => "utter start",
     };
     let health = match client.get("/v1/health", crate::client::QUICK) {
@@ -519,6 +527,110 @@ pub fn doctor(d: &Doctor<'_>, io: &mut Out<'_>, json: bool) -> Result<(), CmdErr
             "{n} problems found; their fixes are shown above"
         ))),
     }
+}
+
+/// `utter doctor --engine`: loads the chosen model here, in the foreground, and
+/// transcribes the built-in 10-second clip, so the engine's own messages show. Refused
+/// while the running utter has its model loaded, or memory pressure is critical: two
+/// models at once do not fit an 8 GB Mac.
+pub fn engine_check(
+    d: &Doctor<'_>,
+    engine: &mut dyn utter_engine::Engine,
+    clip: &utter_daemon::selftest::Clip,
+    io: &mut Out<'_>,
+) -> Result<(), CmdError> {
+    let health = crate::client::Client::with_token(d.home.socket(), None)
+        .get("/v1/health", crate::client::QUICK)
+        .map(|r| r.body)
+        .unwrap_or_default();
+    if health["models"][0]["loaded"] == true {
+        return Err(CmdError(
+            "the running utter has its model loaded, and two at once may not fit in memory; `utter cancel` unloads it (it loads again on the next request), then run this again".into(),
+        ));
+    }
+    if d.pressure == "critical" {
+        return Err(CmdError(
+            "macOS memory pressure is critical; close some apps, then run this again".into(),
+        ));
+    }
+    let config = utter_core::config::load_config(&d.home.config_file())
+        .map_err(|e| CmdError(format!("the settings file has a problem: {}", e.detail())))?;
+    let id = config
+        .model
+        .ok_or_else(|| CmdError("no model chosen; see `utter models list`".into()))?;
+    let entry = d
+        .list
+        .iter()
+        .find(|e| e.id == id.as_str())
+        .ok_or_else(|| CmdError(format!("{} is not in this utter's list", id.as_str())))?;
+    let record = utter_core::download::record(d.home, entry).ok_or_else(|| {
+        CmdError(format!(
+            "{} is missing or changed; run `utter models download {}`",
+            entry.id, entry.id
+        ))
+    })?;
+    let audio = utter_core::wav::parse_wav(&clip.wav)
+        .map_err(|_| CmdError("the built-in test clip cannot be read".into()))?;
+    writeln!(
+        io.out,
+        "Loading {} (the engine's messages follow)...",
+        entry.id
+    )?;
+    io.out.flush()?;
+    let started = std::time::Instant::now();
+    engine
+        .load(&utter_core::proto::LoadSpec {
+            model_id: entry.model_id(),
+            model_path: d.home.models_dir().join(entry.file),
+            vad_path: None,
+            model_check: Some(utter_core::verified::FileCheck::of(&record)),
+            vad_check: None,
+        })
+        .map_err(|e| {
+            CmdError(format!(
+                "the model failed to load: {}",
+                printable(e.text().as_str())
+            ))
+        })?;
+    let loaded = started.elapsed();
+    let started = std::time::Instant::now();
+    let result = engine.transcribe(
+        &audio.samples,
+        &utter_core::types::JobOptions {
+            trim_silence: false,
+            ..Default::default()
+        },
+    );
+    let took = started.elapsed();
+    engine.unload();
+    let text = result
+        .map_err(|e| {
+            CmdError(format!(
+                "the engine failed on the test clip: {}",
+                printable(e.text().as_str())
+            ))
+        })?
+        .raw;
+    let wrong = utter_daemon::selftest::wer(&clip.text, &text);
+    let speed = audio.duration_ms as f64 / took.as_millis().max(1) as f64;
+    writeln!(io.out, "Heard: \"{}\"", printable(text.trim()))?;
+    writeln!(
+        io.out,
+        "Loaded in {:.1} s; the {:.0} s clip took {:.1} s ({speed:.0}x real time); {:.0}% of words wrong.",
+        loaded.as_secs_f64(),
+        audio.duration_ms as f64 / 1000.0,
+        took.as_secs_f64(),
+        wrong * 100.0
+    )?;
+    if wrong > utter_daemon::selftest::MAX_WER {
+        return Err(CmdError(format!(
+            "the engine got over {:.0}% of the words wrong; try `utter models download {}` to check the file, and see the engine's messages above",
+            utter_daemon::selftest::MAX_WER * 100.0,
+            entry.id
+        )));
+    }
+    writeln!(io.out, "The engine works.")?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -722,6 +834,16 @@ mod tests {
     }
 
     #[test]
+    fn a_home_without_a_clients_folder_has_no_leftovers() {
+        let (_d, home) = home();
+        let list = test_list();
+        set_up(&home, &list);
+        std::fs::remove_dir_all(home.clients_dir()).expect("no clients folder");
+        let f = check(&doctor_for(&home, &list), &mut std::io::sink());
+        assert_eq!(level(&f, "leftovers"), Level::Ok, "{f:?}");
+    }
+
+    #[test]
     fn service_states_explain_themselves() {
         let (_d, home) = home();
         let list = test_list();
@@ -735,6 +857,15 @@ mod tests {
         let svc = f.iter().find(|f| f.check == "service").expect("service");
         assert_eq!(svc.level, Level::Problem);
         assert_eq!(svc.fix.as_deref(), Some("utter restart"));
+        d.service = ServiceView::NotForThisHome;
+        let f = check(&d, &mut std::io::sink());
+        let run = f.iter().find(|f| f.check == "running").expect("running");
+        assert!(
+            run.fix
+                .as_deref()
+                .is_some_and(|x| x.contains("utter daemon")),
+            "{run:?}"
+        );
         d.service = ServiceView::NotInstalled;
         let f = check(&d, &mut std::io::sink());
         let svc = f.iter().find(|f| f.check == "service").expect("service");
@@ -783,5 +914,121 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&out).expect("json");
         assert_eq!(v["problems"], 1);
         assert!(v["findings"].as_array().is_some_and(|a| a.len() >= 8));
+    }
+
+    struct FakeEngine {
+        says: &'static str,
+        loaded: bool,
+    }
+
+    impl utter_engine::Engine for FakeEngine {
+        fn load(
+            &mut self,
+            spec: &utter_core::proto::LoadSpec,
+        ) -> Result<utter_core::types::EngineInfo, utter_engine::EngineError> {
+            assert!(spec.model_check.is_some(), "loads only the checked file");
+            self.loaded = true;
+            Ok(utter_core::types::EngineInfo {
+                model_id: spec.model_id.clone(),
+                languages: vec!["en".into()],
+                supports_hints: false,
+                supports_streaming: false,
+            })
+        }
+        fn transcribe(
+            &mut self,
+            _: &[i16],
+            _: &utter_core::types::JobOptions,
+        ) -> Result<utter_core::types::Transcript, utter_engine::EngineError> {
+            Ok(utter_core::types::Transcript {
+                raw: self.says.into(),
+                lang: "en".into(),
+                hints_used: false,
+                speech_ms: None,
+                incomplete: false,
+            })
+        }
+        fn unload(&mut self) {
+            self.loaded = false;
+        }
+    }
+
+    fn clip() -> utter_daemon::selftest::Clip {
+        let mut wav = Vec::new();
+        let pcm = vec![0u8; 32_000];
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&16_000u32.to_le_bytes());
+        wav.extend_from_slice(&32_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&pcm);
+        utter_daemon::selftest::Clip {
+            wav: std::sync::Arc::from(wav),
+            text: "the quick brown fox".into(),
+        }
+    }
+
+    fn run_engine(d: &Doctor<'_>, says: &'static str) -> (String, Result<(), CmdError>, bool) {
+        let mut engine = FakeEngine {
+            says,
+            loaded: false,
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let r = engine_check(
+            d,
+            &mut engine,
+            &clip(),
+            &mut Out {
+                out: &mut out,
+                err: &mut err,
+            },
+        );
+        (String::from_utf8(out).expect("utf8"), r, engine.loaded)
+    }
+
+    #[test]
+    fn engine_check_transcribes_the_clip_and_judges_it() {
+        let (_d, home) = home();
+        let list = test_list();
+        set_up(&home, &list);
+        let d = doctor_for(&home, &list);
+        let (out, r, still_loaded) = run_engine(&d, "The quick brown fox.");
+        r.expect("works");
+        assert!(
+            out.contains("The engine works") && out.contains("0% of words wrong"),
+            "{out}"
+        );
+        assert!(!still_loaded, "the model is unloaded after");
+        let (_, r, _) = run_engine(&d, "something else entirely");
+        assert!(r.is_err_and(|e| e.0.contains("words wrong")));
+    }
+
+    #[test]
+    fn engine_check_refuses_beside_a_loaded_model_or_critical_pressure() {
+        let (_d, home) = home();
+        let list = test_list();
+        set_up(&home, &list);
+        let utter = crate::client::tests::fake_utter(|_| {
+            crate::client::tests::json_reply(
+                200,
+                &serde_json::json!({"state": "ready", "models": [{"id": "m-small", "loaded": true}]}),
+            )
+        });
+        std::fs::rename(&utter.socket, home.socket()).expect("socket");
+        let (_, r, loaded) = run_engine(&doctor_for(&home, &list), "x");
+        assert!(r.is_err_and(|e| e.0.contains("utter cancel")));
+        assert!(!loaded, "nothing loaded");
+        std::fs::remove_file(home.socket()).expect("gone");
+        let mut d = doctor_for(&home, &list);
+        d.pressure = "critical";
+        let (_, r, _) = run_engine(&d, "x");
+        assert!(r.is_err_and(|e| e.0.contains("critical")));
     }
 }
