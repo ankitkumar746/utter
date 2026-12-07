@@ -573,6 +573,7 @@ fn run_daemon() -> ExitCode {
             eprintln!("utter: cannot handle signals: {e}");
             return ExitCode::from(1);
         }
+        let config_file = home.config_file();
         let mut opts = DaemonOptions::new(
             home,
             WorkerSpawn {
@@ -589,11 +590,13 @@ fn run_daemon() -> ExitCode {
                 if e.is_permanent() && started_by_launchd(std::env::var_os("XPC_SERVICE_NAME")) =>
             {
                 eprintln!("utter: {e}");
-                let text = format!("utter could not start: {e}");
-                let _ = tokio::task::spawn_blocking(move || {
-                    utter_daemon::notify::Notifier::Osascript.show(&text, None);
-                })
-                .await;
+                if notifications_on(&config_file) {
+                    let text = format!("utter could not start: {e}");
+                    let _ = tokio::task::spawn_blocking(move || {
+                        utter_daemon::notify::Notifier::Osascript.show(&text, None);
+                    })
+                    .await;
+                }
                 ExitCode::SUCCESS
             }
             Err(e) => {
@@ -602,6 +605,12 @@ fn run_daemon() -> ExitCode {
             }
         }
     })
+}
+
+/// Whether the user's settings allow notifications. Settings that cannot be read count
+/// as on: a failure to start is exactly when the user needs to hear.
+fn notifications_on(config_file: &std::path::Path) -> bool {
+    utter_core::config::load_config(config_file).map_or(true, |c| c.notifications)
 }
 
 /// Whether launchd started this process as utter's login service (launchd names the
@@ -617,6 +626,25 @@ mod launchd_tests {
         assert!(super::started_by_launchd(Some("local.utter".into())));
         assert!(!super::started_by_launchd(Some("0".into())));
         assert!(!super::started_by_launchd(None));
+    }
+
+    #[test]
+    fn a_failed_start_notifies_unless_the_user_turned_notifications_off() {
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("config.toml");
+        assert!(
+            super::notifications_on(&file),
+            "no settings: the default is on"
+        );
+        std::fs::write(&file, "notifications = false\n").expect("write");
+        assert!(!super::notifications_on(&file));
+        std::fs::write(&file, "notifications = true\n").expect("write");
+        assert!(super::notifications_on(&file));
+        std::fs::write(&file, "this is not toml [").expect("write");
+        assert!(
+            super::notifications_on(&file),
+            "unreadable settings: tell the user"
+        );
     }
 }
 

@@ -270,6 +270,21 @@ impl ClientStore {
         Ok(out)
     }
 
+    /// Removes [`leftovers`](Self::leftovers), holding the change lock so a temporary
+    /// file that an `add` or `rotate` is still writing is never taken. Returns how many
+    /// were removed.
+    pub fn remove_leftovers(&self) -> Result<usize, ClientError> {
+        let _changing = self.lock_for_change()?;
+        let left = self.leftovers()?;
+        for path in &left {
+            std::fs::remove_file(path).map_err(|source| ClientError::Io {
+                path: path.clone(),
+                source,
+            })?;
+        }
+        Ok(left.len())
+    }
+
     fn write_temp(&self, name: &ClientName, token: &Token) -> Result<TempFile, ClientError> {
         let mut suffix = [0u8; 6];
         getrandom::fill(&mut suffix).map_err(|e| ClientError::Random(e.to_string()))?;
@@ -642,6 +657,28 @@ mod tests {
             store.rotate(&name("cli")),
             Err(ClientError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn removing_leftovers_waits_for_a_change_in_progress() {
+        let (_d, home, store) = store();
+        let dir = home.clients_dir();
+        std::fs::write(dir.join(".cli.tmp-0123456789ab"), "x").expect("leftover");
+        let held = std::fs::File::open(&dir).expect("open dir");
+        held.lock().expect("an add is writing its temporary file");
+        let worker = {
+            let store = store.clone();
+            std::thread::spawn(move || store.remove_leftovers())
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            dir.join(".cli.tmp-0123456789ab").exists(),
+            "must wait for the lock"
+        );
+        drop(held);
+        let removed = worker.join().expect("join").expect("remove");
+        assert_eq!(removed, 1);
+        assert!(store.leftovers().expect("list").is_empty());
     }
 
     #[test]

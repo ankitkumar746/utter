@@ -270,23 +270,13 @@ fn token(home: &UtterHome, fix: bool, f: &mut Findings) {
     }
     match store.leftovers() {
         Ok(left) if left.is_empty() => f.ok("leftovers", "no leftover token files".into()),
-        Ok(left) if fix => {
-            let failed: Vec<_> = left
-                .iter()
-                .filter(|p| std::fs::remove_file(p).is_err())
-                .collect();
-            if failed.is_empty() {
-                f.ok(
-                    "leftovers",
-                    format!("removed {} leftover temporary token files", left.len()),
-                );
-            } else {
-                f.problem_no_fix(
-                    "leftovers",
-                    format!("could not remove {}", failed[0].display()),
-                );
-            }
-        }
+        Ok(_) if fix => match store.remove_leftovers() {
+            Ok(n) => f.ok(
+                "leftovers",
+                format!("removed {n} leftover temporary token files"),
+            ),
+            Err(e) => f.problem_no_fix("leftovers", format!("could not remove them: {e}")),
+        },
         Ok(left) => f.problem(
             "leftovers",
             format!(
