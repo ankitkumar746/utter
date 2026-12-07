@@ -77,33 +77,7 @@ fn speak(text: &str) -> Vec<i16> {
         .collect()
 }
 
-fn words(s: &str) -> Vec<String> {
-    s.split_whitespace()
-        .map(|w| {
-            w.chars()
-                .filter(|c| c.is_alphanumeric())
-                .collect::<String>()
-                .to_lowercase()
-        })
-        .filter(|w| !w.is_empty())
-        .collect()
-}
-
-/// Word error rate of `hyp` against `reference` (edit distance over words).
-fn wer(reference: &str, hyp: &str) -> f64 {
-    let r = words(reference);
-    let h = words(hyp);
-    let mut prev: Vec<usize> = (0..=h.len()).collect();
-    for (i, rw) in r.iter().enumerate() {
-        let mut cur = vec![i + 1; h.len() + 1];
-        for (j, hw) in h.iter().enumerate() {
-            let sub = prev[j] + usize::from(rw != hw);
-            cur[j + 1] = sub.min(prev[j + 1] + 1).min(cur[j] + 1);
-        }
-        prev = cur;
-    }
-    prev[h.len()] as f64 / r.len().max(1) as f64
-}
+use utter_core::wer::wer;
 
 /// Loads, showing the engine's own message on failure (tests only; never shown by utter).
 fn load(engine: &mut TranscribeCpp, spec: &LoadSpec) -> utter_engine::EngineInfo {

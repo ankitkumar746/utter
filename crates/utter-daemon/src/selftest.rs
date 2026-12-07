@@ -130,33 +130,8 @@ pub fn judge(clips: &Clips, results: &[JobResult]) -> Verdict {
     }
 }
 
-fn words(s: &str) -> Vec<String> {
-    s.split_whitespace()
-        .map(|w| {
-            w.chars()
-                .filter(|c| c.is_alphanumeric() || *c == '\'')
-                .collect::<String>()
-                .to_lowercase()
-        })
-        .filter(|w| !w.is_empty())
-        .collect()
-}
-
-/// Word error rate of `hyp` against `reference`: word edits over reference words.
-pub fn wer(reference: &str, hyp: &str) -> f64 {
-    let r = words(reference);
-    let h = words(hyp);
-    let mut prev: Vec<usize> = (0..=h.len()).collect();
-    for (i, rw) in r.iter().enumerate() {
-        let mut cur = vec![i + 1; h.len() + 1];
-        for (j, hw) in h.iter().enumerate() {
-            let sub = prev[j] + usize::from(rw != hw);
-            cur[j + 1] = sub.min(prev[j + 1] + 1).min(cur[j] + 1);
-        }
-        prev = cur;
-    }
-    prev[h.len()] as f64 / r.len().max(1) as f64
-}
+/// Word error rate of `hyp` against `reference` (shared with the golden set).
+pub use utter_core::wer::wer;
 
 #[cfg(test)]
 mod tests {
@@ -293,13 +268,5 @@ mod tests {
                 slow: true
             }
         );
-    }
-
-    #[test]
-    fn wer_counts_edits_and_ignores_case_and_punctuation() {
-        assert!(wer("a b c", "A, b. C!") < f64::EPSILON);
-        assert!((wer("a b c d", "a x c") - 0.5).abs() < f64::EPSILON);
-        assert!((wer("a b", "") - 1.0).abs() < f64::EPSILON);
-        assert!(wer("quilter's", "Quilter's") < f64::EPSILON);
     }
 }
