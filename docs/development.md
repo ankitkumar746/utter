@@ -27,6 +27,46 @@ speech with macOS `say` at run time; that audio is never stored in the repo.
 Avoid running the real-model tests while the installed utter has a model loaded: on an
 8 GB Mac two loaded models at once push the machine into swap.
 
+## Golden accuracy run
+
+`just golden` (part of `just check`) sends every golden clip through a `utter daemon` of
+its own, in a temporary home, with the default model, and scores each reply by the share
+of words wrong. It keeps no recordings and refuses to start while your own utter has a
+model loaded. It takes about a minute.
+
+The clips:
+
+- `tests/golden/public/`: LibriSpeech test-clean clips (CC BY 4.0, see
+  `THIRD-PARTY-NOTICES.md`) with their published transcripts in `clips.toml`;
+- made at run time: 10 s of digital silence (utter must find no speech in it), white and
+  pink noise, and one clip mixed with white noise at 10 dB;
+- your recordings, if `~/Library/Application Support/utter/golden/` exists (or
+  `UTTER_GOLDEN_DIR`): read them from `tests/golden/script.md` and add each with
+  `just golden-add <name> <file>`. The folder must be yours and closed to others (0700).
+
+Scoring: text is compared word by word after normalising (lower case, punctuation
+removed, `4:15` and `3.5` kept whole). A reference may accept alternatives, written
+`{disk|disc}`; add one only after checking that the model's form is a correct spelling.
+`terms` (from the script's `Hints:` lines) must appear in the reply; they are counted
+separately and sent as hints.
+
+Each clip is compared with its baseline (`tests/golden/baseline.json`; yours is
+`baseline.json` in the private folder). A clip fails when it gets more than 5 points
+worse and has at least 2 more wrong words; when its reference or audio changed since the
+baseline; when a public clip has no baseline or is over 10% wrong (with at least 2 wrong
+words); or when utter finds speech in the generated silence. A baseline made with another
+model does not count. Memory is shown (the worker's peak), never judged.
+
+- `just golden-accept` runs and saves the results as the new baselines, after showing
+  what changed. Look at the table first: a clip the model gets wrong on the first run
+  sets a weak baseline. Fix references that are wrong instead of accepting them.
+- `just golden --compare` also runs the smaller Q4_K_M model (if downloaded) and the
+  clips with terms with hints on, and prints one table to compare.
+
+What utter wrote for the public clips is in `target/golden/<model>.json`. Nothing the
+run prints holds the text of your recordings or what utter wrote for them; that stays in
+`results-<model>.json` in the private folder.
+
 ## Self-test clips
 
 `crates/utter/assets/selftest/` holds the two clips the daemon's self-test transcribes
