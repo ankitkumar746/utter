@@ -25,9 +25,17 @@ test:
     cargo test --workspace
 
 # Real-model tests, one at a time (each loads the 731 MB model). See docs/development.md.
-test-model:
+test-model: model-memory-free
     cargo test -p utter-engine --features real-engine --test real -- --ignored --test-threads=1
     cargo test -p utter --test real_daemon -- --ignored --nocapture --test-threads=1
+
+# Refuses while the running utter has its model loaded: two at once may not fit in 8 GB.
+model-memory-free:
+    #!/bin/sh
+    if curl -s --max-time 2 --unix-socket "${UTTER_HOME:-$HOME/.utter}/utter.sock" http://utter/v1/health 2>/dev/null | grep -q '"loaded":true'; then
+        echo "utter has its model loaded; run \`utter cancel\` (it unloads it), then try again" >&2
+        exit 1
+    fi
 
 # Install the `utter` program into ~/.cargo/bin (what the login service runs). Engine
 # build settings from the shell are cleared, so the installed program is the tested one.
