@@ -25,13 +25,28 @@ test:
     cargo test --workspace
 
 # Real-model tests, one at a time (each loads the 731 MB model). See docs/development.md.
-test-model:
+test-model: model-memory-free
     cargo test -p utter-engine --features real-engine --test real -- --ignored --test-threads=1
-    cargo test -p utter --test real_daemon -- --ignored --nocapture
+    cargo test -p utter --test real_daemon -- --ignored --nocapture --test-threads=1
 
-# Install the `utter` program into ~/.cargo/bin (what the login service runs).
+# Refuses while the running utter has its model loaded: two at once may not fit in 8 GB.
+model-memory-free:
+    #!/bin/sh
+    health=$(curl -s --max-time 2 --unix-socket "${UTTER_HOME:-$HOME/.utter}/utter.sock" http://utter/v1/health 2>/dev/null)
+    code=$?
+    if [ "$code" = 28 ]; then
+        echo "utter did not answer within 2 s, so it may be loading its model; try again shortly" >&2
+        exit 1
+    fi
+    if printf '%s' "$health" | grep -q '"loaded":true'; then
+        echo "utter has its model loaded; run \`utter cancel\` (it unloads it), then try again" >&2
+        exit 1
+    fi
+
+# Install the `utter` program into ~/.cargo/bin (what the login service runs). Engine
+# build settings from the shell are cleared, so the installed program is the tested one.
 install:
-    cargo install --path crates/utter --locked
+    env -u TRANSCRIBE_DIR -u CMAKE_ARGS -u TRANSCRIBE_CMAKE_ARGS cargo install --path crates/utter --locked
 
 # Dependency licences, security advisories and sources.
 deny:

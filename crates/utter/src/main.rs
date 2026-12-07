@@ -8,12 +8,14 @@ mod client;
 mod clients_cmd;
 mod cmd;
 mod config_cmd;
+mod doctor_cmd;
 mod history_cmd;
 mod log_cmd;
 mod models_cmd;
 mod peer;
 mod running;
 mod service;
+mod setup_cmd;
 
 #[derive(Debug, Parser)]
 #[command(name = "utter", version, about = "Local speech-to-text for the Mac")]
@@ -42,6 +44,28 @@ enum Cmd {
     Service {
         #[command(subcommand)]
         cmd: ServiceCmd,
+    },
+    /// First-run guide: checks the Mac, creates utter's folders and its token, offers the
+    /// model download, and starts utter at login. Asks before each step.
+    Setup {
+        /// Answer yes to every step (a model licence is still only accepted at a
+        /// terminal).
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Checks utter's folders, settings, model file, service and memory, and says how to
+    /// fix what it finds.
+    Doctor {
+        /// Print the findings as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Remove leftover temporary token files.
+        #[arg(long)]
+        fix: bool,
+        /// Also load the model here and transcribe a built-in clip, showing the
+        /// engine's own messages (refused while utter has its model loaded).
+        #[arg(long, conflicts_with = "json")]
+        engine: bool,
     },
     /// Shows whether utter is running, its state, model, memory and speed.
     Status {
@@ -248,6 +272,39 @@ fn main() -> ExitCode {
             ClientsCmd::Revoke { name, force } => clients_cmd::revoke(home, &name, force, io),
             ClientsCmd::Rotate { name } => clients_cmd::rotate(home, &name, io),
         }),
+        Some(Cmd::Setup { yes }) => run_setup(yes),
+        // Doctor reports an unsafe home as a finding rather than refusing to look.
+        Some(Cmd::Doctor { json, fix, engine }) => run_unchecked(|home, io| {
+            let service = match service::require_default_home(home) {
+                Err(_) => service::ServiceView::NotForThisHome,
+                Ok(()) => {
+                    let parts = service_parts()?;
+                    let svc = parts.service(home);
+                    svc.view()?
+                }
+            };
+            let d = doctor_cmd::Doctor {
+                home,
+                list: utter_core::models::LIST,
+                engine: utter_engine::ENGINE_VERSION,
+                service,
+                pressure: utter_daemon::memory::pressure().as_str(),
+                fix,
+            };
+            let findings = doctor_cmd::check(&d, io.err);
+            let checked = doctor_cmd::report(&findings, io, json);
+            if engine {
+                writeln!(io.out)?;
+                if !doctor_cmd::model_ok(&findings) {
+                    return Err(cmd::CmdError(
+                        "--engine skipped: the model check above did not pass".into(),
+                    ));
+                }
+                let mut real = utter_engine::transcribe_cpp::TranscribeCpp::new();
+                doctor_cmd::engine_check(&d, &mut real, &self_test_clips().short, io)?;
+            }
+            checked
+        }),
         Some(Cmd::Status { json }) => run(|home, io| {
             let client = client::Client::for_home(home);
             running::status(home, &client, utter_core::models::LIST, io, json)
@@ -284,6 +341,25 @@ fn home() -> Result<utter_core::paths::UtterHome, cmd::CmdError> {
     Ok(home)
 }
 
+/// Like [`run`], for a home that may be unsafe (`utter doctor` reports it).
+fn run_unchecked(
+    f: impl FnOnce(&utter_core::paths::UtterHome, &mut cmd::Out<'_>) -> Result<(), cmd::CmdError>,
+) -> ExitCode {
+    let result = utter_core::paths::UtterHome::resolve()
+        .map_err(cmd::CmdError::from)
+        .and_then(|home| {
+            let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
+            f(
+                &home,
+                &mut cmd::Out {
+                    out: &mut out,
+                    err: &mut err,
+                },
+            )
+        });
+    finish(result)
+}
+
 /// Runs a command with the home, stdout and stderr; prints its error and sets the exit
 /// code.
 fn run(
@@ -302,6 +378,40 @@ fn run(
     finish(result)
 }
 
+/// What a [`service::Service`] needs besides the home.
+struct ServiceParts {
+    plist: std::path::PathBuf,
+    program: std::path::PathBuf,
+}
+
+impl ServiceParts {
+    fn service<'a>(&self, home: &'a utter_core::paths::UtterHome) -> service::Service<'a> {
+        service::Service {
+            home,
+            plist: self.plist.clone(),
+            program: self.program.clone(),
+            uid: rustix::process::getuid().as_raw(),
+            launchd: &service::RealLaunchd,
+            start_wait: service::START_WAIT,
+        }
+    }
+}
+
+fn service_parts() -> Result<ServiceParts, cmd::CmdError> {
+    let user_home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| cmd::CmdError("HOME is not set".into()))?;
+    let program = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .map_err(|e| cmd::CmdError(format!("cannot find the utter program: {e}")))?;
+    Ok(ServiceParts {
+        plist: user_home
+            .join("Library/LaunchAgents")
+            .join(format!("{}.plist", service::LABEL)),
+        program,
+    })
+}
+
 /// Runs a service command for the default home with the real launchctl.
 fn with_service(
     f: impl FnOnce(&service::Service<'_>, &mut cmd::Out<'_>) -> Result<(), cmd::CmdError>,
@@ -314,23 +424,8 @@ fn with_service(
                 home.root().display()
             )));
         }
-        let user_home = std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .ok_or_else(|| cmd::CmdError("HOME is not set".into()))?;
-        let program = std::env::current_exe()
-            .and_then(std::fs::canonicalize)
-            .map_err(|e| cmd::CmdError(format!("cannot find the utter program: {e}")))?;
-        let svc = service::Service {
-            home,
-            plist: user_home
-                .join("Library/LaunchAgents")
-                .join(format!("{}.plist", service::LABEL)),
-            program,
-            uid: rustix::process::getuid().as_raw(),
-            launchd: &service::RealLaunchd,
-            start_wait: service::START_WAIT,
-        };
-        f(&svc, io)
+        let parts = service_parts()?;
+        f(&parts.service(home), io)
     })
 }
 
@@ -375,6 +470,70 @@ fn run_models(cmd: ModelsCmd) -> ExitCode {
         ModelsCmd::Remove { id } => models_cmd::remove(&mut ctx, &id),
     };
     finish(result)
+}
+
+/// `utter setup`.
+fn run_setup(yes: bool) -> ExitCode {
+    use std::io::IsTerminal;
+    let result = home().and_then(|home| {
+        let mac = this_mac(&home);
+        let stdin = std::io::stdin();
+        let interactive = stdin.is_terminal() && std::io::stderr().is_terminal();
+        let mut input = stdin.lock();
+        let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
+        let mut ctx = models_cmd::Ctx {
+            home: &home,
+            list: utter_core::models::LIST,
+            out: &mut out,
+            err: &mut err,
+            input: &mut input,
+            interactive,
+            base: None,
+            engine: utter_engine::ENGINE_VERSION,
+        };
+        let parts = match service::require_default_home(&home) {
+            Ok(()) => Some(service_parts()?),
+            Err(_) => None,
+        };
+        let mut start = |io: &mut cmd::Out<'_>| -> Result<(), cmd::CmdError> {
+            let parts = parts
+                .as_ref()
+                .ok_or_else(|| cmd::CmdError("no service".into()))?;
+            parts.service(&home).start(io)
+        };
+        let start: setup_cmd::Start<'_> = if parts.is_some() {
+            Some(&mut start)
+        } else {
+            None
+        };
+        setup_cmd::setup(&mut ctx, yes, &mac, start)
+    });
+    finish(result)
+}
+
+/// This Mac's chip, memory and free space (for `utter setup`).
+fn this_mac(home: &utter_core::paths::UtterHome) -> setup_cmd::Mac {
+    let sysctl = |name: &str| -> Option<u64> {
+        let out = std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", name])
+            .env_clear()
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    };
+    // The folder utter will use, or the nearest one above it that exists.
+    let free_mb = home
+        .root()
+        .ancestors()
+        .find(|p| p.exists())
+        .and_then(|p| rustix::fs::statvfs(p).ok())
+        .map_or(0, |s| s.f_bavail * s.f_frsize / (1 << 20));
+    setup_cmd::Mac {
+        apple_silicon: std::env::consts::ARCH == "aarch64"
+            || sysctl("hw.optional.arm64") == Some(1),
+        memory_gb: sysctl("hw.memsize").map_or(0, |b| b >> 30),
+        free_mb,
+    }
 }
 
 /// The speech worker: the real engine behind the daemon's pipe.

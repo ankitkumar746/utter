@@ -36,3 +36,36 @@ fn worker_is_hidden_from_help() {
         "{help}"
     );
 }
+
+#[test]
+fn doctor_reports_an_unsafe_home_instead_of_refusing_to_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::Builder::new()
+        .prefix("uc")
+        .tempdir_in("/tmp")
+        .expect("dir");
+    let home = dir.path().join("h");
+    std::fs::create_dir(&home).expect("home");
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).expect("open");
+    let out = utter()
+        .arg("doctor")
+        .env("UTTER_HOME", &home)
+        .output()
+        .expect("run");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("PROBLEM  folder"),
+        "{text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!out.status.success());
+}
+
+#[test]
+fn doctor_engine_and_json_do_not_mix() {
+    let out = utter()
+        .args(["doctor", "--json", "--engine"])
+        .output()
+        .expect("run");
+    assert_eq!(out.status.code(), Some(2), "a usage error");
+}

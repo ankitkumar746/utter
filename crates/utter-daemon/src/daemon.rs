@@ -1022,8 +1022,9 @@ async fn run_self_test(
                 done("passed", Some(long_rate));
             }
             Verdict::WrongText { .. } => {
-                app.supervisor.fail_self_test().await;
+                // Logged first: whoever sees `error` finds the reason in the log.
                 done("wrong_text", None);
+                app.supervisor.fail_self_test().await;
             }
         },
         // Something else was using the model: try again at the next poll.

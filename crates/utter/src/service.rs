@@ -454,22 +454,61 @@ pub fn check_program(program: &Path) -> Result<(), CmdError> {
             real.display()
         )));
     }
-    let me = rustix::process::getuid().as_raw();
-    for path in real.ancestors() {
-        let meta =
-            std::fs::metadata(path).map_err(|e| CmdError(format!("{}: {e}", path.display())))?;
-        let owner_ok = meta.uid() == me || meta.uid() == 0;
-        // A root-owned sticky folder (like /tmp) lets others add files, not replace ours.
-        let sticky_root = meta.uid() == 0 && meta.mode() & 0o1000 != 0;
-        if !owner_ok || (meta.mode() & 0o022 != 0 && !sticky_root) {
-            return Err(CmdError(format!(
-                "{} can be changed by another user, so utter will not run {} at every login; fix its permissions (for example `chmod go-w`)",
-                path.display(),
-                real.display()
-            )));
-        }
+    let open =
+        changeable_by_others(&real).map_err(|e| CmdError(format!("{}: {e}", real.display())))?;
+    if let Some(path) = open {
+        return Err(CmdError(format!(
+            "{} can be changed by another user, so utter will not run {} at every login; fix its permissions (for example `chmod go-w`)",
+            path.display(),
+            real.display()
+        )));
     }
     Ok(())
+}
+
+/// What launchd has for utter's login service, for `utter doctor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceView {
+    /// `UTTER_HOME` is not the default; the service runs the default home only.
+    NotForThisHome,
+    /// No plist.
+    NotInstalled,
+    /// The plist is there.
+    Installed {
+        /// Whether it runs this program for this home (as `utter start` would write it).
+        current: bool,
+        /// Not loaded, loaded but stopped, or running with this pid.
+        loaded: Option<Option<u32>>,
+    },
+}
+
+impl Service<'_> {
+    /// What launchd has for the login service.
+    pub fn view(&self) -> Result<ServiceView, CmdError> {
+        let Ok(now) = utter_core::statefile::read_capped(&self.plist, 65_536) else {
+            return Ok(ServiceView::NotInstalled);
+        };
+        Ok(ServiceView::Installed {
+            current: now == self.plist_text().as_bytes(),
+            loaded: self.loaded()?,
+        })
+    }
+}
+
+/// The first of `path` and the folders above it that another user could change (not
+/// owned by this user or root, or writable by group or others; a root-owned sticky
+/// folder like /tmp is fine: others can add files there, not replace ours).
+pub fn changeable_by_others(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    let me = rustix::process::getuid().as_raw();
+    for p in path.ancestors() {
+        let meta = std::fs::metadata(p)?;
+        let owner_ok = meta.uid() == me || meta.uid() == 0;
+        let sticky_root = meta.uid() == 0 && meta.mode() & 0o1000 != 0;
+        if !owner_ok || (meta.mode() & 0o022 != 0 && !sticky_root) {
+            return Ok(Some(p.to_path_buf()));
+        }
+    }
+    Ok(None)
 }
 
 /// One login service per user: it runs utter from the default home only.

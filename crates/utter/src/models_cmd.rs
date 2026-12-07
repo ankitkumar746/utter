@@ -73,7 +73,7 @@ fn compatible(ctx: &Ctx<'_>, e: &Entry) -> Result<(), CmdError> {
 }
 
 /// Megabytes as Finder shows them (1,000,000 bytes, rounded).
-fn mb(bytes: u64) -> u64 {
+pub(crate) fn mb(bytes: u64) -> u64 {
     bytes.saturating_add(500_000) / 1_000_000
 }
 
@@ -340,17 +340,17 @@ pub fn remove(ctx: &mut Ctx<'_>, id: &str) -> Result<(), CmdError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Read;
     use std::net::TcpListener;
     use utter_core::models::{Entry, Kind};
 
-    const SPEECH: &[u8] = b"a pretend speech model";
-    const VAD: &[u8] = b"a pretend silence detector";
+    pub(crate) const SPEECH: &[u8] = b"a pretend speech model";
+    pub(crate) const VAD: &[u8] = b"a pretend silence detector";
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
-    fn sha(bytes: &[u8]) -> &'static str {
+    pub(crate) fn sha(bytes: &[u8]) -> &'static str {
         let dir = tempfile::tempdir().expect("dir");
         let p = dir.path().join("b");
         std::fs::write(&p, bytes).expect("write");
@@ -358,7 +358,7 @@ mod tests {
         Box::leak(r.sha256.into_boxed_str())
     }
 
-    fn test_list() -> Vec<Entry> {
+    pub(crate) fn test_list() -> Vec<Entry> {
         let base = Entry {
             id: "m-small",
             kind: Kind::Speech,
@@ -397,7 +397,7 @@ mod tests {
         ]
     }
 
-    fn server() -> String {
+    pub(crate) fn server() -> String {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
         std::thread::spawn(move || {
