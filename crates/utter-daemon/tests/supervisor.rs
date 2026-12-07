@@ -20,6 +20,8 @@ fn spec(file: &str, id: &str) -> LoadSpec {
         model_id: id.parse().expect("id"),
         model_path: format!("/models/{file}").into(),
         vad_path: None,
+        model_check: None,
+        vad_check: None,
     }
 }
 

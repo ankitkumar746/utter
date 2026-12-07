@@ -32,6 +32,13 @@ pub struct LoadSpec {
     pub model_path: PathBuf,
     /// The voice-activity model used for silence trimming, if installed.
     pub vad_path: Option<PathBuf>,
+    /// What the model file looked like when utter verified it; the engine opens it only
+    /// if it still matches (M5 review). `None` in tests of the pipe.
+    #[serde(default)]
+    pub model_check: Option<crate::verified::FileCheck>,
+    /// The same for the silence detector.
+    #[serde(default)]
+    pub vad_check: Option<crate::verified::FileCheck>,
 }
 
 /// Text that comes from the worker or the engine. It may contain anything, so its
@@ -293,6 +300,8 @@ mod tests {
             model_id: "m-1".parse().expect("model"),
             model_path: "/models/m-1.gguf".into(),
             vad_path: Some("/models/vad.gguf".into()),
+            model_check: None,
+            vad_check: None,
         }
     }
 

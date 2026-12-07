@@ -192,6 +192,61 @@ pub fn list(dir: &Path) -> io::Result<Vec<TranscriptionId>> {
     Ok(ids)
 }
 
+/// Waits for, then holds until dropped, the history folder's lock. The history thread
+/// takes it for each save and prune, `utter history clear` for the clear, so the two
+/// never interleave. A link in place of the folder is refused.
+pub fn lock(dir: &Path) -> io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let file = std::fs::File::from(rustix::fs::open(dir, flags, Mode::empty())?);
+    file.lock()?;
+    Ok(file)
+}
+
+/// Deletes every entry (the JSON first, as in pruning) and leftovers of interrupted
+/// saves, under the folder's lock. Other files are left. Returns how many entries were
+/// deleted; a missing folder has none.
+pub fn clear(dir: &Path) -> io::Result<usize> {
+    let _held = match lock(dir) {
+        Ok(held) => held,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let ids = list(dir)?;
+    for id in &ids {
+        remove_if_there(&dir.join(format!("{id}.json")))?;
+        remove_if_there(&dir.join(format!("{id}.wav")))?;
+    }
+    clean_leftovers(dir);
+    Ok(ids.len())
+}
+
+fn remove_if_there(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Removes temporary files and recordings without their JSON (interrupted saves).
+fn clean_leftovers(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let temp = name.starts_with('.') && name.ends_with(".tmp");
+        let orphan = name
+            .strip_suffix(".wav")
+            .filter(|id| id.parse::<TranscriptionId>().is_ok())
+            .is_some_and(|id| !dir.join(format!("{id}.json")).exists());
+        if temp || orphan {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 struct Worker {
     dir: PathBuf,
     /// `None` until the settings are known: nothing is pruned or saved before then.
@@ -202,9 +257,9 @@ struct Worker {
 
 impl Worker {
     fn run(mut self, rx: mpsc::Receiver<Msg>) {
-        match self.ensure_dir() {
-            Ok(()) => {
-                self.clean_leftovers();
+        match self.ensure_dir().and_then(|()| lock(&self.dir)) {
+            Ok(_held) => {
+                clean_leftovers(&self.dir);
                 self.prune();
             }
             Err(e) => self.logger.log(
@@ -218,7 +273,12 @@ impl Worker {
             match msg {
                 Msg::Save(entry, wav) => {
                     if self.keep.is_some_and(|k| k > 0) {
-                        if let Err(e) = self.write(&entry, &wav) {
+                        let held = self.ensure_dir().and_then(|()| lock(&self.dir));
+                        if let Err(e) = held.and_then(|_held| {
+                            let written = self.write(&entry, &wav);
+                            self.prune();
+                            written
+                        }) {
                             self.logger.log(
                                 LogLevel::Warn,
                                 LogEvent::HistoryWriteFailed {
@@ -227,13 +287,12 @@ impl Worker {
                                 },
                             );
                         }
-                        self.prune();
                     }
                     self.pending.fetch_sub(1, Ordering::SeqCst);
                 }
                 Msg::SetKeep(keep) => {
                     self.keep = Some(keep);
-                    if self.ensure_dir().is_ok() {
+                    if let Ok(_held) = self.ensure_dir().and_then(|()| lock(&self.dir)) {
                         self.prune();
                     }
                 }
@@ -292,25 +351,6 @@ impl Worker {
             let _ = std::fs::remove_file(&tmp);
         }
         written
-    }
-
-    /// Removes temporary files and recordings without their JSON (interrupted saves).
-    fn clean_leftovers(&self) {
-        let Ok(entries) = std::fs::read_dir(&self.dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            let temp = name.starts_with('.') && name.ends_with(".tmp");
-            let orphan = name
-                .strip_suffix(".wav")
-                .filter(|id| id.parse::<TranscriptionId>().is_ok())
-                .is_some_and(|id| !self.dir.join(format!("{id}.json")).exists());
-            if temp || orphan {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
     }
 
     /// Deletes the oldest entries beyond `keep`: the JSON first, so an interruption
@@ -417,6 +457,50 @@ mod tests {
             std::fs::read(s.dir.join(format!("{}.wav", entry(4).id))).expect("wav"),
             vec![7u8; 10]
         );
+    }
+
+    #[test]
+    fn a_save_waits_for_the_folder_lock() {
+        let s = setup();
+        let h = History::start(s.dir.clone(), 3, s.logger.clone());
+        h.flush();
+        let held = lock(&s.dir).expect("lock");
+        h.save(entry(1), wav(10));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(list(&s.dir).expect("list").is_empty(), "the save waits");
+        drop(held);
+        h.flush();
+        assert_eq!(list(&s.dir).expect("list"), vec![entry(1).id]);
+    }
+
+    #[test]
+    fn clear_removes_entries_and_leftovers_only() {
+        let s = setup();
+        let h = History::start(s.dir.clone(), 3, s.logger.clone());
+        for n in 0..2 {
+            h.save(entry(n), wav(10));
+        }
+        h.flush();
+        std::fs::write(s.dir.join(".x.wav.tmp"), b"t").expect("tmp");
+        std::fs::write(s.dir.join("notes.txt"), b"mine").expect("other");
+        assert_eq!(clear(&s.dir).expect("clear"), 2);
+        let left: Vec<_> = std::fs::read_dir(&s.dir)
+            .expect("dir")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("notes.txt")]);
+        assert_eq!(clear(&s.dir.join("missing")).expect("none"), 0);
+    }
+
+    #[test]
+    fn clear_refuses_a_linked_folder() {
+        let s = setup();
+        let real = s._tmp.path().join("elsewhere");
+        std::fs::create_dir(&real).expect("dir");
+        std::fs::write(real.join(format!("{}.json", entry(1).id)), b"{}").expect("json");
+        std::os::unix::fs::symlink(&real, &s.dir).expect("link");
+        assert!(clear(&s.dir).is_err());
+        assert!(real.join(format!("{}.json", entry(1).id)).exists());
     }
 
     #[test]

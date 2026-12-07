@@ -157,11 +157,18 @@ impl ClientStore {
     /// Replaces a client's token and returns the new one. The old token stops working
     /// once the daemon reloads its clients.
     pub fn rotate(&self, name: &ClientName) -> Result<Token, ClientError> {
+        self.rotate_taking(name).map(|(token, _)| token)
+    }
+
+    /// Like [`ClientStore::rotate`], also returning the token it replaced (read under
+    /// the same lock, so it is the one that stops working), if it was readable.
+    pub fn rotate_taking(&self, name: &ClientName) -> Result<(Token, Option<Token>), ClientError> {
         let _changing = self.lock_for_change()?;
         let path = self.path_of(name);
         if !path.exists() {
             return Err(ClientError::NotFound(name.clone()));
         }
+        let old = read_token_file(&path).ok().map(Token);
         let token = Token::generate()?;
         let tmp = self.write_temp(name, &token)?;
         std::fs::rename(&tmp.0, &path).map_err(|source| ClientError::Io {
@@ -169,15 +176,22 @@ impl ClientStore {
             source,
         })?;
         tmp.keep();
-        Ok(token)
+        Ok((token, old))
     }
 
     /// Deletes a client's token.
     pub fn revoke(&self, name: &ClientName) -> Result<(), ClientError> {
+        self.revoke_taking(name).map(|_| ())
+    }
+
+    /// Like [`ClientStore::revoke`], also returning the deleted token (read under the
+    /// same lock), if it was readable.
+    pub fn revoke_taking(&self, name: &ClientName) -> Result<Option<Token>, ClientError> {
         let _changing = self.lock_for_change()?;
         let path = self.path_of(name);
+        let old = read_token_file(&path).ok().map(Token);
         match std::fs::remove_file(&path) {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(old),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 Err(ClientError::NotFound(name.clone()))
             }
@@ -208,6 +222,17 @@ impl ClientStore {
             }
         }
         Ok(table)
+    }
+
+    /// Reads one client's token, as the daemon would (no links, private, well-formed).
+    /// `None` when it is missing or not usable.
+    pub fn read(&self, name: &ClientName) -> Option<Token> {
+        read_token_file(&self.path_of(name)).ok().map(Token)
+    }
+
+    /// The file holding a client's token.
+    pub fn token_path(&self, name: &ClientName) -> PathBuf {
+        self.path_of(name)
     }
 
     /// Waits for, then holds until dropped, the lock that makes add, rotate and revoke
@@ -574,6 +599,25 @@ mod tests {
         assert_eq!(table.verify(t.as_str()), None);
         assert_eq!(table.skipped().len(), 1);
         assert_eq!(table.skipped()[0].0, path);
+    }
+
+    #[test]
+    fn revoke_and_rotate_give_back_the_token_they_replaced() {
+        let (_d, _home, store) = store();
+        let first = store.add(&name("app")).expect("add");
+        let (second, old) = store.rotate_taking(&name("app")).expect("rotate");
+        assert_eq!(old.expect("old").as_str(), first.as_str());
+        let gone = store.revoke_taking(&name("app")).expect("revoke");
+        assert_eq!(gone.expect("old").as_str(), second.as_str());
+    }
+
+    #[test]
+    fn read_gives_back_the_token_add_made() {
+        let (_d, _home, store) = store();
+        let token = store.add(&name("cli")).expect("add");
+        let back = store.read(&name("cli")).expect("read");
+        assert_eq!(back.as_str(), token.as_str());
+        assert!(store.read(&name("nobody")).is_none());
     }
 
     #[test]

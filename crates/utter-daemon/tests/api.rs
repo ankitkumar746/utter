@@ -36,6 +36,8 @@ fn spec(file: &str) -> LoadSpec {
         model_id: "m-1".parse().expect("id"),
         model_path: format!("/models/{file}").into(),
         vad_path: file.contains("with-vad").then(|| "/models/vad.bin".into()),
+        model_check: None,
+        vad_check: None,
     }
 }
 
@@ -390,7 +392,7 @@ async fn health_fast_in_every_state() {
         best_of(&env, 20).await < Duration::from_millis(100),
         "ready"
     );
-    start_self_test(&env);
+    let self_test = start_self_test(&env);
     wait_for("loading", || {
         env.app.supervisor.snapshot().state == utter_daemon::health::State::Loading
     })
@@ -400,7 +402,8 @@ async fn health_fast_in_every_state() {
         best_of(&env, 20).await < Duration::from_millis(100),
         "loading"
     );
-    wait_for("loaded", || env.app.supervisor.snapshot().loaded).await;
+    // The self-test's jobs follow the load; until they end, other jobs get 503.
+    self_test.await.expect("self-test");
     let job = tokio::spawn({
         let audio = command_wav(3, 100);
         let sock = env.sock.clone();
@@ -742,7 +745,7 @@ async fn a_request_during_a_warm_up_is_served() {
 }
 
 /// Starts the self-test (state `loading` while the slow model loads).
-fn start_self_test(env: &Env) {
+fn start_self_test(env: &Env) -> tokio::task::JoinHandle<()> {
     use utter_daemon::selftest::{Clip, Clips, jobs};
     let clip = Clip {
         wav: plain_wav().into(),
@@ -754,7 +757,9 @@ fn start_self_test(env: &Env) {
     })
     .expect("jobs");
     let sup = env.app.supervisor.clone();
-    tokio::spawn(async move { sup.self_test(jobs).await });
+    tokio::spawn(async move {
+        let _ = sup.self_test(jobs).await;
+    })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

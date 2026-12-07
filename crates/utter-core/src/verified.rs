@@ -78,6 +78,56 @@ pub fn save(path: &Path, verified: &Verified) -> io::Result<()> {
     write_atomic(path, &bytes)
 }
 
+/// A verified file's cheap signature, handed to the worker so it can check the file it
+/// opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileCheck {
+    /// Size in bytes.
+    pub size: u64,
+    /// Modification time, seconds.
+    pub mtime: i64,
+    /// Nanoseconds part of the modification time.
+    pub mtime_nsec: i64,
+    /// Inode number.
+    pub ino: u64,
+}
+
+impl FileCheck {
+    /// The signature in a verification record.
+    pub fn of(record: &FileRecord) -> FileCheck {
+        FileCheck {
+            size: record.size,
+            mtime: record.mtime,
+            mtime_nsec: record.mtime_nsec,
+            ino: record.ino,
+        }
+    }
+}
+
+/// Opens `path` (not following a link) and keeps it open only if it is a regular file
+/// matching `check`. Reading the open file then reads exactly what was checked, even if
+/// the name is replaced afterwards.
+pub fn open_checked(path: &Path, check: &FileCheck) -> io::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path)?;
+    let m = file.metadata()?;
+    let same = m.is_file()
+        && m.size() == check.size
+        && m.mtime() == check.mtime
+        && m.mtime_nsec() == check.mtime_nsec
+        && m.ino() == check.ino;
+    if same {
+        Ok(file)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the file changed since utter checked it",
+        ))
+    }
+}
+
 /// Whether the file at `path` is still the one `record` describes: a regular file (not a
 /// link) with the same size, modification time and inode.
 pub fn still_matches(record: &FileRecord, path: &Path) -> bool {
@@ -214,6 +264,31 @@ mod tests {
             (r.size, r.mtime, r.mtime_nsec)
         );
         assert!(!still_matches(&r, &p), "only the inode tells them apart");
+    }
+
+    #[test]
+    fn open_checked_opens_only_the_recorded_file() {
+        let dir = tempfile::tempdir().expect("dir");
+        let p = dir.path().join("m.gguf");
+        std::fs::write(&p, b"model").expect("write");
+        let r = hash_file(&p, |_| {}).expect("hash");
+        let check = FileCheck::of(&r);
+        let file = open_checked(&p, &check).expect("the recorded file opens");
+        assert_eq!(file.metadata().expect("meta").len(), 5);
+
+        std::fs::write(&p, b"model, changed").expect("change");
+        assert!(
+            open_checked(&p, &check).is_err(),
+            "a changed file is refused"
+        );
+
+        let link = dir.path().join("link.gguf");
+        std::os::unix::fs::symlink(&p, &link).expect("link");
+        let r = hash_file(&p, |_| {}).expect("hash");
+        assert!(
+            open_checked(&link, &FileCheck::of(&r)).is_err(),
+            "a link is refused"
+        );
     }
 
     #[test]

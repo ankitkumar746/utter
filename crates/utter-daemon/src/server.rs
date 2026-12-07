@@ -28,6 +28,9 @@ pub struct ServerOptions {
     pub silent_drop_after: Duration,
     /// The only user ID allowed to connect.
     pub expected_uid: u32,
+    /// Time to deliver a reply once it is ready; a client that never reads is then
+    /// closed (10 s).
+    pub write_window: Duration,
 }
 
 impl Default for ServerOptions {
@@ -36,6 +39,7 @@ impl Default for ServerOptions {
             request_window: Duration::from_secs(2),
             silent_drop_after: Duration::from_secs(1),
             expected_uid: rustix::process::getuid().as_raw(),
+            write_window: Duration::from_secs(10),
         }
     }
 }
@@ -168,6 +172,7 @@ pub async fn serve(
             evicted,
             handler.clone(),
             opts.request_window,
+            opts.write_window,
         ));
     }
 }
@@ -198,13 +203,19 @@ async fn serve_connection(
     evicted: crate::pools::Evicted,
     handler: Handler,
     request_window: Duration,
+    write_window: Duration,
 ) {
+    // Set when the reply is ready; from then the client has `write_window` to take it.
+    let replied = Arc::new(tokio::sync::Notify::new());
+    let ready = replied.clone();
     let service = hyper::service::service_fn(move |req| {
         let conn = conn.clone();
         let handler = handler.clone();
+        let ready = ready.clone();
         async move {
             conn.arrival.spoke();
             let response = handler(req, conn).await;
+            ready.notify_one();
             if response.extensions().get::<Silent>().is_some() {
                 return Err(Silent);
             }
@@ -221,6 +232,10 @@ async fn serve_connection(
     tokio::select! {
         _ = connection => {}
         Ok(()) = evicted => {}
+        () = async {
+            replied.notified().await;
+            tokio::time::sleep(write_window).await;
+        } => {}
     }
 }
 
@@ -258,6 +273,10 @@ mod tests {
                         }
                         None => reply(429),
                     },
+                    "/big" => Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from(vec![b'x'; 8 << 20])))
+                        .unwrap_or_default(),
                     "/wait-hangup" => {
                         use http_body_util::BodyExt;
                         let _ = req.into_body().collect().await;
@@ -323,6 +342,31 @@ mod tests {
         let mut out = Vec::new();
         let _ = tokio::time::timeout(Duration::from_secs(8), s.read_to_end(&mut out)).await;
         String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// A client that asks and then never reads cannot hold its connection open.
+    #[tokio::test]
+    async fn a_reply_nobody_reads_is_dropped_after_the_write_window() {
+        let r = start(
+            3,
+            ServerOptions {
+                write_window: Duration::from_millis(300),
+                ..opts()
+            },
+        )
+        .await;
+        let mut s = UnixStream::connect(&r.path).await.expect("connect");
+        s.write_all(b"GET /big HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .expect("send");
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let got = read_all(&mut s).await;
+        assert!(
+            got.len() < 8 << 20,
+            "the reply was cut off: {} bytes",
+            got.len()
+        );
+        let _ = r.stop.send(true);
     }
 
     #[tokio::test]
