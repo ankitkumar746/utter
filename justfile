@@ -6,7 +6,7 @@ default:
     @just --list
 
 # Everything that must pass before a push.
-check: fmt-check lint test deny test-model golden
+check: fmt-check lint test deny notices-check test-model golden
 
 # Formatting, without changing files.
 fmt-check:
@@ -65,6 +65,21 @@ install:
 # Dependency licences, security advisories and sources.
 deny:
     cargo deny check
+
+# Write THIRD-PARTY-LICENSES.md (the Rust libraries' licences) from the dependency tree.
+notices:
+    cargo about generate --workspace about.hbs -o THIRD-PARTY-LICENSES.md
+
+# Fails when THIRD-PARTY-LICENSES.md is out of date (run `just notices`).
+notices-check:
+    #!/bin/sh
+    tmp=$(mktemp)
+    trap 'rm -f "$tmp"' EXIT
+    cargo about generate --workspace about.hbs -o "$tmp" 2>/dev/null || exit 1
+    if ! cmp -s "$tmp" THIRD-PARTY-LICENSES.md; then
+        echo "THIRD-PARTY-LICENSES.md is out of date; run \`just notices\`" >&2
+        exit 1
+    fi
 
 # Use the repo's git hooks (run once after cloning).
 hooks:

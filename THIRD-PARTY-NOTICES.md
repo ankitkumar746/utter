@@ -1,5 +1,9 @@
 # Third-party notices
 
+The licences of the Rust libraries utter is built from (including the speech engine,
+transcribe.cpp, and the C++ code it bundles) are in `THIRD-PARTY-LICENSES.md`, generated
+from the dependency tree. This file covers data and models.
+
 ## LibriSpeech (self-test clips)
 
 `crates/utter/assets/selftest/` holds excerpts of the LibriSpeech ASR corpus, built
