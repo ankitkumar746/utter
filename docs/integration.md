@@ -61,13 +61,13 @@ curl --unix-socket ~/.utter/utter.sock http://utter/v1/health
 - No token is needed, so your app can show utter's status before it is set up.
 - Health always answers within 100 ms, even while a model loads or a job runs. Use it
   for an online/offline indicator.
-- `state` is one of `starting`, `loading`, `ready`, `error`. Show `starting` and
-  `loading` as "getting ready" (a first start or a model test takes about half a
-  minute), `error` as unavailable with its `detail`, and `ready` as available. `"v1"`
-  missing from `api` means this utter cannot serve your app.
-- **Offline** means a check failed: the socket file is missing, the connection is
+- `state` is one of `starting`, `loading`, `ready`, `error`. Treat anything other than
+  `ready`, or `"v1"` missing from `api`, as offline: don't send work. How you word it
+  for the user is up to you; for example `starting` and `loading` as "getting ready" (a
+  first start or a model test takes about half a minute) and `error` with its `detail`.
+- A **failed check** is when the socket file is missing, the connection is
   refused or closed without an answer, no answer came within 1 second, or the answer was
-  not a 200 with JSON. Show utter as offline only after **two
+  not a 200 with JSON. Show utter as offline for that reason only after **two
   failed checks in a row**, so a restart (`utter restart` takes a few seconds) does not
   flicker. Checking every 5 seconds while your app's utter indicator is visible is
   plenty; health costs utter almost nothing.
@@ -123,8 +123,9 @@ Lines end in `\r\n`. utter answers with a `Content-Length` and closes the connec
 **Timeouts on your side.** A transcription answers in about a tenth of the recording's
 length on an Apple-silicon Mac, plus up to a second (or a few) if the model has to load.
 utter limits jobs itself and answers 504 when one runs too long (`GET /v1/status` shows
-the limit for a 1-minute clip), so give your read a generous timeout, such as 3 minutes,
-and let the user cancel instead.
+the limit for a 1-minute clip), so give your read a generous timeout, such as 4 minutes
+(a model load may take up to a minute, and a 5-minute clip's limit on a slow Mac up to
+about 3), and let the user cancel instead.
 
 The body is `multipart/form-data` with:
 

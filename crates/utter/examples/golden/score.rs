@@ -9,8 +9,8 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 use utter_core::wer::Reference;
 
-/// More than this many points worse (and more than one word) fails a clip.
-pub const WORSE_POINTS: f64 = 0.05;
+/// More than this many points worse (and at least two more words) fails a clip.
+pub const WORSE_POINTS: usize = 5;
 /// A public speech clip with more errors than this share fails even with no change.
 pub const PUBLIC_CEILING: f64 = 0.10;
 
@@ -47,10 +47,14 @@ pub struct Outcome {
     pub terms_hit: usize,
     pub ms: u64,
     pub audio_ms: u64,
-    pub speech_ms: u64,
+    /// Speech left after trimming; `None` when utter did not trim (no silence detector).
+    pub speech_ms: Option<u64>,
     /// The worker's peak memory since it started (not this clip's alone).
     pub peak_mb: Option<u64>,
     pub hints_used: bool,
+    /// Why the clip could not run (an HTTP status and code, never text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
     pub ref_hash: String,
     pub audio_hash: String,
     /// What the model wrote. Kept out of every report line.
@@ -91,8 +95,12 @@ pub enum Verdict {
     NoBaseline,
     /// The reference text or the audio differs from the baseline's.
     Changed,
+    /// More errors than the baseline, within the tolerance.
+    SlightlyWorse,
     Worse,
     OverCeiling,
+    /// The clip could not be sent or utter refused it.
+    NotRun,
     /// Generated silence in which utter found speech.
     HeardSilence,
 }
@@ -106,6 +114,7 @@ impl Verdict {
                 | Verdict::Worse
                 | Verdict::OverCeiling
                 | Verdict::HeardSilence
+                | Verdict::NotRun
         )
     }
 
@@ -116,16 +125,21 @@ impl Verdict {
             Verdict::New => "new",
             Verdict::NoBaseline => "FAIL no baseline",
             Verdict::Changed => "FAIL changed",
+            Verdict::SlightlyWorse => "slightly worse",
             Verdict::Worse => "FAIL worse",
+            Verdict::NotRun => "FAIL not run",
             Verdict::OverCeiling => "FAIL over 10%",
-            Verdict::HeardSilence => "FAIL heard speech",
+            Verdict::HeardSilence => "FAIL silence not found",
         }
     }
 }
 
 /// Judges one outcome against its baseline entry.
 pub fn judge(clip: &Clip, o: &Outcome, base: Option<&Outcome>) -> Verdict {
-    if clip.expect_no_speech && o.speech_ms > 0 {
+    if o.failed.is_some() {
+        return Verdict::NotRun;
+    }
+    if clip.expect_no_speech && o.speech_ms != Some(0) {
         return Verdict::HeardSilence;
     }
     if clip.set == Set::Public && o.words > 0 && o.rate() > PUBLIC_CEILING && o.errors >= 2 {
@@ -140,13 +154,36 @@ pub fn judge(clip: &Clip, o: &Outcome, base: Option<&Outcome>) -> Verdict {
     if b.ref_hash != o.ref_hash || b.audio_hash != o.audio_hash {
         return Verdict::Changed;
     }
-    if o.errors >= b.errors + 2 && o.rate() - b.rate() > WORSE_POINTS {
+    let more = o.errors.saturating_sub(b.errors);
+    // Integer form of "more than 5 points": more / words > 5 / 100.
+    let over_points = more * 100 > WORSE_POINTS * o.words;
+    if (o.words == 0 && more > 0) || (more >= 2 && over_points) {
         Verdict::Worse
+    } else if more > 0 {
+        Verdict::SlightlyWorse
     } else if o.errors < b.errors {
         Verdict::Better
     } else {
         Verdict::Same
     }
+}
+
+/// Whether a whole set got more than one point worse than its baseline, counting only
+/// clips that ran and are unchanged since it. Returns (errors before, errors now, words).
+pub fn drift(outcomes: &[&Outcome], base: &Baseline) -> Option<(usize, usize, usize)> {
+    let (mut before, mut now, mut words) = (0, 0, 0);
+    for o in outcomes {
+        let Some(b) = base.clips.get(&o.name) else {
+            continue;
+        };
+        if o.failed.is_some() || b.ref_hash != o.ref_hash || b.audio_hash != o.audio_hash {
+            continue;
+        }
+        before += b.errors;
+        now += o.errors;
+        words += o.words;
+    }
+    (now.saturating_sub(before) * 100 > words.max(1)).then_some((before, now, words))
 }
 
 pub fn header() -> String {
@@ -282,9 +319,10 @@ mod tests {
             terms_hit: 0,
             ms: 100,
             audio_ms: 1000,
-            speech_ms: 900,
+            speech_ms: Some(900),
             peak_mb: Some(150),
             hints_used: false,
+            failed: None,
             ref_hash: "r".into(),
             audio_hash: "a".into(),
             text: "SECRET WORDS".into(),
@@ -295,13 +333,22 @@ mod tests {
     fn worse_needs_five_points_and_two_more_words() {
         let c = clip(Set::Private);
         // 40 words: 2 more errors is 5 points, not more than 5.
-        assert_eq!(judge(&c, &out(40, 2), Some(&out(40, 0))), Verdict::Same);
+        assert_eq!(
+            judge(&c, &out(40, 2), Some(&out(40, 0))),
+            Verdict::SlightlyWorse
+        );
         assert_eq!(judge(&c, &out(40, 3), Some(&out(40, 0))), Verdict::Worse);
         // 4 words: one more error is 25 points, but only one word.
-        assert_eq!(judge(&c, &out(4, 1), Some(&out(4, 0))), Verdict::Same);
+        assert_eq!(
+            judge(&c, &out(4, 1), Some(&out(4, 0))),
+            Verdict::SlightlyWorse
+        );
         assert_eq!(judge(&c, &out(4, 2), Some(&out(4, 0))), Verdict::Worse);
         // 300 words: 10 more errors is 3.3 points.
-        assert_eq!(judge(&c, &out(300, 12), Some(&out(300, 2))), Verdict::Same);
+        assert_eq!(
+            judge(&c, &out(300, 12), Some(&out(300, 2))),
+            Verdict::SlightlyWorse
+        );
         assert_eq!(judge(&c, &out(40, 1), Some(&out(40, 2))), Verdict::Better);
     }
 
@@ -339,13 +386,85 @@ mod tests {
         let mut c = clip(Set::Public);
         c.expect_no_speech = true;
         let mut o = out(0, 0);
-        o.speech_ms = 0;
+        o.speech_ms = Some(0);
         assert_eq!(judge(&c, &o, Some(&o.clone())), Verdict::Same);
-        o.speech_ms = 300;
+        o.speech_ms = Some(300);
         assert_eq!(judge(&c, &o, Some(&out(0, 0))), Verdict::HeardSilence);
         let c = clip(Set::Private);
         assert_eq!(judge(&c, &out(0, 2), Some(&out(0, 0))), Verdict::Worse);
-        assert_eq!(judge(&c, &out(0, 1), Some(&out(0, 0))), Verdict::Same);
+        assert_eq!(
+            judge(&c, &out(0, 1), Some(&out(0, 0))),
+            Verdict::Worse,
+            "a clip with nothing to say fails on any new word"
+        );
+        assert_eq!(judge(&c, &out(0, 1), Some(&out(0, 1))), Verdict::Same);
+    }
+
+    #[test]
+    fn silence_must_be_checked_not_assumed() {
+        let mut c = clip(Set::Public);
+        c.expect_no_speech = true;
+        let mut o = out(0, 0);
+        o.speech_ms = None;
+        assert_eq!(
+            judge(&c, &o, Some(&o.clone())),
+            Verdict::HeardSilence,
+            "no silence detector means no check"
+        );
+    }
+
+    #[test]
+    fn the_five_point_boundary_is_exact() {
+        let c = clip(Set::Private);
+        // 40 words: 2 more is exactly 5 points, which is not more than 5.
+        assert_eq!(
+            judge(&c, &out(40, 8), Some(&out(40, 6))),
+            Verdict::SlightlyWorse
+        );
+        assert_eq!(
+            judge(&c, &out(40, 2), Some(&out(40, 0))),
+            Verdict::SlightlyWorse
+        );
+        assert_eq!(judge(&c, &out(40, 9), Some(&out(40, 6))), Verdict::Worse);
+        assert!(!Verdict::SlightlyWorse.fails());
+    }
+
+    #[test]
+    fn a_clip_that_could_not_run_fails() {
+        let mut o = out(20, 0);
+        o.failed = Some("utter answered 413".into());
+        let v = judge(&clip(Set::Private), &o, Some(&out(20, 0)));
+        assert_eq!(v, Verdict::NotRun);
+        assert!(v.fails());
+    }
+
+    #[test]
+    fn a_set_that_drifts_more_than_a_point_fails() {
+        let base = |pairs: &[(usize, usize)]| Baseline {
+            model: "m".into(),
+            utter_build: String::new(),
+            clips: pairs
+                .iter()
+                .enumerate()
+                .map(|(i, (w, e))| {
+                    let mut o = out(*w, *e);
+                    o.name = format!("c{i}");
+                    (o.name.clone(), o)
+                })
+                .collect(),
+        };
+        let now = |pairs: &[(usize, usize)]| -> Vec<Outcome> {
+            base(pairs).clips.into_values().collect()
+        };
+        // 10 clips of 20 words, each one word worse: 0% -> 5%.
+        let b = base(&[(20, 0); 10]);
+        let n = now(&[(20, 1); 10]);
+        assert!(drift(&n.iter().collect::<Vec<_>>(), &b).is_some());
+        // One word over 200: 0.5 points.
+        let mut one = vec![(20, 0); 10];
+        one[0] = (20, 1);
+        let n = now(&one);
+        assert!(drift(&n.iter().collect::<Vec<_>>(), &b).is_none());
     }
 
     #[test]

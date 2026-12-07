@@ -162,7 +162,9 @@ and clicking one opens an empty Script Editor window: close it and run `utter st
   never audio or text.
 - What it cannot protect against: other software already running as your user (it can
   read the token files and kept recordings), and the administrator (root). Time Machine
-  and other backups copy `~/.utter` like any folder, tokens and kept recordings included.
+  and other backups copy `~/.utter` like any folder, tokens and kept recordings included,
+  and the golden recordings in `~/Library/Application Support/utter/golden/` if you made
+  any (see `docs/development.md`).
   A crash report from macOS can hold file paths and a few raw values from memory, not
   recordings.
 

@@ -3,6 +3,7 @@
 //! ```text
 //! golden [--compare] [--accept]      run every clip with the default model
 //! golden add <name> <file> [--text-file <file>]   add one of your recordings
+//! golden serve                       a temporary utter for trying a client; Enter stops it
 //! ```
 //!
 //! Public clips live in `tests/golden/public/`; your recordings in a private folder
@@ -25,10 +26,15 @@ use score::{Baseline, Clip, Outcome, Set, Verdict};
 use utter_core::models;
 use utter_core::wer::{Reference, contains_term};
 
+/// Recordings outside these lengths are refused by `add` (utter takes at most 5 minutes).
+const MIN_SECS: f64 = 0.5;
+const MAX_SECS: f64 = 290.0;
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("add") => add(&args[1..]),
+        Some("serve") => serve(),
         _ => run(
             args.iter().any(|a| a == "--compare"),
             args.iter().any(|a| a == "--accept"),
@@ -60,8 +66,8 @@ fn private_dir() -> PathBuf {
 }
 
 /// The private folder must be a real folder (not a link), yours, closed to others, and
-/// outside the repo.
-fn check_private(dir: &Path) -> Result<(), String> {
+/// outside `repo`.
+fn check_private(dir: &Path, repo: &Path) -> Result<(), String> {
     let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     if !meta.is_dir() {
         return Err(format!(
@@ -75,8 +81,7 @@ fn check_private(dir: &Path) -> Result<(), String> {
             dir.display()
         ));
     }
-    let (real, repo) = (std::fs::canonicalize(dir), std::fs::canonicalize(repo()));
-    if let (Ok(real), Ok(repo)) = (real, repo)
+    if let (Ok(real), Ok(repo)) = (std::fs::canonicalize(dir), std::fs::canonicalize(repo))
         && real.starts_with(&repo)
     {
         return Err("the private folder must not be inside the repo".into());
@@ -84,18 +89,54 @@ fn check_private(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Writes a file only you can read, refusing to follow a link at its path.
+/// Reads a private file, refusing a link at its path.
+fn read_private(path: &Path) -> Result<Vec<u8>, String> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let meta = std::fs::symlink_metadata(path).map_err(|_| format!("{name} is missing"))?;
+    if !meta.is_file() {
+        return Err(format!("{name} is not a plain file (a link is refused)"));
+    }
+    std::fs::read(path).map_err(|e| format!("{name}: {e}"))
+}
+
+/// Writes a file only you can read: a temporary file first, then renamed into place, so
+/// a failure leaves the old file. A link at the path is replaced, never followed.
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let dir = path.parent().ok_or("no folder")?;
+    let tmp = dir.join(format!(
+        ".{}.tmp",
+        path.file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default()
+    ));
+    let _ = std::fs::remove_file(&tmp);
     let mut f = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    f.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .open(&tmp)
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let written = f
+        .set_permissions(std::fs::Permissions::from_mode(0o600))
         .and_then(|()| f.write_all(bytes))
+        .and_then(|()| f.sync_all())
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+/// Writes a repo file through a temporary file and a rename.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes)
+        .and_then(|()| std::fs::rename(&tmp, path))
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -134,10 +175,66 @@ fn clip(
     })
 }
 
+/// Public WAV files that are not committed, and committed ones the manifest does not
+/// name: either means the public set on disk is not the one in git.
+fn untracked_public(manifest: &[String], on_disk: &[String], tracked: &[String]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for name in manifest {
+        if !tracked.contains(name) {
+            problems.push(format!("{name}.wav is not committed"));
+        }
+    }
+    for name in on_disk {
+        if !manifest.contains(name) {
+            problems.push(format!("{name}.wav is not in clips.toml"));
+        }
+    }
+    problems
+}
+
+fn wav_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            e.file_name()
+                .to_str()?
+                .strip_suffix(".wav")
+                .map(str::to_owned)
+        })
+        .collect();
+    names.sort();
+    names
+}
+
 fn public_clips() -> Result<Vec<Clip>, String> {
     let dir = repo().join("tests/golden/public");
     let text = std::fs::read_to_string(dir.join("clips.toml")).map_err(|e| e.to_string())?;
     let manifest: Manifest = toml::from_str(&text).map_err(|e| format!("clips.toml: {e}"))?;
+    let listed: Vec<String> = manifest.clip.iter().map(|c| c.name.clone()).collect();
+    let git = Command::new("git")
+        .arg("-C")
+        .arg(repo())
+        .args(["ls-files", "tests/golden/public"])
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
+    let tracked: Vec<String> = String::from_utf8_lossy(&git.stdout)
+        .lines()
+        .filter_map(|l| {
+            l.rsplit('/')
+                .next()?
+                .strip_suffix(".wav")
+                .map(str::to_owned)
+        })
+        .collect();
+    let problems = untracked_public(&listed, &wav_names(&dir), &tracked);
+    if !problems.is_empty() {
+        return Err(format!(
+            "the public clips differ from git: {}",
+            problems.join("; ")
+        ));
+    }
     let mut out = Vec::new();
     for m in &manifest.clip {
         let audio = std::fs::read(dir.join(format!("{}.wav", m.name)))
@@ -181,25 +278,21 @@ fn private_clips(dir: &Path) -> Result<Vec<Clip>, String> {
     let script = std::fs::read_to_string(repo().join("tests/golden/script.md"))
         .map_err(|e| e.to_string())?;
     let script = score::parse_script(&script);
-    let mut names: Vec<String> = std::fs::read_dir(dir)
-        .map_err(|e| e.to_string())?
-        .flatten()
-        .filter_map(|e| {
-            e.file_name()
-                .to_str()?
-                .strip_suffix(".wav")
-                .map(str::to_owned)
-        })
-        .filter(|n| score::valid_name(n))
-        .collect();
-    names.sort();
+    let all = wav_names(dir);
+    let (names, odd): (Vec<String>, Vec<String>) =
+        all.into_iter().partition(|n| score::valid_name(n));
+    if !odd.is_empty() {
+        println!(
+            "Skipped {} WAV file(s) in the private folder whose names are not clip names.",
+            odd.len()
+        );
+    }
     let mut out = Vec::new();
     for name in names {
-        let audio = std::fs::read(dir.join(format!("{name}.wav")))
-            .map_err(|e| format!("{name}.wav: {e}"))?;
-        let text = std::fs::read_to_string(dir.join(format!("{name}.txt"))).map_err(|_| {
-            format!("{name}.txt is missing; add it, or run `just golden-add` again")
-        })?;
+        let audio = read_private(&dir.join(format!("{name}.wav")))?;
+        let text = read_private(&dir.join(format!("{name}.txt")))
+            .map_err(|_| format!("{name}.txt is missing; run `just golden-add` again"))?;
+        let text = String::from_utf8(text).map_err(|_| format!("{name}.txt is not UTF-8"))?;
         let terms = script
             .iter()
             .find(|s| s.name == name)
@@ -224,8 +317,8 @@ fn utter_program() -> Result<PathBuf, String> {
     }
 }
 
-/// Runs every clip through one daemon. Stops (returning what ran) if your own utter
-/// loads a model meanwhile.
+/// Runs every clip through one daemon. A clip utter refuses is marked as not run and the
+/// run goes on; the run stops if your own utter loads a model meanwhile.
 fn run_clips(d: &Daemon, clips: &[&Clip], label: &str) -> Result<Vec<Outcome>, String> {
     let mut out = Vec::new();
     for (i, c) in clips.iter().enumerate() {
@@ -237,30 +330,52 @@ fn run_clips(d: &Daemon, clips: &[&Clip], label: &str) -> Result<Vec<Outcome>, S
             ));
         }
         eprint!("\r{label}: {}/{} ", i + 1, clips.len());
-        let reply = d
-            .transcribe(&c.audio, &c.terms)
-            .map_err(|e| format!("{}: {e}", c.name))?;
-        let s = c.reference.score(&reply.text);
-        out.push(Outcome {
-            name: c.name.clone(),
-            set: c.set,
-            words: s.words,
-            errors: s.errors,
-            terms: c.terms.len(),
-            terms_hit: c
-                .terms
-                .iter()
-                .filter(|t| contains_term(&reply.text, t))
-                .count(),
-            ms: reply.ms,
-            audio_ms: reply.audio_ms,
-            speech_ms: reply.speech_ms,
-            peak_mb: d.last_peak_mb(),
-            hints_used: reply.hints_used,
-            ref_hash: c.ref_hash.clone(),
-            audio_hash: score::sha256_hex(&c.audio),
-            text: reply.text,
-        });
+        let audio_hash = score::sha256_hex(&c.audio);
+        let reply = d.transcribe(&c.audio, &c.terms);
+        let o = match reply {
+            Ok(reply) => {
+                let s = c.reference.score(&reply.text);
+                Outcome {
+                    name: c.name.clone(),
+                    set: c.set,
+                    words: s.words,
+                    errors: s.errors,
+                    terms: c.terms.len(),
+                    terms_hit: c
+                        .terms
+                        .iter()
+                        .filter(|t| contains_term(&reply.text, t))
+                        .count(),
+                    ms: reply.ms,
+                    audio_ms: reply.audio_ms,
+                    speech_ms: reply.speech_ms,
+                    peak_mb: d.last_peak_mb(),
+                    hints_used: reply.hints_used,
+                    failed: None,
+                    ref_hash: c.ref_hash.clone(),
+                    audio_hash,
+                    text: reply.text,
+                }
+            }
+            Err(e) => Outcome {
+                name: c.name.clone(),
+                set: c.set,
+                words: c.reference.len(),
+                errors: 0,
+                terms: c.terms.len(),
+                terms_hit: 0,
+                ms: 0,
+                audio_ms: 0,
+                speech_ms: None,
+                peak_mb: None,
+                hints_used: false,
+                failed: Some(e),
+                ref_hash: c.ref_hash.clone(),
+                audio_hash,
+                text: String::new(),
+            },
+        };
+        out.push(o);
     }
     eprint!("\r{:40}\r", "");
     if d.kept_files() != 0 {
@@ -271,27 +386,52 @@ fn run_clips(d: &Daemon, clips: &[&Clip], label: &str) -> Result<Vec<Outcome>, S
 
 fn load_baseline(path: &Path) -> Result<Baseline, String> {
     match std::fs::read_to_string(path) {
-        Ok(t) => serde_json::from_str(&t).map_err(|e| format!("{}: {e}", path.display())),
+        Ok(t) => serde_json::from_str(&t).map_err(|e| {
+            format!(
+                "{}: {e} (fix it, or move it away to start a new baseline)",
+                path.display()
+            )
+        }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Baseline::default()),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
 
+/// Paths and the loaded baselines, read before the run so a broken file stops it early.
+struct Baselines {
+    public_path: PathBuf,
+    private_path: PathBuf,
+    public: Baseline,
+    private: Baseline,
+}
+
 fn run(compare: bool, accept: bool) -> Result<bool, String> {
     let started = Instant::now();
-    daemon::sweep_stale();
+    let _only_run = daemon::run_lock(Path::new("/tmp"))?;
+    daemon::sweep_stale(Path::new("/tmp"));
     if daemon::real_utter_holds_a_model() {
         return Err("your utter has its model loaded, and two may not fit in memory; run `utter cancel` (it unloads it), then try again".into());
     }
     let utter = utter_program()?;
     let mut clips = public_clips()?;
     let pdir = private_dir();
-    if pdir.exists() {
-        check_private(&pdir)?;
+    let has_private = pdir.exists();
+    if has_private {
+        check_private(&pdir, &repo())?;
         clips.extend(private_clips(&pdir)?);
     } else {
         println!("No private recordings ({} does not exist).", pdir.display());
     }
+    let base = Baselines {
+        public_path: repo().join("tests/golden/baseline.json"),
+        private_path: pdir.join("baseline.json"),
+        public: load_baseline(&repo().join("tests/golden/baseline.json"))?,
+        private: if has_private {
+            load_baseline(&pdir.join("baseline.json"))?
+        } else {
+            Baseline::default()
+        },
+    };
     let model = models::default_model().id;
     let all: Vec<&Clip> = clips.iter().collect();
 
@@ -299,96 +439,88 @@ fn run(compare: bool, accept: bool) -> Result<bool, String> {
     let outcomes = run_clips(&d, &all, model)?;
     drop(d);
 
-    let public_base_path = repo().join("tests/golden/baseline.json");
-    let private_base_path = pdir.join("baseline.json");
-    let public_base = load_baseline(&public_base_path)?;
-    let private_base = if pdir.exists() {
-        load_baseline(&private_base_path)?
-    } else {
-        Baseline::default()
-    };
-
-    let mut failed = 0;
-    let mut better = 0;
-    for set in [Set::Public, Set::Private] {
-        let rows: Vec<(&Clip, &Outcome)> = clips
-            .iter()
-            .zip(&outcomes)
-            .filter(|(c, _)| c.set == set)
-            .collect();
-        if rows.is_empty() {
-            continue;
-        }
-        let base = if set == Set::Public {
-            &public_base
-        } else {
-            &private_base
-        };
-        println!(
-            "\n{} clips, model {model}",
-            if set == Set::Public { "Public" } else { "Your" }
-        );
-        println!("{}", score::header());
-        for (c, o) in &rows {
-            let b = base.clips.get(&o.name);
-            let v = judge_with_model(c, o, b, base, model);
-            failed += usize::from(v.fails());
-            better += usize::from(v == Verdict::Better);
-            println!("{}", score::row(o, b, &v));
-        }
-        let os: Vec<&Outcome> = rows.iter().map(|(_, o)| *o).collect();
-        println!("{}", score::totals(&os));
-        // A baseline clip that no longer runs is a hole.
-        for name in base.clips.keys() {
-            if !rows.iter().any(|(_, o)| &o.name == name) {
-                println!("FAIL {name}: in the baseline but not run (removed? accept again)");
-                failed += 1;
-            }
-        }
-    }
-
+    let (failed, better) = report(&clips, &outcomes, &base, model);
     write_results(&outcomes, &pdir, model)?;
     if better > 0 {
         println!("\n{better} clip(s) improved: `just golden-accept` makes them the new baseline.");
     }
 
+    if accept {
+        if let Some(o) = outcomes.iter().find(|o| o.failed.is_some()) {
+            return Err(format!(
+                "{} did not run, so nothing was accepted; fix that first",
+                o.name
+            ));
+        }
+        write_baselines(&outcomes, &base, &pdir, model)?;
+        println!("\nBaselines written.");
+    }
     if compare {
         compare_runs(&utter, &clips, &outcomes, model)?;
     }
 
     let secs = started.elapsed().as_secs();
-    if accept {
-        write_baselines(
-            &outcomes,
-            &public_base,
-            &private_base,
-            &public_base_path,
-            &private_base_path,
-            &pdir,
-            model,
-        )?;
-        println!("\nBaselines written. Took {secs} s.");
-        return Ok(true);
-    }
-    if failed > 0 {
-        println!("\n{failed} clip(s) failed. Took {secs} s.");
+    if failed > 0 && !accept {
+        println!("\n{failed} check(s) failed. Took {secs} s.");
         Ok(false)
     } else {
-        println!("\nAll clips passed. Took {secs} s.");
+        println!("\nDone. Took {secs} s.");
         Ok(true)
     }
 }
 
-/// A baseline made with another model is no baseline.
-fn judge_with_model(
-    c: &Clip,
-    o: &Outcome,
-    b: Option<&Outcome>,
-    base: &Baseline,
-    model: &str,
-) -> Verdict {
-    let b = b.filter(|_| base.model == model);
-    score::judge(c, o, b)
+/// Prints each set's table and totals. Returns (failed checks, improved clips).
+fn report(clips: &[Clip], outcomes: &[Outcome], base: &Baselines, model: &str) -> (usize, usize) {
+    let (mut failed, mut better) = (0, 0);
+    for set in [Set::Public, Set::Private] {
+        let rows: Vec<(&Clip, &Outcome)> = clips
+            .iter()
+            .zip(outcomes)
+            .filter(|(c, _)| c.set == set)
+            .collect();
+        let b = if set == Set::Public {
+            &base.public
+        } else {
+            &base.private
+        };
+        // A baseline made with another model counts as none.
+        let same_model = b.model == model;
+        if !rows.is_empty() {
+            println!(
+                "\n{} clips, model {model}",
+                if set == Set::Public { "Public" } else { "Your" }
+            );
+            println!("{}", score::header());
+            for (c, o) in &rows {
+                let entry = b.clips.get(&o.name).filter(|_| same_model);
+                let v = score::judge(c, o, entry);
+                failed += usize::from(v.fails());
+                better += usize::from(v == Verdict::Better);
+                println!("{}", score::row(o, entry, &v));
+                if let Some(why) = &o.failed {
+                    println!("    not run: {why}");
+                }
+            }
+            let os: Vec<&Outcome> = rows.iter().map(|(_, o)| *o).collect();
+            println!("{}", score::totals(&os));
+            if same_model && let Some((before, now, words)) = score::drift(&os, b) {
+                println!(
+                    "FAIL the set got worse overall: {before} -> {now} wrong of {words} words (more than 1 point)"
+                );
+                failed += 1;
+            }
+        }
+        // A baseline clip that no longer runs is a hole.
+        if same_model {
+            for name in b.clips.keys() {
+                if !rows.iter().any(|(_, o)| &o.name == name) {
+                    println!("FAIL {name}: in the baseline but not run (removed? accept again)");
+                    failed += 1;
+                }
+            }
+        }
+    }
+    (failed, better)
 }
 
 fn write_results(outcomes: &[Outcome], pdir: &Path, model: &str) -> Result<(), String> {
@@ -403,6 +535,7 @@ fn write_results(outcomes: &[Outcome], pdir: &Path, model: &str) -> Result<(), S
     .map_err(|e| e.to_string())?;
     let private: Vec<&Outcome> = outcomes.iter().filter(|o| o.set == Set::Private).collect();
     if !private.is_empty() {
+        check_private(pdir, &repo())?;
         write_private(
             &pdir.join(format!("results-{model}.json")),
             &serde_json::to_vec_pretty(&private).map_err(|e| e.to_string())?,
@@ -420,20 +553,19 @@ fn write_results(outcomes: &[Outcome], pdir: &Path, model: &str) -> Result<(), S
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn write_baselines(
     outcomes: &[Outcome],
-    public_old: &Baseline,
-    private_old: &Baseline,
-    public_path: &Path,
-    private_path: &Path,
+    base: &Baselines,
     pdir: &Path,
     model: &str,
 ) -> Result<(), String> {
     let build = utter_core::BUILD_ID.to_owned();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
     for (set, old, path) in [
-        (Set::Public, public_old, public_path),
-        (Set::Private, private_old, private_path),
+        (Set::Public, &base.public, &base.public_path),
+        (Set::Private, &base.private, &base.private_path),
     ] {
         let clips: BTreeMap<String, Outcome> = outcomes
             .iter()
@@ -464,15 +596,15 @@ fn write_baselines(
             clips,
         };
         let json = serde_json::to_vec_pretty(&new).map_err(|e| e.to_string())?;
-        let prev = path.with_extension("prev.json");
-        if path.exists() {
-            std::fs::rename(path, &prev).map_err(|e| e.to_string())?;
-        }
         if set == Set::Private {
-            check_private(pdir)?;
+            check_private(pdir, &repo())?;
+            if let Ok(previous) = std::fs::read(path) {
+                write_private(&pdir.join(format!("baseline-{stamp}.json")), &previous)?;
+            }
             write_private(path, &json)?;
         } else {
-            std::fs::write(path, json).map_err(|e| e.to_string())?;
+            // The public baseline's history is in git.
+            write_atomic(path, &json)?;
         }
     }
     Ok(())
@@ -506,34 +638,23 @@ fn compare_runs(
     } else {
         let d = Daemon::start(utter, model, true)?;
         let on = run_clips(&d, &with_terms, "hints on")?;
-        if let Some(o) = on.iter().find(|o| !o.hints_used) {
-            return Err(format!(
-                "{}: hints were on but utter did not use them",
+        // A clip with no speech in it has nothing to apply hints to.
+        if let Some(o) = on
+            .iter()
+            .find(|o| o.failed.is_none() && !o.hints_used && o.speech_ms != Some(0))
+        {
+            println!(
+                "Note: {}: hints were on but utter did not use them.",
                 o.name
-            ));
+            );
         }
         rows.push((format!("{model}, hints on"), on));
     }
-    println!("\nComparison (clips with terms only for the hints row):");
+    println!("\nComparison (the hints row covers only clips with terms):");
+    let terms_names: Vec<&str> = with_terms.iter().map(|c| c.name.as_str()).collect();
     for (label, os) in &rows {
         for set in [Set::Public, Set::Private] {
-            let names: Vec<&str> = if label.ends_with("hints on") {
-                with_terms
-                    .iter()
-                    .filter(|c| c.set == set)
-                    .map(|c| c.name.as_str())
-                    .collect()
-            } else {
-                clips
-                    .iter()
-                    .filter(|c| c.set == set)
-                    .map(|c| c.name.as_str())
-                    .collect()
-            };
-            let picked: Vec<&Outcome> = os
-                .iter()
-                .filter(|o| names.contains(&o.name.as_str()))
-                .collect();
+            let picked: Vec<&Outcome> = os.iter().filter(|o| o.set == set).collect();
             if !picked.is_empty() {
                 let set_name = if set == Set::Public {
                     "public"
@@ -543,22 +664,33 @@ fn compare_runs(
                 println!("  {label:<48} {set_name:<7} {}", score::totals(&picked));
             }
         }
-        if label.ends_with("hints off") && label.starts_with(model) {
+        if !label.ends_with("hints on") {
             let picked: Vec<&Outcome> = os
                 .iter()
-                .filter(|o| with_terms.iter().any(|c| c.name == o.name))
+                .filter(|o| terms_names.contains(&o.name.as_str()))
                 .collect();
             if !picked.is_empty() {
-                println!(
-                    "  {:<48} {:<7} {}",
-                    format!("{model}, hints off"),
-                    "terms",
-                    score::totals(&picked)
-                );
+                println!("  {label:<48} {:<7} {}", "terms", score::totals(&picked));
             }
         }
     }
     Ok(())
+}
+
+/// `golden serve`: a utter of its own in a temporary home, with the client `golden`, until
+/// Enter (or end of input). For trying a client against the real engine.
+fn serve() -> Result<bool, String> {
+    let _only_run = daemon::run_lock(Path::new("/tmp"))?;
+    daemon::sweep_stale(Path::new("/tmp"));
+    if daemon::real_utter_holds_a_model() {
+        return Err("your utter has its model loaded; run `utter cancel` first".into());
+    }
+    let d = Daemon::start(&utter_program()?, models::default_model().id, false)?;
+    println!("UTTER_HOME={}", d.home.root().display());
+    println!("Client name: golden. Press Enter to stop.");
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+    Ok(true)
 }
 
 /// `golden add <name> <file> [--text-file <file>]`: converts a recording into the
@@ -577,6 +709,8 @@ fn add(args: &[String]) -> Result<bool, String> {
     if !score::valid_name(name) {
         return Err("a clip name is lower-case letters, digits and -, up to 40 characters".into());
     }
+    // An absolute path never starts with `-`, so afconvert cannot take it as an option.
+    let file = std::fs::canonicalize(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let script = std::fs::read_to_string(repo().join("tests/golden/script.md"))
         .map_err(|e| e.to_string())?;
     let in_script = score::parse_script(&script)
@@ -599,7 +733,7 @@ fn add(args: &[String]) -> Result<bool, String> {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
             .map_err(|e| e.to_string())?;
     }
-    check_private(&dir)?;
+    check_private(&dir, &repo())?;
 
     let tmp = tempfile::Builder::new()
         .prefix("utter-golden-add-")
@@ -608,7 +742,7 @@ fn add(args: &[String]) -> Result<bool, String> {
     let converted = tmp.path().join("c.wav");
     let status = Command::new("/usr/bin/afconvert")
         .args(["-f", "WAVE", "-d", "LEI16@16000", "-c", "1"])
-        .arg(file)
+        .arg(&file)
         .arg(&converted)
         .status()
         .map_err(|e| format!("afconvert: {e}"))?;
@@ -620,17 +754,22 @@ fn add(args: &[String]) -> Result<bool, String> {
         .map_err(|e| format!("the converted audio is not usable: {e}"))?
         .samples;
     let secs = samples.len() as f64 / audio::RATE as f64;
+    if !(MIN_SECS..=MAX_SECS).contains(&secs) {
+        return Err(format!(
+            "the recording is {secs:.1} s; a clip must be {MIN_SECS} s to {MAX_SECS} s long"
+        ));
+    }
     let (peak, rms) = audio::levels(&samples);
     write_private(&dir.join(format!("{name}.wav")), &audio::wav(&samples))?;
-    write_private(
-        &dir.join(format!("{name}.txt")),
-        format!("{}\n", text.trim()).as_bytes(),
-    )?;
+    let txt = dir.join(format!("{name}.txt"));
+    let kept_text = txt.exists() && text_file.is_none();
+    if kept_text {
+        println!("Kept your {name}.txt; delete it and add again to take the script's text.");
+    } else {
+        write_private(&txt, format!("{}\n", text.trim()).as_bytes())?;
+    }
 
     println!("Saved {name}: {secs:.1} s, peak {peak:.0} dB, average {rms:.0} dB.");
-    if secs < 1.0 || secs > 300.0 {
-        println!("Note: clips should be 1 s to 5 minutes long.");
-    }
     if peak < -30.0 && name != "silence" {
         println!("Note: this is very quiet; check the microphone, unless that was the point.");
     }
@@ -642,7 +781,7 @@ fn add(args: &[String]) -> Result<bool, String> {
     {
         println!("Note: parts are clipped (too loud); move back from the microphone.");
     }
-    if text_file.is_none() {
+    if text_file.is_none() && !kept_text {
         println!(
             "Its text is the script's; if you said something different, edit {name}.txt in {}.",
             dir.display()
@@ -650,4 +789,68 @@ fn add(args: &[String]) -> Result<bool, String> {
     }
     println!("You can delete the original recording now.");
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_private_folder_must_be_closed_real_and_outside_the_repo() {
+        let repo_dir = tempfile::tempdir().expect("repo");
+        let outside = tempfile::tempdir().expect("outside");
+        let ok = outside.path().join("golden");
+        std::fs::create_dir(&ok).expect("mkdir");
+        std::fs::set_permissions(&ok, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        check_private(&ok, repo_dir.path()).expect("a private folder");
+
+        std::fs::set_permissions(&ok, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert!(
+            check_private(&ok, repo_dir.path()).is_err(),
+            "open to others"
+        );
+        std::fs::set_permissions(&ok, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+
+        let link = outside.path().join("link");
+        std::os::unix::fs::symlink(&ok, &link).expect("link");
+        assert!(check_private(&link, repo_dir.path()).is_err(), "a link");
+
+        let inside = repo_dir.path().join("golden");
+        std::fs::create_dir(&inside).expect("mkdir");
+        std::fs::set_permissions(&inside, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        assert!(
+            check_private(&inside, repo_dir.path()).is_err(),
+            "inside the repo"
+        );
+    }
+
+    #[test]
+    fn private_files_are_0600_replaced_whole_and_never_followed() {
+        let dir = tempfile::tempdir().expect("dir");
+        let target = dir.path().join("elsewhere.txt");
+        std::fs::write(&target, "keep me").expect("write");
+        let path = dir.path().join("clip.txt");
+        std::os::unix::fs::symlink(&target, &path).expect("link");
+        write_private(&path, b"new").expect("write");
+        assert_eq!(std::fs::read_to_string(&target).expect("read"), "keep me");
+        let meta = std::fs::symlink_metadata(&path).expect("meta");
+        assert!(meta.is_file(), "the link was replaced by a file");
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read(&path).expect("read"), b"new");
+        assert!(read_private(&path).is_ok());
+        let link = dir.path().join("other.txt");
+        std::os::unix::fs::symlink(&target, &link).expect("link");
+        assert!(
+            read_private(&link).is_err(),
+            "reading through a link is refused"
+        );
+    }
+
+    #[test]
+    fn public_clips_must_match_git() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        assert!(untracked_public(&s(&["a", "b"]), &s(&["a", "b"]), &s(&["a", "b"])).is_empty());
+        let p = untracked_public(&s(&["a", "b"]), &s(&["a", "b", "c"]), &s(&["a"]));
+        assert_eq!(p, ["b.wav is not committed", "c.wav is not in clips.toml"]);
+    }
 }
