@@ -5,8 +5,8 @@ Local speech-to-text for the Mac, with a small local API for other apps.
 utter runs a speech model on your own Mac. Nothing is sent to a cloud service. Other apps
 on the same Mac talk to it over a private socket that only your user account can reach.
 
-**Status: under development.** It works from the command line; the apps that use it come
-later.
+**Status: first stage done.** utter works from the command line and as a login service
+with a local API; the apps that use it (dictation, a menu bar app) come later.
 
 ## Requirements
 
@@ -151,6 +151,23 @@ minutes (none for "no model chosen"). macOS shows these as coming from Script Ed
 and clicking one opens an empty Script Editor window: close it and run `utter status`.
 `utter config set notifications false` turns them off.
 
+## Privacy and security
+
+- Recordings and text stay on your Mac. utter connects to the internet only to download
+  a model, and only when you ask.
+- Only your macOS user account can reach utter's socket, and each app needs its own
+  token (`utter clients`), which you can revoke.
+- utter keeps the last 3 recordings and their text in `~/.utter/history/` so you can look
+  back (`utter config set keep_recordings 0` keeps none). The log has times and lengths,
+  never audio or text.
+- What it cannot protect against: other software already running as your user (it can
+  read the token files and kept recordings), and the administrator (root). Time Machine
+  and other backups copy `~/.utter` like any folder, tokens and kept recordings included.
+  A crash report from macOS can hold file paths and a few raw values from memory, not
+  recordings.
+
+App authors: `docs/integration.md` has the details.
+
 ## Models
 
 utter does not ship a speech model; you download one with utter, which also gets the
@@ -182,7 +199,7 @@ the internet, and only when you ask. It goes through the proxy set in `https_pro
 | Model | Download | Memory while loaded | Notes |
 |---|---|---|---|
 | `parakeet-unified-en-0.6b-Q8_0` (default) | 731 MB | about 1 GB | English |
-| `parakeet-unified-en-0.6b-Q4_K_M` | 477 MB | about 720 MB | English; smaller build, accuracy not yet measured on a full test set |
+| `parakeet-unified-en-0.6b-Q4_K_M` | 477 MB | about 720 MB | English; smaller build, accuracy not yet measured on the test set |
 
 Memory includes the part the graphics processor holds, which macOS counts as system
 ("wired") memory rather than under the utter process. utter unloads the model after 5 idle minutes (`idle_unload_minutes`).
@@ -191,8 +208,11 @@ Memory includes the part the graphics processor holds, which macOS counts as sys
 
 ```sh
 just hooks   # once after cloning: run the checks before every push
-just check   # formatting, lints, tests, dependency licences and advisories
+just check   # formatting, lints, tests, dependency licences and advisories, accuracy
 ```
+
+`just check` includes the real-model tests and the golden accuracy run, so it needs the
+default model downloaded; see `docs/development.md`.
 
 Builds use at most three parallel jobs (set in `.cargo/config.toml`) so they stay
 comfortable on an 8 GB Mac.
