@@ -149,7 +149,8 @@ pub fn list(ctx: &mut Ctx<'_>, json: bool) -> Result<(), CmdError> {
                     "licence_url": e.licence_url,
                     "languages": e.languages,
                     "hints": e.hints,
-                    "accuracy_measured": e.accuracy_measured,
+                    "accuracy_measured": e.words_wrong_per_mille.is_some(),
+                    "words_wrong_percent": e.words_wrong_per_mille.map(|p| f64::from(p) / 10.0),
                 })
             })
             .collect();
@@ -166,8 +167,13 @@ pub fn list(ctx: &mut Ctx<'_>, json: bool) -> Result<(), CmdError> {
         match e.kind {
             Kind::Speech => {
                 notes.push(format!("languages {}", e.languages.join(",")));
-                if !e.accuracy_measured {
-                    notes.push("accuracy not measured yet".to_owned());
+                match e.words_wrong_per_mille {
+                    Some(p) => notes.push(format!(
+                        "{}.{}% of words wrong on the test clips",
+                        p / 10,
+                        p % 10
+                    )),
+                    None => notes.push("accuracy not measured yet".to_owned()),
                 }
             }
             Kind::SilenceDetector => {
@@ -375,13 +381,14 @@ pub(crate) mod tests {
             memory_mb: 9,
             graphics_mb: 0,
             engines: &["e"],
-            accuracy_measured: false,
+            words_wrong_per_mille: None,
         };
         vec![
             base,
             Entry {
                 id: "m-other",
                 file: "m-other.gguf",
+                words_wrong_per_mille: Some(14),
                 ..base
             },
             Entry {
@@ -533,6 +540,14 @@ pub(crate) mod tests {
                 .any(|l| l.starts_with("m-other") && l.contains("not downloaded"))
         );
         assert!(r.out.contains("accuracy not measured yet"));
+        assert!(
+            r.out
+                .lines()
+                .any(|l| l.starts_with("m-other")
+                    && l.contains("1.4% of words wrong on the test clips")),
+            "{}",
+            r.out
+        );
 
         let r = run(&home, &list, "", false, &base, |c| super::list(c, true));
         let v: serde_json::Value = serde_json::from_str(&r.out).expect("json");
@@ -560,10 +575,14 @@ pub(crate) mod tests {
                 "memory_mb",
                 "size_bytes",
                 "status",
-                "verified"
+                "verified",
+                "words_wrong_percent"
             ]
         );
         assert_eq!(first["status"], "active");
+        assert_eq!(first["words_wrong_percent"], serde_json::Value::Null);
+        assert_eq!(v["models"][1]["words_wrong_percent"], 1.4);
+        assert_eq!(v["models"][1]["accuracy_measured"], true);
         assert_eq!(first["verified"], true);
         assert_eq!(v["models"][1]["status"], "not_downloaded");
     }

@@ -40,7 +40,7 @@ fn entry(id: &'static str, file: &'static str, kind: Kind) -> Entry {
         memory_mb: 1,
         graphics_mb: 0,
         engines: &[ENGINE],
-        accuracy_measured: false,
+        words_wrong_per_mille: None,
     }
 }
 

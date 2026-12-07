@@ -847,6 +847,25 @@ mod tests {
     }
 
     #[test]
+    fn the_model_list_shows_the_baselines_accuracy() {
+        let base = load_baseline(&repo().join("tests/golden/baseline.json")).expect("baseline");
+        let (errors, words) = base
+            .clips
+            .values()
+            .fold((0, 0), |(e, w), o| (e + o.errors, w + o.words));
+        let per_mille = ((errors * 1000) as f64 / words as f64).round() as u16;
+        let listed = models::find(&base.model)
+            .expect("listed")
+            .words_wrong_per_mille;
+        assert_eq!(
+            listed,
+            Some(per_mille),
+            "update words_wrong_per_mille for {} in utter-core's models list",
+            base.model
+        );
+    }
+
+    #[test]
     fn public_clips_must_match_git() {
         let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
         assert!(untracked_public(&s(&["a", "b"]), &s(&["a", "b"]), &s(&["a", "b"])).is_empty());

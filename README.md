@@ -200,8 +200,8 @@ the internet, and only when you ask. It goes through the proxy set in `https_pro
 
 | Model | Download | Memory while loaded | Notes |
 |---|---|---|---|
-| `parakeet-unified-en-0.6b-Q8_0` (default) | 731 MB | about 1 GB | English |
-| `parakeet-unified-en-0.6b-Q4_K_M` | 477 MB | about 720 MB | English; smaller build, accuracy not yet measured on the test set |
+| `parakeet-unified-en-0.6b-Q8_0` (default) | 731 MB | about 1 GB | English; 1.4% of words wrong on the test clips |
+| `parakeet-unified-en-0.6b-Q4_K_M` | 477 MB | about 720 MB | English; smaller build; 1.3% of words wrong on the test clips, a little slower |
 
 Memory includes the part the graphics processor holds, which macOS counts as system
 ("wired") memory rather than under the utter process. utter unloads the model after 5 idle minutes (`idle_unload_minutes`).
