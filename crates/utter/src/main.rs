@@ -8,6 +8,7 @@ mod client;
 mod clients_cmd;
 mod cmd;
 mod config_cmd;
+mod doctor_cmd;
 mod history_cmd;
 mod log_cmd;
 mod models_cmd;
@@ -42,6 +43,16 @@ enum Cmd {
     Service {
         #[command(subcommand)]
         cmd: ServiceCmd,
+    },
+    /// Checks utter's folders, settings, model file, service and memory, and says how to
+    /// fix what it finds.
+    Doctor {
+        /// Print the findings as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Remove leftover temporary token files.
+        #[arg(long)]
+        fix: bool,
     },
     /// Shows whether utter is running, its state, model, memory and speed.
     Status {
@@ -248,6 +259,25 @@ fn main() -> ExitCode {
             ClientsCmd::Revoke { name, force } => clients_cmd::revoke(home, &name, force, io),
             ClientsCmd::Rotate { name } => clients_cmd::rotate(home, &name, io),
         }),
+        Some(Cmd::Doctor { json, fix }) => run(|home, io| {
+            let service = match service::require_default_home(home) {
+                Err(_) => service::ServiceView::NotForThisHome,
+                Ok(()) => {
+                    let parts = service_parts()?;
+                    let svc = parts.service(home);
+                    svc.view()?
+                }
+            };
+            let d = doctor_cmd::Doctor {
+                home,
+                list: utter_core::models::LIST,
+                engine: utter_engine::ENGINE_VERSION,
+                service,
+                pressure: utter_daemon::memory::pressure().as_str(),
+                fix,
+            };
+            doctor_cmd::doctor(&d, io, json)
+        }),
         Some(Cmd::Status { json }) => run(|home, io| {
             let client = client::Client::for_home(home);
             running::status(home, &client, utter_core::models::LIST, io, json)
@@ -302,6 +332,40 @@ fn run(
     finish(result)
 }
 
+/// What a [`service::Service`] needs besides the home.
+struct ServiceParts {
+    plist: std::path::PathBuf,
+    program: std::path::PathBuf,
+}
+
+impl ServiceParts {
+    fn service<'a>(&self, home: &'a utter_core::paths::UtterHome) -> service::Service<'a> {
+        service::Service {
+            home,
+            plist: self.plist.clone(),
+            program: self.program.clone(),
+            uid: rustix::process::getuid().as_raw(),
+            launchd: &service::RealLaunchd,
+            start_wait: service::START_WAIT,
+        }
+    }
+}
+
+fn service_parts() -> Result<ServiceParts, cmd::CmdError> {
+    let user_home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| cmd::CmdError("HOME is not set".into()))?;
+    let program = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .map_err(|e| cmd::CmdError(format!("cannot find the utter program: {e}")))?;
+    Ok(ServiceParts {
+        plist: user_home
+            .join("Library/LaunchAgents")
+            .join(format!("{}.plist", service::LABEL)),
+        program,
+    })
+}
+
 /// Runs a service command for the default home with the real launchctl.
 fn with_service(
     f: impl FnOnce(&service::Service<'_>, &mut cmd::Out<'_>) -> Result<(), cmd::CmdError>,
@@ -314,23 +378,8 @@ fn with_service(
                 home.root().display()
             )));
         }
-        let user_home = std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .ok_or_else(|| cmd::CmdError("HOME is not set".into()))?;
-        let program = std::env::current_exe()
-            .and_then(std::fs::canonicalize)
-            .map_err(|e| cmd::CmdError(format!("cannot find the utter program: {e}")))?;
-        let svc = service::Service {
-            home,
-            plist: user_home
-                .join("Library/LaunchAgents")
-                .join(format!("{}.plist", service::LABEL)),
-            program,
-            uid: rustix::process::getuid().as_raw(),
-            launchd: &service::RealLaunchd,
-            start_wait: service::START_WAIT,
-        };
-        f(&svc, io)
+        let parts = service_parts()?;
+        f(&parts.service(home), io)
     })
 }
 
