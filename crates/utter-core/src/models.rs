@@ -50,8 +50,9 @@ pub struct Entry {
     pub graphics_mb: u32,
     /// Engine versions it was tested with (`utter_engine::ENGINE_VERSION`).
     pub engines: &'static [&'static str],
-    /// Whether its accuracy has been measured on the golden set (M7).
-    pub accuracy_measured: bool,
+    /// Words wrong per thousand on the public golden clips (`just golden`; 14 is 1.4%),
+    /// with the first engine in `engines`; `None` until measured. Measured 2026-12-07.
+    pub words_wrong_per_mille: Option<u16>,
 }
 
 impl Entry {
@@ -93,7 +94,7 @@ pub const LIST: &[Entry] = &[
         memory_mb: 1000,
         graphics_mb: 740,
         engines: ENGINES,
-        accuracy_measured: false,
+        words_wrong_per_mille: Some(14),
     },
     Entry {
         id: "parakeet-unified-en-0.6b-Q4_K_M",
@@ -111,7 +112,7 @@ pub const LIST: &[Entry] = &[
         memory_mb: 720,
         graphics_mb: 460,
         engines: ENGINES,
-        accuracy_measured: false,
+        words_wrong_per_mille: Some(13),
     },
     Entry {
         id: "silero-vad-v6.2.0",
@@ -129,7 +130,7 @@ pub const LIST: &[Entry] = &[
         memory_mb: 0,
         graphics_mb: 0,
         engines: ENGINES,
-        accuracy_measured: true,
+        words_wrong_per_mille: None,
     },
 ];
 

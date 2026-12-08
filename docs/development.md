@@ -3,7 +3,9 @@
 ## Checks
 
 `just check` runs everything a push needs: formatting, lints, the unit, integration and
-contract tests (with a fake speech engine), dependency checks, and the real-model tests.
+contract tests (with a fake speech engine), dependency checks, a check that
+`THIRD-PARTY-LICENSES.md` is current (`just notices` rewrites it; needs `cargo-about`
+from the Brewfile), the real-model tests and the golden run.
 The pre-push hook runs it (`just hooks` once after cloning).
 
 ## Real-model tests

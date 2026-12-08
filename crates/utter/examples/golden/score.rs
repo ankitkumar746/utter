@@ -490,7 +490,7 @@ mod tests {
             .find(|c| c.name == "k8s-mesh")
             .expect("k8s-mesh");
         assert_eq!(k8s.terms, ["k8s", "istio", "argocd"]);
-        assert!(k8s.text.starts_with("Our k8s cluster"));
+        assert!(k8s.text.starts_with("A k8s cluster"));
         let silence = clips.iter().find(|c| c.name == "silence").expect("silence");
         assert!(silence.text.is_empty());
         for c in &clips {

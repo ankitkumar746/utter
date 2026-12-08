@@ -44,7 +44,7 @@ fn entry(path: &'static str, sha256: &'static str) -> Entry {
         memory_mb: 1,
         graphics_mb: 0,
         engines: &["e"],
-        accuracy_measured: false,
+        words_wrong_per_mille: None,
     }
 }
 
