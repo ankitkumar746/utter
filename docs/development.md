@@ -8,6 +8,32 @@ contract tests (with a fake speech engine), dependency checks, a check that
 from the Brewfile), the real-model tests and the golden run.
 The pre-push hook runs it (`just hooks` once after cloning).
 
+## The app bundle and signing
+
+`just install` runs `scripts/bundle.sh`:
+
+1. refuses if `~/Applications` can be changed by other users (offers `chmod go-w`); like
+   `/Applications`, it may be changeable by the `admin` group, whose members can become
+   root anyway;
+2. finds the `utter-dev` identity in `~/Library/Keychains/utter-signing.keychain-db`
+   (made by `just signing-setup`, `scripts/signing-setup.sh`);
+3. builds the release program and lays out `~/Applications/.utter.app.new` from
+   `packaging/` (`Info.plist.in`, `utter.entitlements`, `AppIcon.icns`);
+4. signs it with hardened runtime and the microphone entitlement only (the one moment
+   the keychain is unlocked), then locks the keychain;
+5. checks the signature and that the signing requirement names this certificate;
+6. swaps it in for `utter.app`, links `~/.cargo/bin/utter` to it, and restarts a
+   running utter.
+
+The login service runs only a program inside an `utter.app` whose signature verifies
+and names utter's identity (`utter daemon --launchd`); a development build in `target/`
+is refused. macOS ties the permissions it grants to that identity, so they survive
+rebuilds. `UTTER_SIGN_IDENTITY` and `UTTER_SIGN_KEYCHAIN` change the name and keychain.
+
+To start over: `just uninstall` (say yes to deleting the keychain), then
+`just signing-setup` and `just install`. The tests never sign with the keychain: they lay
+out a bundle without signing (`scripts/bundle.sh --assemble-only`) or sign one ad hoc.
+
 ## Real-model tests
 
 `just test-model` runs the real speech engine against the installed model, one test at a

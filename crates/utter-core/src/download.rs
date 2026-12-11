@@ -241,11 +241,18 @@ fn lock(models: &Path) -> Result<File, DownloadError> {
         .mode(0o600)
         .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
         .open(models.join(".download.lock"))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => Err(DownloadError::Busy),
-        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    // A process that another thread is starting holds a copy of the lock until it
+    // execs, so a lock just let go can still look held for a moment: retry for 0.5 s.
+    for _ in 0..25 {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
     }
+    Err(DownloadError::Busy)
 }
 
 fn check_space(dir: &Path, size: u64) -> Result<(), DownloadError> {
@@ -384,6 +391,27 @@ impl Drop for RemoveOnDrop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lock_held_for_a_moment_is_waited_for() {
+        // Another thread starting a process can hold a copy of the lock for a moment
+        // (between fork and exec), right after the real holder let go.
+        let dir = tempfile::tempdir().expect("dir");
+        let first = lock(dir.path()).expect("first");
+        let held = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(first);
+        });
+        lock(dir.path()).expect("waits briefly instead of failing");
+        held.join().expect("join");
+    }
+
+    #[test]
+    fn a_lock_held_for_long_is_busy() {
+        let dir = tempfile::tempdir().expect("dir");
+        let _first = lock(dir.path()).expect("first");
+        assert!(matches!(lock(dir.path()), Err(DownloadError::Busy)));
+    }
 
     #[test]
     fn curl_is_held_to_https_and_the_size() {

@@ -16,9 +16,10 @@ fmt-check:
 fmt:
     cargo fmt --all
 
-# Lints, with warnings treated as errors.
+# Lints, with warnings treated as errors; scripts are syntax-checked.
 lint:
     cargo clippy --workspace --all-targets -- -D warnings
+    for f in scripts/*.sh; do /bin/bash -n "$f" || exit 1; done
 
 # Unit and integration tests (no real model needed).
 test:
@@ -57,10 +58,21 @@ model-memory-free:
         exit 1
     fi
 
-# Install the `utter` program into ~/.cargo/bin (what the login service runs). Engine
-# build settings from the shell are cleared, so the installed program is the tested one.
+# Build, sign and install ~/Applications/utter.app (what the login service runs), link
+# ~/.cargo/bin/utter to it, and restart a running utter. Needs `just signing-setup` once;
+# macOS asks for the signing keychain's password.
 install:
-    env -u TRANSCRIBE_DIR -u CMAKE_ARGS -u TRANSCRIBE_CMAKE_ARGS cargo install --path crates/utter --locked
+    scripts/bundle.sh
+
+# Remove utter: login service, permissions, app and command link. Asks before deleting
+# the signing keychain and ~/.utter.
+uninstall:
+    scripts/uninstall.sh
+
+# One-time: create utter's code-signing identity in its own keychain (asks for a new
+# password). See docs/development.md.
+signing-setup:
+    scripts/signing-setup.sh
 
 # Dependency licences, security advisories and sources.
 deny:

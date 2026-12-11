@@ -52,6 +52,8 @@ pub struct Service<'a> {
     pub uid: u32,
     /// launchctl.
     pub launchd: &'a dyn Launchd,
+    /// Checks the app's signature.
+    pub signature: &'a dyn Signature,
     /// How long `start` and `restart` wait for utter to answer.
     pub start_wait: Duration,
 }
@@ -140,6 +142,11 @@ impl Service<'_> {
 	<array>
 		<string>{program}</string>
 		<string>daemon</string>
+		<string>--launchd</string>
+	</array>
+	<key>AssociatedBundleIdentifiers</key>
+	<array>
+		<string>{LABEL}</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
@@ -162,7 +169,7 @@ impl Service<'_> {
 
     /// Writes the plist if it is missing or differs. Returns whether it changed.
     fn write_plist(&self) -> Result<bool, CmdError> {
-        check_program(&self.program)?;
+        check_program(&self.program, self.signature)?;
         // launchd opens `logs/stderr.log` before utter runs, and does not create folders.
         self.home.ensure()?;
         let text = self.plist_text();
@@ -186,6 +193,21 @@ impl Service<'_> {
             return Err(CmdError(
                 "an utter started by hand (`utter daemon`) is running; stop it (Ctrl-C in its terminal), then try again".into(),
             ));
+        }
+        Ok(())
+    }
+
+    /// `utter service refresh` (run by `just install`): when the login service is
+    /// installed, points it at this program; never starts or stops utter.
+    pub fn refresh(&self, io: &mut Out<'_>) -> Result<(), CmdError> {
+        if !self.plist.exists() {
+            return Ok(());
+        }
+        if self.write_plist()? {
+            writeln!(
+                io.out,
+                "Login service updated; it runs this utter from now on."
+            )?;
         }
         Ok(())
     }
@@ -271,7 +293,7 @@ impl Service<'_> {
         if installed && !current {
             writeln!(
                 io.out,
-                "It runs another utter program than this one; `utter service install` updates it."
+                "It runs another utter program than this one, or was set up by an older utter; `utter restart` updates it."
             )?;
         }
         Ok(())
@@ -445,10 +467,94 @@ fn xml_escape(text: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+/// Checks that an app bundle is intact and signed with utter's own identity.
+pub trait Signature {
+    /// `Err` says what is wrong, in words for the user.
+    fn verify(&self, bundle: &Path) -> Result<(), String>;
+}
+
+/// The real check, with macOS's `codesign`. It guards against running a changed or
+/// differently signed build at login (which would also lose utter's permissions); it is
+/// not a defence against malware running as the same user.
+pub struct Codesign;
+
+impl Signature for Codesign {
+    fn verify(&self, bundle: &Path) -> Result<(), String> {
+        let run = |args: &[&str]| {
+            std::process::Command::new("/usr/bin/codesign")
+                .args(args)
+                .arg(bundle)
+                .output()
+                .map_err(|e| format!("cannot run codesign: {e}"))
+        };
+        // `-d` alone still prints the requirement of a changed bundle: check it first.
+        if !run(&["--verify", "--strict"])?.status.success() {
+            return Err(format!(
+                "{} has changed since it was signed",
+                bundle.display()
+            ));
+        }
+        // codesign evaluates the requirement itself: any certificate (ad hoc has none)
+        // and utter's identifier. Reading `-d -r-` text instead can be fooled.
+        let requirement =
+            format!("-R=identifier \"{LABEL}\" and certificate leaf[subject.CN] exists");
+        if !run(&["--verify", "--strict", &requirement])?
+            .status
+            .success()
+        {
+            return Err(format!(
+                "{} is not signed with utter's signing identity",
+                bundle.display()
+            ));
+        }
+        // Hardened runtime: the `CodeDirectory` line (not the path line, which a folder
+        // name could fake) shows the `runtime` flag.
+        let shown = run(&["-dv"])?;
+        let details = String::from_utf8_lossy(&shown.stderr);
+        let runtime = has_runtime(&details);
+        if !runtime {
+            return Err(format!(
+                "{} is not signed with hardened runtime",
+                bundle.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Whether `codesign -dv` output shows hardened runtime: only its `CodeDirectory` line
+/// counts (the `Executable=` line holds a path, which a folder name could fake).
+fn has_runtime(details: &str) -> bool {
+    details
+        .lines()
+        .find(|l| l.starts_with("CodeDirectory v="))
+        .is_some_and(|l| {
+            l.split_whitespace()
+                .any(|w| w.starts_with("flags=") && w.contains("(runtime)"))
+        })
+}
+
+/// The `utter.app` folder that holds `program`, when `program` is
+/// `<name>.app/Contents/MacOS/utter`.
+fn bundle_of(program: &Path) -> Option<&Path> {
+    if program.file_name()? != "utter" {
+        return None;
+    }
+    let macos = program.parent()?;
+    let contents = macos.parent()?;
+    let app = contents.parent()?;
+    (macos.file_name()? == "MacOS"
+        && contents.file_name()? == "Contents"
+        && app.extension()? == "app")
+        .then_some(app)
+}
+
 /// The program launchd runs at every login must be one only this user (or the system)
 /// can replace: not a build inside `target/` (spec 17a), and neither it nor any folder
-/// above it writable by group or others, or owned by another user (I4).
-pub fn check_program(program: &Path) -> Result<(), CmdError> {
+/// above it writable by group or others, or owned by another user (I4). It must also be
+/// the executable of an app bundle signed with utter's identity, so macOS keeps utter's
+/// permissions across rebuilds (Stage B).
+pub fn check_program(program: &Path, signature: &dyn Signature) -> Result<(), CmdError> {
     // The plist holds text: a path that is not UTF-8 would be written as another path.
     if program.to_str().is_none() {
         return Err(CmdError(format!(
@@ -482,6 +588,15 @@ pub fn check_program(program: &Path) -> Result<(), CmdError> {
             real.display()
         )));
     }
+    let Some(bundle) = bundle_of(&real) else {
+        return Err(CmdError(format!(
+            "{} is not inside utter.app; install utter with `just install` and run that one",
+            real.display()
+        )));
+    };
+    signature
+        .verify(bundle)
+        .map_err(|e| CmdError(format!("{e}; install utter again with `just install`")))?;
     Ok(())
 }
 
@@ -514,16 +629,24 @@ impl Service<'_> {
     }
 }
 
+/// macOS's `admin` group. Its members can become root with sudo, and utter does not
+/// defend against root, so a folder they can change is no weaker than one root owns
+/// (/Applications is such a folder).
+const ADMIN_GID: u32 = 80;
+
 /// The first of `path` and the folders above it that another user could change (not
-/// owned by this user or root, or writable by group or others; a root-owned sticky
-/// folder like /tmp is fine: others can add files there, not replace ours).
+/// owned by this user or root, or writable by others, or by a group other than `admin`;
+/// a root-owned sticky folder like /tmp is fine: others can add files there, not
+/// replace ours).
 pub fn changeable_by_others(path: &Path) -> std::io::Result<Option<PathBuf>> {
     let me = rustix::process::getuid().as_raw();
     for p in path.ancestors() {
         let meta = std::fs::metadata(p)?;
         let owner_ok = meta.uid() == me || meta.uid() == 0;
         let sticky_root = meta.uid() == 0 && meta.mode() & 0o1000 != 0;
-        if !owner_ok || (meta.mode() & 0o022 != 0 && !sticky_root) {
+        let group_writes = meta.mode() & 0o020 != 0 && meta.gid() != ADMIN_GID;
+        let others_write = meta.mode() & 0o002 != 0;
+        if !owner_ok || ((group_writes || others_write) && !sticky_root) {
             return Ok(Some(p.to_path_buf()));
         }
     }
@@ -633,8 +756,8 @@ mod tests {
             .expect("dir");
         let home = UtterHome::at(dir.path().join("h \"q\" & <x>"));
         home.ensure().expect("home");
-        let bin = dir.path().join("bin");
-        std::fs::create_dir(&bin).expect("bin");
+        let bin = dir.path().join("bin").join("utter.app/Contents/MacOS");
+        std::fs::create_dir_all(&bin).expect("bin");
         let program = bin.join("utter");
         std::fs::write(&program, b"#!/bin/sh\n").expect("program");
         let program = std::fs::canonicalize(&program).expect("real path");
@@ -653,7 +776,24 @@ mod tests {
             program: s.program.clone(),
             uid: 501,
             launchd: fake,
+            signature: &SignedOk,
             start_wait: Duration::from_millis(300),
+        }
+    }
+
+    /// Every bundle passes (the real check needs a signed build).
+    struct SignedOk;
+    impl Signature for SignedOk {
+        fn verify(&self, _bundle: &Path) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// Every bundle fails, as a changed or ad-hoc-signed one would.
+    struct SignedBad;
+    impl Signature for SignedBad {
+        fn verify(&self, _bundle: &Path) -> Result<(), String> {
+            Err("the signature does not match".into())
         }
     }
 
@@ -678,7 +818,14 @@ mod tests {
         );
         assert!(text.contains("<key>SuccessfulExit</key>\n\t\t<false/>"));
         assert!(text.contains("<key>ExitTimeOut</key>\n\t<integer>30</integer>"));
-        assert!(text.contains("<string>daemon</string>"));
+        assert!(
+            text.contains("<string>daemon</string>\n\t\t<string>--launchd</string>\n\t</array>"),
+            "{text}"
+        );
+        assert!(
+            text.contains("<key>AssociatedBundleIdentifiers</key>\n\t<array>\n\t\t<string>local.utter</string>\n\t</array>"),
+            "{text}"
+        );
         for absent in [
             "Nice",
             "LowPriorityIO",
@@ -754,8 +901,11 @@ mod tests {
         let fake = Fake::new(None);
         service(&s, &fake).write_plist().expect("plist");
         fake.set(Some(Some(42)));
-        let moved = s.program.with_file_name("utter2");
+        let other = s._dir.path().join("bin/other.app/Contents/MacOS");
+        std::fs::create_dir_all(&other).expect("other bundle");
+        let moved = other.join("utter");
         std::fs::copy(&s.program, &moved).expect("copy");
+        let moved = std::fs::canonicalize(&moved).expect("real path");
         let mut svc = service(&s, &fake);
         svc.program = moved;
         let (_, r) = run(|io| svc.restart(io));
@@ -854,21 +1004,178 @@ mod tests {
         let dev = target.join("utter");
         std::fs::write(&dev, b"x").expect("dev");
         let dev = std::fs::canonicalize(&dev).expect("real");
-        assert!(check_program(&dev).is_err_and(|e| e.0.contains("just install")));
-        check_program(&s.program).expect("a private folder is fine");
+        assert!(check_program(&dev, &SignedOk).is_err_and(|e| e.0.contains("just install")));
+        check_program(&s.program, &SignedOk).expect("a private folder is fine");
         let odd: PathBuf = {
             use std::os::unix::ffi::OsStringExt;
             let mut bytes = s.program.as_os_str().as_encoded_bytes().to_vec();
             bytes.extend_from_slice(b"\xff");
             std::ffi::OsString::from_vec(bytes).into()
         };
-        assert!(check_program(&odd).is_err_and(|e| e.0.contains("UTF-8")));
+        assert!(check_program(&odd, &SignedOk).is_err_and(|e| e.0.contains("UTF-8")));
         let link = s.program.with_file_name("via-link");
         std::os::unix::fs::symlink(&s.program, &link).expect("link");
-        assert!(check_program(&link).is_err_and(|e| e.0.contains("real path")));
+        assert!(check_program(&link, &SignedOk).is_err_and(|e| e.0.contains("real path")));
         use std::os::unix::fs::PermissionsExt;
         let bin = s.program.parent().expect("bin");
         std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o777)).expect("chmod");
-        assert!(check_program(&s.program).is_err_and(|e| e.0.contains("another user")));
+        assert!(check_program(&s.program, &SignedOk).is_err_and(|e| e.0.contains("another user")));
+    }
+
+    #[test]
+    fn only_a_signed_utter_app_is_run_at_login() {
+        let s = setup();
+        let loose = s.program.parent().expect("MacOS").join("loose");
+        std::fs::create_dir(&loose).expect("dir");
+        let bare = loose.join("utter");
+        std::fs::write(&bare, b"x").expect("bare");
+        let bare = std::fs::canonicalize(&bare).expect("real");
+        assert!(check_program(&bare, &SignedOk).is_err_and(|e| e.0.contains("utter.app")));
+        assert!(check_program(&s.program, &SignedBad).is_err_and(|e| {
+            e.0.contains("signature does not match") && e.0.contains("just install")
+        }));
+    }
+
+    #[test]
+    fn an_ad_hoc_signed_bundle_fails_the_real_check() {
+        let dir = tempfile::Builder::new()
+            .prefix("us")
+            .tempdir_in("/tmp")
+            .expect("dir");
+        let app = dir.path().join("utter.app");
+        let macos = app.join("Contents/MacOS");
+        std::fs::create_dir_all(&macos).expect("bundle");
+        std::fs::copy("/usr/bin/true", macos.join("utter")).expect("exe");
+        std::fs::write(
+            app.join("Contents/Info.plist"),
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+                "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+                "<plist version=\"1.0\"><dict>",
+                "<key>CFBundleIdentifier</key><string>local.utter</string>",
+                "<key>CFBundleExecutable</key><string>utter</string>",
+                "</dict></plist>\n"
+            ),
+        )
+        .expect("plist");
+        // Ad hoc: no certificate, so no keychain and no dialog.
+        let ok = std::process::Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-", "--identifier", "local.utter"])
+            .arg(&app)
+            .status()
+            .expect("codesign");
+        assert!(ok.success());
+        let err = Codesign
+            .verify(&app)
+            .expect_err("ad hoc is not utter's identity");
+        assert!(
+            err.contains("not signed with utter's signing identity"),
+            "{err}"
+        );
+        // A requirement written to look like utter's is evaluated, not read as text.
+        let ok = std::process::Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-", "--identifier", "local.utter"])
+            .arg(concat!(
+                "-r=designated => identifier \"local.utter\" or ",
+                "certificate leaf = H\"0000000000000000000000000000000000000000\""
+            ))
+            .arg(&app)
+            .status()
+            .expect("codesign");
+        assert!(ok.success());
+        let err = Codesign.verify(&app).expect_err("a look-alike requirement");
+        assert!(
+            err.contains("not signed with utter's signing identity"),
+            "{err}"
+        );
+        // A changed executable fails the strict check first.
+        std::fs::write(macos.join("utter"), b"changed").expect("tamper");
+        let err = Codesign.verify(&app).expect_err("tampered");
+        assert!(err.contains("changed since it was signed"), "{err}");
+    }
+
+    #[test]
+    fn a_plist_from_before_the_launchd_flag_is_not_current() {
+        let s = setup();
+        let fake = Fake::new(Some(None));
+        let svc = service(&s, &fake);
+        let old = svc
+            .plist_text()
+            .replace("\t\t<string>--launchd</string>\n", "");
+        std::fs::create_dir_all(s.plist.parent().expect("dir")).expect("dir");
+        std::fs::write(&s.plist, old).expect("old plist");
+        assert!(matches!(
+            svc.view(),
+            Ok(ServiceView::Installed { current: false, .. })
+        ));
+    }
+
+    #[test]
+    fn hardened_runtime_is_read_from_the_code_directory_line_only() {
+        assert!(has_runtime(
+            "Executable=/x/utter.app/Contents/MacOS/utter\nCodeDirectory v=20500 size=1 flags=0x10000(runtime) hashes=1+7 location=embedded\n"
+        ));
+        assert!(!has_runtime(
+            "Executable=/x/flags=0x10000(runtime)/utter.app/Contents/MacOS/utter\nCodeDirectory v=20400 size=1 flags=0x2(adhoc) hashes=1+7 location=embedded\n"
+        ));
+        assert!(!has_runtime(""));
+    }
+
+    #[test]
+    fn refresh_rewrites_an_installed_plist_without_starting_utter() {
+        let s = setup();
+        let fake = Fake::new(None);
+        let svc = service(&s, &fake);
+        let (_, r) = run(|io| svc.refresh(io));
+        r.expect("nothing installed is fine");
+        assert!(!s.plist.exists(), "refresh never installs");
+        let old = svc
+            .plist_text()
+            .replace("\t\t<string>--launchd</string>\n", "");
+        std::fs::create_dir_all(s.plist.parent().expect("dir")).expect("dir");
+        std::fs::write(&s.plist, old).expect("old plist");
+        let (out, r) = run(|io| svc.refresh(io));
+        r.expect("refresh");
+        assert!(out.contains("updated"), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(&s.plist).expect("plist"),
+            svc.plist_text()
+        );
+        assert!(
+            !fake
+                .calls()
+                .iter()
+                .any(|c| c.starts_with("bootstrap") || c.starts_with("kickstart")),
+            "{:?}",
+            fake.calls()
+        );
+    }
+
+    #[test]
+    fn a_folder_the_admin_group_can_change_is_fine_like_applications() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new()
+            .prefix("us")
+            .tempdir_in("/tmp")
+            .expect("dir");
+        let apps = dir.path().join("Applications");
+        std::fs::create_dir(&apps).expect("apps");
+        std::fs::set_permissions(&apps, std::fs::Permissions::from_mode(0o775)).expect("chmod");
+        // Some other group (the temp folder's): refused.
+        assert_eq!(
+            changeable_by_others(&apps).expect("check"),
+            Some(apps.clone())
+        );
+        // admin (gid 80): its members can become root anyway.
+        if std::os::unix::fs::chown(&apps, None, Some(ADMIN_GID)).is_err() {
+            return; // this user is not an admin; nothing more to check here
+        }
+        assert_eq!(changeable_by_others(&apps).expect("check"), None);
+        // Anyone at all: still refused.
+        std::fs::set_permissions(&apps, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+        assert_eq!(
+            changeable_by_others(&apps).expect("check"),
+            Some(apps.clone())
+        );
     }
 }

@@ -471,7 +471,7 @@ fn service(d: &Doctor<'_>, f: &mut Findings) {
         ),
         ServiceView::Installed { current: false, .. } => f.problem(
             "service",
-            "the login service runs another utter program, or another folder".into(),
+            "the login service runs another utter program or folder, or was set up by an older utter".into(),
             "utter restart",
         ),
         ServiceView::Installed { loaded, .. } => f.ok(
@@ -960,6 +960,7 @@ mod tests {
         let svc = f.iter().find(|f| f.check == "service").expect("service");
         assert_eq!(svc.level, Level::Problem);
         assert_eq!(svc.fix.as_deref(), Some("utter restart"));
+        assert!(svc.detail.contains("older utter"), "{svc:?}");
         d.service = ServiceView::NotForThisHome;
         let f = check(&d, &mut std::io::sink());
         let run = f.iter().find(|f| f.check == "running").expect("running");
