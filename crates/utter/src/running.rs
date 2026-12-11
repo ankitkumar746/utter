@@ -18,6 +18,58 @@ const TRANSCRIBE_WAIT: Duration = Duration::from_secs(15 * 60);
 const NO_TOKEN: &str =
     "this command needs utter's own client token; create it with `utter clients add cli`";
 
+/// What `utter status` knows besides utter's own answer.
+#[derive(Debug, Default, Clone)]
+pub struct View {
+    /// launchd's view of utter; `None` for a home other than the default one, which
+    /// has no start at login.
+    pub service: Option<crate::service::ServiceFacts>,
+    /// Colour the summary lines (a terminal without `NO_COLOR`).
+    pub colour: bool,
+}
+
+impl View {
+    fn login(&self) -> Option<bool> {
+        self.service.map(|f| f.login)
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.service.and_then(|f| f.pid)
+    }
+
+    /// The summary lines for what health or status says.
+    fn summary(&self, body: &Value) -> String {
+        let run = crate::summary::run_from_health(
+            body["state"].as_str().unwrap_or("unknown"),
+            body["detail"].as_str(),
+            self.pid(),
+        );
+        crate::summary::lines(&run, self.login(), self.colour)
+    }
+
+    /// `body` with what `--json` adds: running, and start at login. A body that is not
+    /// an object (not utter's) is replaced, so adding to it cannot fail.
+    fn with_facts(&self, mut body: Value) -> Value {
+        if !body.is_object() {
+            body = json!({});
+        }
+        body["running"] = json!(true);
+        body["start_at_login"] = json!(self.login());
+        body
+    }
+}
+
+/// A reply, or `None` when nothing listens on the socket.
+fn reach(
+    reply: Result<crate::client::Reply, ClientError>,
+) -> Result<Option<crate::client::Reply>, CmdError> {
+    match reply {
+        Ok(reply) => Ok(Some(reply)),
+        Err(ClientError::NotRunning) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// `utter status [--json]`.
 pub fn status(
     home: &UtterHome,
@@ -25,17 +77,27 @@ pub fn status(
     list: &[Entry],
     io: &mut Out<'_>,
     json: bool,
+    view: &View,
 ) -> Result<(), CmdError> {
+    if view.service.is_some_and(|f| f.outdated) {
+        writeln!(
+            io.err,
+            "utter's login entry runs another utter program than this one, or was set up by an older utter; `utter restart` updates it."
+        )?;
+    }
     let why_health = if client.has_token() {
-        let reply = client.get("/v1/status", QUICK)?;
+        let Some(reply) = reach(client.get("/v1/status", QUICK))? else {
+            return down(view, json, io);
+        };
         match reply.status {
             200 if reply.body.is_object() => {
                 let body = reply.body;
                 if json {
-                    let mut with_socket = body.clone();
+                    let mut with_socket = view.with_facts(body.clone());
                     with_socket["socket"] = json!(home.socket());
                     writeln!(io.out, "{with_socket}")?;
                 } else {
+                    write!(io.out, "{}", view.summary(&body))?;
                     print_status(home, list, &body, io)?;
                 }
                 build_note(&body, io)?;
@@ -47,15 +109,47 @@ pub fn status(
     } else {
         format!("For details, {NO_TOKEN}.")
     };
-    let health = client.get("/v1/health", QUICK)?;
+    let Some(health) = reach(client.get("/v1/health", QUICK))? else {
+        return down(view, json, io);
+    };
     if json {
-        writeln!(io.out, "{}", health.body)?;
+        writeln!(io.out, "{}", view.with_facts(health.body.clone()))?;
     } else {
-        writeln!(io.out, "utter is running: {}", state_line(&health.body))?;
+        write!(io.out, "{}", view.summary(&health.body))?;
     }
     writeln!(io.err, "{why_health}")?;
     build_note(&health.body, io)?;
     Ok(())
+}
+
+/// Nothing answers on the socket: still the summary. Fails (exit 1, nothing more to
+/// say) when utter is not running at all; launchd's process without a socket yet is
+/// utter starting.
+fn down(view: &View, json: bool, io: &mut Out<'_>) -> Result<(), CmdError> {
+    let starting = view.pid().is_some();
+    if json {
+        writeln!(
+            io.out,
+            "{}",
+            json!({"running": starting, "start_at_login": view.login()})
+        )?;
+    } else {
+        let run = if starting {
+            crate::summary::Run::Starting
+        } else {
+            crate::summary::Run::NotRunning
+        };
+        write!(
+            io.out,
+            "{}",
+            crate::summary::lines(&run, view.login(), view.colour)
+        )?;
+    }
+    if starting {
+        Ok(())
+    } else {
+        Err(CmdError(crate::cmd::SAID_ALREADY.to_owned()))
+    }
 }
 
 /// A note when the running utter is another version or build than this command.
@@ -76,21 +170,29 @@ fn build_note(body: &Value, io: &mut Out<'_>) -> Result<(), CmdError> {
     Ok(())
 }
 
-fn state_line(health: &Value) -> String {
-    let state = crate::cmd::printable(health["state"].as_str().unwrap_or("unknown"));
-    match health["detail"].as_str() {
-        Some(detail) => format!("{state} ({})", crate::cmd::printable(detail)),
-        None => state,
-    }
-}
-
 fn print_status(
     home: &UtterHome,
     list: &[Entry],
     s: &Value,
     io: &mut Out<'_>,
 ) -> Result<(), CmdError> {
-    let w = &mut *io.out;
+    // Built first, then printed line by line through `printable`, so no value from the
+    // daemon can reach the terminal with escapes in it.
+    let mut block = Vec::new();
+    write_details(home, list, s, &mut block)?;
+    for line in String::from_utf8_lossy(&block).lines() {
+        writeln!(io.out, "{}", crate::cmd::printable(line))?;
+    }
+    Ok(())
+}
+
+fn write_details(
+    home: &UtterHome,
+    list: &[Entry],
+    s: &Value,
+    w: &mut Vec<u8>,
+) -> Result<(), CmdError> {
+    use std::io::Write as _;
     writeln!(
         w,
         "utter {} (build {}): {}",
@@ -313,7 +415,16 @@ mod tests {
         let f = fake_utter(|_| json_reply(200, &status_body(utter_core::BUILD_ID)));
         let home = UtterHome::at(f.socket.parent().expect("dir"));
         let c = Client::with_token(f.socket.clone(), Some("t".into()));
-        let (out, err, r) = run(|io| status(&home, &c, utter_core::models::LIST, io, false));
+        let (out, err, r) = run(|io| {
+            status(
+                &home,
+                &c,
+                utter_core::models::LIST,
+                io,
+                false,
+                &View::default(),
+            )
+        });
         r.expect("status");
         assert!(out.contains(": ready"), "{out}");
         assert!(
@@ -337,7 +448,16 @@ mod tests {
         let f = fake_utter(|_| json_reply(200, &status_body("0123456789ab")));
         let home = UtterHome::at(f.socket.parent().expect("dir"));
         let c = Client::with_token(f.socket.clone(), Some("t".into()));
-        let (_, err, r) = run(|io| status(&home, &c, utter_core::models::LIST, io, false));
+        let (_, err, r) = run(|io| {
+            status(
+                &home,
+                &c,
+                utter_core::models::LIST,
+                io,
+                false,
+                &View::default(),
+            )
+        });
         r.expect("status");
         assert!(
             err.contains("build 0123456789ab") && err.contains("utter restart"),
@@ -359,9 +479,9 @@ mod tests {
         });
         let home = UtterHome::at(f.socket.parent().expect("dir"));
         let c = Client::with_token(f.socket.clone(), Some("t".into()));
-        let (out, err, r) = run(|io| status(&home, &c, &[], io, false));
+        let (out, err, r) = run(|io| status(&home, &c, &[], io, false, &View::default()));
         r.expect("status");
-        assert!(out.contains("utter is running: ready"), "{out}");
+        assert!(out.starts_with("utter      ● running\n"), "{out}");
         assert!(
             err.contains("build old") && err.contains("utter restart"),
             "{err}"
@@ -379,7 +499,7 @@ mod tests {
         });
         let home = UtterHome::at(f.socket.parent().expect("dir"));
         let c = Client::with_token(f.socket.clone(), Some("t".into()));
-        let (_, err, r) = run(|io| status(&home, &c, &[], io, false));
+        let (_, err, r) = run(|io| status(&home, &c, &[], io, false, &View::default()));
         r.expect("status");
         assert!(
             err.contains("wait 2 seconds") && err.contains("utter clients rotate cli"),
@@ -395,10 +515,130 @@ mod tests {
         });
         let home = UtterHome::at(f.socket.parent().expect("dir"));
         let c = Client::with_token(f.socket.clone(), None);
-        let (out, err, r) = run(|io| status(&home, &c, &[], io, false));
+        let (out, err, r) = run(|io| status(&home, &c, &[], io, false, &View::default()));
         r.expect("status");
-        assert!(out.contains("error (no model chosen)"), "{out}");
+        assert!(out.contains("● error — no model chosen"), "{out}");
         assert!(err.contains("utter clients add cli"), "{err}");
+    }
+
+    fn launchd(login: bool, pid: Option<u32>) -> View {
+        View {
+            service: Some(crate::service::ServiceFacts {
+                login,
+                pid,
+                outdated: false,
+            }),
+            colour: false,
+        }
+    }
+
+    #[test]
+    fn status_opens_with_running_and_start_at_login() {
+        let f = fake_utter(|_| json_reply(200, &status_body(utter_core::BUILD_ID)));
+        let home = UtterHome::at(f.socket.parent().expect("dir"));
+        let c = Client::with_token(f.socket.clone(), Some("t".into()));
+        let view = launchd(true, Some(5));
+        let (out, _, r) = run(|io| status(&home, &c, utter_core::models::LIST, io, false, &view));
+        r.expect("status");
+        assert!(
+            out.starts_with("utter      ● running (pid 5)\nat login   ● enabled\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("parakeet-unified-en-0.6b-Q8_0"),
+            "the details follow: {out}"
+        );
+    }
+
+    #[test]
+    fn status_when_down_still_shows_both_lines_and_exits_1_quietly() {
+        let dir = tempfile::tempdir().expect("dir");
+        let home = UtterHome::at(dir.path());
+        let c = Client::with_token(dir.path().join("utter.sock"), Some("t".into()));
+        let view = launchd(false, None);
+        let (out, err, r) = run(|io| status(&home, &c, &[], io, false, &view));
+        assert_eq!(
+            out,
+            "utter      ● not running\nat login   ● disabled\n           start: utter start · login start: utter enable\n"
+        );
+        assert!(err.is_empty(), "{err}");
+        assert!(
+            r.is_err_and(|e| e.0 == crate::cmd::SAID_ALREADY),
+            "exit 1, nothing more to say"
+        );
+    }
+
+    #[test]
+    fn status_with_a_process_but_no_socket_yet_is_starting() {
+        let dir = tempfile::tempdir().expect("dir");
+        let home = UtterHome::at(dir.path());
+        let c = Client::with_token(dir.path().join("utter.sock"), Some("t".into()));
+        let view = launchd(true, Some(9));
+        let (out, _, r) = run(|io| status(&home, &c, &[], io, false, &view));
+        r.expect("starting is not a failure");
+        assert!(out.starts_with("utter      ● starting…\n"), "{out}");
+    }
+
+    #[test]
+    fn status_json_says_running_and_start_at_login() {
+        let f = fake_utter(|_| json_reply(200, &status_body(utter_core::BUILD_ID)));
+        let home = UtterHome::at(f.socket.parent().expect("dir"));
+        let c = Client::with_token(f.socket.clone(), Some("t".into()));
+        let view = View {
+            colour: true,
+            ..launchd(true, Some(5))
+        };
+        let (out, _, r) = run(|io| status(&home, &c, &[], io, true, &view));
+        r.expect("status");
+        assert!(!out.contains('\u{1b}'), "never coloured");
+        let v: Value = serde_json::from_str(&out).expect("json");
+        assert_eq!(
+            (v["running"].clone(), v["start_at_login"].clone()),
+            (json!(true), json!(true))
+        );
+
+        let dir = tempfile::tempdir().expect("dir");
+        let down = Client::with_token(dir.path().join("utter.sock"), Some("t".into()));
+        let (out, _, r) = run(|io| status(&home, &down, &[], io, true, &launchd(false, None)));
+        assert!(r.is_err());
+        let v: Value = serde_json::from_str(&out).expect("json");
+        assert_eq!(v, json!({"running": false, "start_at_login": false}));
+    }
+
+    #[test]
+    fn status_says_when_the_login_entry_is_outdated() {
+        let f = fake_utter(|_| json_reply(200, &status_body(utter_core::BUILD_ID)));
+        let home = UtterHome::at(f.socket.parent().expect("dir"));
+        let c = Client::with_token(f.socket.clone(), Some("t".into()));
+        let mut view = launchd(true, Some(5));
+        if let Some(facts) = view.service.as_mut() {
+            facts.outdated = true;
+        }
+        let (_, err, _) = run(|io| status(&home, &c, &[], io, false, &view));
+        assert!(err.contains("`utter restart` updates it"), "{err}");
+    }
+
+    #[test]
+    fn status_json_survives_a_health_reply_that_is_not_an_object() {
+        let f = fake_utter(|_| json_reply(200, &json!([1, 2])));
+        let home = UtterHome::at(f.socket.parent().expect("dir"));
+        let c = Client::with_token(f.socket.clone(), None);
+        let (out, _, _) = run(|io| status(&home, &c, &[], io, true, &launchd(true, Some(5))));
+        let v: Value = serde_json::from_str(&out).expect("json");
+        assert_eq!(v["running"], json!(true), "{out}");
+    }
+
+    #[test]
+    fn status_details_never_pass_terminal_escapes() {
+        let mut body = status_body(utter_core::BUILD_ID);
+        body["version"] = json!("1\u{1b}[31m");
+        body["model"]["id"] = json!("m\u{1b}]0;x\u{7}");
+        body["memory"]["pressure"] = json!("p\u{1b}[2J");
+        let f = fake_utter(move |_| json_reply(200, &body));
+        let home = UtterHome::at(f.socket.parent().expect("dir"));
+        let c = Client::with_token(f.socket.clone(), Some("t".into()));
+        let (out, _, _) = run(|io| status(&home, &c, &[], io, false, &View::default()));
+        assert!(!out.contains('\u{1b}') && !out.contains('\u{7}'), "{out:?}");
     }
 
     #[test]

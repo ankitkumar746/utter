@@ -294,43 +294,18 @@ impl Service<'_> {
         self.disable(io)
     }
 
-    /// `utter service status`.
-    pub fn status(&self, io: &mut Out<'_>, json: bool) -> Result<(), CmdError> {
-        let login = self.login_on();
+    /// What `utter status` shows from launchd: start at login, utter's process, and
+    /// whether the loaded entry is out of date.
+    pub fn facts(&self) -> Result<ServiceFacts, CmdError> {
         let current = utter_core::statefile::read_capped(self.source(), 65_536)
             .ok()
             .is_some_and(|t| t == self.plist_text().as_bytes());
         let loaded = self.loaded()?;
-        if json {
-            let v = serde_json::json!({
-                "installed": login,
-                "start_at_login": login,
-                "up_to_date": current,
-                "loaded": loaded.is_some(),
-                "pid": loaded.flatten(),
-                "plist": self.plist,
-            });
-            writeln!(io.out, "{v}")?;
-            return Ok(());
-        }
-        let on_off = if login {
-            "on (`utter disable` turns it off)"
-        } else {
-            "off (`utter enable` turns it on)"
-        };
-        writeln!(io.out, "Start at login: {on_off}")?;
-        let line = match loaded.flatten() {
-            Some(pid) => format!("running (pid {pid})"),
-            None => "not running; `utter start` starts it".to_owned(),
-        };
-        writeln!(io.out, "utter: {line}")?;
-        if loaded.is_some() && !current {
-            writeln!(
-                io.out,
-                "It runs another utter program than this one, or was set up by an older utter; `utter restart` updates it."
-            )?;
-        }
-        Ok(())
+        Ok(ServiceFacts {
+            login: self.login_on(),
+            pid: loaded.flatten(),
+            outdated: loaded.is_some() && !current,
+        })
     }
 
     /// `utter start`: starts utter now through launchd. It never changes login start:
@@ -494,6 +469,17 @@ impl Service<'_> {
         }
         Ok(())
     }
+}
+
+/// launchd's view of utter, for `utter status`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ServiceFacts {
+    /// utter starts at login.
+    pub login: bool,
+    /// utter's process, when launchd runs it.
+    pub pid: Option<u32>,
+    /// The loaded entry runs another program or is from an older utter.
+    pub outdated: bool,
 }
 
 /// Whether `launchctl print` shows the loaded job running utter without `--launchd`
@@ -1105,18 +1091,20 @@ mod tests {
     }
 
     #[test]
-    fn status_shows_login_start_apart_from_running() {
+    fn facts_tell_login_start_apart_from_running() {
         let s = setup();
         let fake = Fake::new(Some(Some(42)));
-        let (out, r) = run(|io| service(&s, &fake).status(io, false));
-        r.expect("status");
-        assert!(out.contains("Start at login: off"), "{out}");
-        assert!(out.contains("running (pid 42)"), "{out}");
+        let facts = service(&s, &fake).facts().expect("facts");
+        assert_eq!((facts.login, facts.pid), (false, Some(42)));
         service(&s, &fake).write_plist_at(&s.plist).expect("plist");
         fake.set(Some(None));
-        let (out, _) = run(|io| service(&s, &fake).status(io, false));
-        assert!(out.contains("Start at login: on"), "{out}");
-        assert!(out.contains("not running"), "{out}");
+        let facts = service(&s, &fake).facts().expect("facts");
+        assert_eq!(
+            (facts.login, facts.pid, facts.outdated),
+            (true, None, false)
+        );
+        std::fs::write(&s.plist, "an older entry").expect("old");
+        assert!(service(&s, &fake).facts().expect("facts").outdated);
     }
 
     #[test]

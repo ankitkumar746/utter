@@ -9,6 +9,10 @@ pub struct CmdError(pub String);
 /// The message of a failed write to a closed pipe.
 pub const BROKEN_PIPE: &str = "broken pipe";
 
+/// The message of a failure the command has already explained in its output (exit 1,
+/// nothing more printed).
+pub const SAID_ALREADY: &str = "(already said)";
+
 impl<E: std::fmt::Display + 'static> From<E> for CmdError {
     fn from(e: E) -> Self {
         let any: &dyn std::any::Any = &e;
