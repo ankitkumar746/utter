@@ -85,3 +85,89 @@ fn the_app_icon_is_a_valid_icon_file() {
     let declared = u32::from_be_bytes(icns[4..8].try_into().expect("len"));
     assert_eq!(declared as usize, icns.len());
 }
+
+#[test]
+fn the_bundle_script_assembles_a_valid_app_without_signing() {
+    let dir = tempfile::tempdir().expect("dir");
+    let app = dir.path().join("utter.app");
+    let script = packaging().join("../scripts/bundle.sh");
+    let out = Command::new("/bin/bash")
+        .arg(&script)
+        .arg("--assemble-only")
+        .arg(&app)
+        .arg("/usr/bin/true")
+        .arg("1.2.3")
+        .output()
+        .expect("bundle.sh");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let plist = as_json(&app.join("Contents/Info.plist"));
+    assert_eq!(
+        plist.get("CFBundleShortVersionString"),
+        Some(&serde_json::Value::String("1.2.3".into()))
+    );
+    let exe = app.join("Contents/MacOS/utter");
+    let meta = std::fs::metadata(&exe).expect("executable");
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+    assert_eq!(
+        std::fs::read(&exe).expect("exe"),
+        std::fs::read("/usr/bin/true").expect("true")
+    );
+    assert_eq!(
+        std::fs::read(app.join("Contents/Resources/AppIcon.icns")).expect("icon"),
+        std::fs::read(packaging().join("AppIcon.icns")).expect("icon")
+    );
+    // Assembling again into an existing folder is refused, never merged.
+    let again = Command::new("/bin/bash")
+        .arg(&script)
+        .arg("--assemble-only")
+        .arg(&app)
+        .arg("/usr/bin/true")
+        .arg("1.2.3")
+        .output()
+        .expect("bundle.sh");
+    assert!(!again.status.success());
+}
+
+/// Runs `bundle.sh` (a real install) with HOME in a temp folder and no terminal.
+fn install_in(home: &Path) -> std::process::Output {
+    Command::new("/bin/bash")
+        .arg(packaging().join("../scripts/bundle.sh"))
+        .env("HOME", home)
+        .env_remove("UTTER_SIGN_KEYCHAIN")
+        .env_remove("UTTER_SIGN_IDENTITY")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("bundle.sh")
+}
+
+#[test]
+fn install_refuses_an_applications_folder_others_can_change() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().expect("home");
+    let apps = home.path().join("Applications");
+    std::fs::create_dir(&apps).expect("apps");
+    std::fs::set_permissions(&apps, std::fs::Permissions::from_mode(0o775)).expect("chmod");
+    let out = install_in(home.path());
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("chmod go-w"), "{err}");
+    let mode = std::fs::metadata(&apps).expect("apps").permissions().mode();
+    assert_eq!(mode & 0o777, 0o775, "left as it was");
+    assert_eq!(std::fs::read_dir(&apps).expect("apps").count(), 0);
+}
+
+#[test]
+fn install_without_a_signing_identity_says_how_to_make_one() {
+    let home = tempfile::tempdir().expect("home");
+    let out = install_in(home.path());
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("just signing-setup"), "{err}");
+    assert!(!home.path().join("Applications/utter.app").exists());
+    assert!(!home.path().join(".cargo/bin/utter").exists());
+}

@@ -58,10 +58,11 @@ model-memory-free:
         exit 1
     fi
 
-# Install the `utter` program into ~/.cargo/bin (what the login service runs). Engine
-# build settings from the shell are cleared, so the installed program is the tested one.
+# Build, sign and install ~/Applications/utter.app (what the login service runs), link
+# ~/.cargo/bin/utter to it, and restart a running utter. Needs `just signing-setup` once;
+# macOS asks for the signing keychain's password.
 install:
-    env -u TRANSCRIBE_DIR -u CMAKE_ARGS -u TRANSCRIBE_CMAKE_ARGS cargo install --path crates/utter --locked
+    scripts/bundle.sh
 
 # One-time: create utter's code-signing identity in its own keychain (asks for a new
 # password). See docs/development.md.
