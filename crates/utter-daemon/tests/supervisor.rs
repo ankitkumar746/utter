@@ -1278,5 +1278,7 @@ async fn a_model_reached_through_a_link_is_loaded_by_its_real_path() {
     let (mut cfg, _rx) = config(Some(spec));
     cfg.sandbox = Some(setup);
     let s = Supervisor::new(cfg);
-    s.transcribe(plain()).await.expect("the real path is inside the models folder");
+    s.transcribe(plain())
+        .await
+        .expect("the real path is inside the models folder");
 }
