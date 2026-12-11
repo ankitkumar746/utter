@@ -16,6 +16,7 @@ mod peer;
 mod running;
 mod service;
 mod setup_cmd;
+mod summary;
 
 #[derive(Debug, Parser)]
 #[command(name = "utter", version, about = "Local speech-to-text for the Mac")]
@@ -262,11 +263,15 @@ fn main() -> ExitCode {
         Some(Cmd::Disable) => with_service(|svc, io| svc.disable(io)),
         Some(Cmd::Restart) => with_service(|svc, io| svc.restart(io)),
         Some(Cmd::Cancel) => with_service(|svc, io| svc.cancel(io)),
+        Some(Cmd::Service {
+            cmd: ServiceCmd::Status { json },
+        }) => status(json),
         Some(Cmd::Service { cmd }) => with_service(|svc, io| match cmd {
             ServiceCmd::Install => svc.install(io),
             ServiceCmd::Uninstall => svc.uninstall(io),
             ServiceCmd::Refresh => svc.refresh(io),
-            ServiceCmd::Status { json } => svc.status(io, json),
+            // Answered above, as `utter status`.
+            ServiceCmd::Status { .. } => Ok(()),
         }),
         Some(Cmd::Config { cmd }) => run(|home, io| match cmd {
             ConfigCmd::Get { key } => config_cmd::get(home, &key, io),
@@ -323,10 +328,7 @@ fn main() -> ExitCode {
             }
             checked
         }),
-        Some(Cmd::Status { json }) => run(|home, io| {
-            let client = client::Client::for_home(home);
-            running::status(home, &client, utter_core::models::LIST, io, json)
-        }),
+        Some(Cmd::Status { json }) => status(json),
         Some(Cmd::Transcribe {
             file,
             lang,
@@ -481,11 +483,35 @@ fn with_service(
     })
 }
 
+/// `utter status` (and its other name, `utter service status`).
+fn status(json: bool) -> ExitCode {
+    use std::io::IsTerminal;
+    run(|home, io| {
+        // launchd's side only for the default home, where start at login applies.
+        let service = if service::require_default_home(home).is_ok() {
+            Some(service_parts()?.service(home).facts()?)
+        } else {
+            None
+        };
+        let view = running::View {
+            service,
+            colour: summary::colour_wanted(
+                std::io::stdout().is_terminal(),
+                std::env::var_os("NO_COLOR").as_deref(),
+            ),
+        };
+        let client = client::Client::for_home(home);
+        running::status(home, &client, utter_core::models::LIST, io, json, &view)
+    })
+}
+
 fn finish(result: Result<(), cmd::CmdError>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         // The reader went away (`utter log | head`): nothing more to say.
         Err(cmd::CmdError(message)) if message == cmd::BROKEN_PIPE => ExitCode::SUCCESS,
+        // The command already said everything (`utter status` when utter is down).
+        Err(cmd::CmdError(message)) if message.is_empty() => ExitCode::from(1),
         Err(cmd::CmdError(message)) => {
             eprintln!("utter: {message}");
             ExitCode::from(1)

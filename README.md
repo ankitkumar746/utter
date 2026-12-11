@@ -93,9 +93,19 @@ utter enable               # start utter at every login from now on, and now
 utter disable              # stop utter and stop it starting at login
 utter restart              # a new utter process: how a newly installed utter is put to use
 utter cancel               # stop the transcription running now, and unload the model
-utter status               # running or not, state, model, memory, speed
-utter service status       # start at login on or off, running or not, its process
+utter status               # running or not, start at login, then state, model, memory, speed
 ```
+
+`utter status` opens with two lines, coloured in a terminal (`NO_COLOR=1` turns colour
+off; `--json` is never coloured and adds `running` and `start_at_login`):
+
+```
+utter      ● running (pid 85807)      green; starting…/stopping… yellow; error red
+at login   ● enabled                  green; disabled grey
+```
+
+When utter is not running, `utter status` says how to start it and exits with 1.
+`utter service status` is another name for `utter status`.
 
 utter runs under launchd (like a systemd service): `stop` and `restart` let a
 transcription in progress finish for up to 15 seconds. The app whose transcription
