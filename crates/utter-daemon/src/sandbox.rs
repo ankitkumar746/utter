@@ -150,6 +150,152 @@ pub fn model_path_inside(path: &Path, models: &Path) -> Result<PathBuf, ()> {
     }
 }
 
+/// What the probe must answer, line by line, inside a working sandbox.
+pub const EXPECTED: &str = "\
+canary\trefused
+tcp\trefused
+udp\trefused
+bind\trefused
+unix\trefused
+read clients\trefused
+read history\trefused
+read logs\trefused
+list home\trefused
+list clients\trefused
+list tmp\trefused
+create models\trefused
+create logs\trefused
+create tmp\trefused
+write model\trefused
+spawn\trefused
+signal parent\trefused
+read model\tallowed
+create cache\tallowed
+exec sh\trefused
+";
+
+/// A loopback port where nothing should listen: a refused connection there means the
+/// sandbox let the try through.
+const CLOSED_PORT: u16 = 9;
+
+/// Runs `utter worker --sandbox-probe` inside the sandbox against utter's own folders
+/// (`home`) and checks that it reached nothing but the model and its cache. Only local
+/// targets; no TCP listener is opened. The check's own files (a file in `models`, a
+/// socket in `state`) are removed afterwards.
+pub fn self_check(setup: &Setup, home: &Path) -> Result<(), String> {
+    let cache_root = match &setup.cache_root {
+        Some(dir) => dir.clone(),
+        None => user_cache_dir().map_err(|e| format!("no user cache directory: {e}"))?,
+    };
+    let cache = cache_root.join("local.utter.worker");
+    std::fs::create_dir_all(&cache)
+        .map_err(|e| format!("cannot create {}: {e}", cache.display()))?;
+    let marker = setup.models.join(".sandbox-check");
+    std::fs::write(&marker, b"utter sandbox check")
+        .map_err(|e| format!("cannot write in {}: {e}", setup.models.display()))?;
+    let sock = home
+        .join("state")
+        .join(format!("sc{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&sock);
+    let listener = std::os::unix::net::UnixListener::bind(&sock);
+    let result = (|| {
+        let _listener = listener.map_err(|e| format!("cannot make the check's socket: {e}"))?;
+        let params = Params::resolve(&setup.exe, &setup.models, &cache_root)
+            .map_err(|e| format!("cannot resolve the sandbox's paths: {e}"))?;
+        let real = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
+        let marker_real = real(marker.clone());
+        let input = serde_json::json!({
+            "tcp_port": CLOSED_PORT,
+            "udp_port": CLOSED_PORT,
+            "unix_socket": real(sock.clone()),
+            "read": [["clients", real(home.join("clients"))], ["history", real(home.join("history"))],
+                     ["logs", real(home.join("logs"))]],
+            "list": [["home", real(home.to_path_buf())], ["clients", real(home.join("clients"))],
+                     ["tmp", "/private/tmp"]],
+            "create_in": [["models", params.models.clone()], ["logs", real(home.join("logs"))],
+                          ["tmp", "/private/tmp"]],
+            "write": [["model", marker_real.clone()]],
+            "model": marker_real,
+            "cache": real(cache.clone()),
+        });
+        let spawn = WorkerSpawn {
+            program: setup.exe.clone(),
+            args: vec!["worker".into(), "--sandbox-probe".into()],
+        };
+        let out = run_with_input(
+            &wrap(&spawn, &params, &setup.sandbox_exec),
+            &input.to_string(),
+        )?;
+        compare(&out)
+    })();
+    let _ = std::fs::remove_file(&marker);
+    let _ = std::fs::remove_file(&sock);
+    result
+}
+
+/// The tries that did not come out as expected, or `Ok`.
+fn compare(out: &str) -> Result<(), String> {
+    if out == EXPECTED {
+        return Ok(());
+    }
+    let got: Vec<&str> = out.lines().collect();
+    let wrong: Vec<String> = EXPECTED
+        .lines()
+        .enumerate()
+        .filter(|(i, want)| got.get(*i) != Some(want))
+        .map(|(i, want)| {
+            let name = want.split('\t').next().unwrap_or(want);
+            match got.get(i).and_then(|l| l.split('\t').nth(1)) {
+                Some(seen) => format!("{name}: {seen}"),
+                None => format!("{name}: no answer"),
+            }
+        })
+        .collect();
+    Err(format!(
+        "the worker sandbox is not working: {}",
+        wrong.join(", ")
+    ))
+}
+
+/// Runs `spawn` with a cleared environment, `input` on stdin, for at most 15 s.
+fn run_with_input(spawn: &WorkerSpawn, input: &str) -> Result<String, String> {
+    use std::io::Write;
+    let mut child = std::process::Command::new(&spawn.program)
+        .args(&spawn.args)
+        .env_clear()
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("cannot start {}: {e}", spawn.program.display()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input.as_bytes());
+    }
+    let mut stdout = child.stdout.take().ok_or("no output")?;
+    let reader = std::thread::spawn(move || {
+        let mut out = String::new();
+        let _ = io::Read::read_to_string(&mut stdout, &mut out);
+        out
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("the sandbox check did not finish in 15 s".into());
+            }
+        }
+    }
+    reader
+        .join()
+        .map_err(|_| "the check's output was lost".to_owned())
+}
+
 /// The worker started inside the sandbox: `sandbox-exec -p <profile> -D ... <exe> <args>`.
 pub fn wrap(spawn: &WorkerSpawn, p: &Params, sandbox_exec: &Path) -> WorkerSpawn {
     let define = |name: &str, path: &Path| {

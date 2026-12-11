@@ -14,6 +14,7 @@ mod log_cmd;
 mod models_cmd;
 mod peer;
 mod running;
+mod sandbox_probe;
 mod service;
 mod setup_cmd;
 mod summary;
@@ -29,7 +30,11 @@ struct Cli {
 enum Cmd {
     /// Runs as the daemon's speech worker (started by the daemon, not by people).
     #[command(hide = true)]
-    Worker,
+    Worker {
+        /// Try what the sandbox must refuse, and report (`utter doctor`, tests).
+        #[arg(long, hide = true)]
+        sandbox_probe: bool,
+    },
     /// Runs the daemon in the foreground (the login service starts it this way).
     #[command(hide = true)]
     Daemon {
@@ -251,7 +256,13 @@ enum ModelsCmd {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Some(Cmd::Worker) => run_worker(),
+        Some(Cmd::Worker {
+            sandbox_probe: true,
+        }) => {
+            let (mut input, mut out) = (std::io::stdin(), std::io::stdout());
+            ExitCode::from(sandbox_probe::run(&mut input, &mut out).unwrap_or(1))
+        }
+        Some(Cmd::Worker { .. }) => run_worker(),
         Some(Cmd::Daemon { launchd, no_ui }) => run_daemon(launchd, no_ui),
         Some(Cmd::Models { cmd }) => run_models(cmd),
         Some(Cmd::Log { tail, follow, json }) => {
