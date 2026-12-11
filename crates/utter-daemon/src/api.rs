@@ -10,7 +10,6 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::{Method, Request, Response};
 use serde_json::{Value, json};
-use time::OffsetDateTime;
 use utter_core::clients::{ClientName, TokenTable};
 use utter_core::ids::{TranscriptionId, new_id};
 use utter_core::limits::{MAX_AUDIO_MS, MAX_REQUEST_BYTES};
@@ -20,7 +19,7 @@ use utter_core::types::{JobOptions, RequestOptions};
 use utter_core::wav::{WavError, parse_wav_range};
 
 use crate::health::State;
-use crate::history::{History, HistoryEntry};
+use crate::history::History;
 use crate::limit::{estimate, job_limit};
 use crate::logger::Logger;
 use crate::pools::Pools;
@@ -498,28 +497,9 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
                 "speech_ms": speech_ms,
                 "incomplete": done.transcript.incomplete,
             });
-            let response = respond(200, &reply);
-            if opts.keep && settings.keep_recordings > 0 {
-                app.history.save(
-                    HistoryEntry {
-                        schema: 1,
-                        id,
-                        time: OffsetDateTime::now_utc(),
-                        client,
-                        model: done.model,
-                        engine_version: utter_engine::ENGINE_VERSION.to_owned(),
-                        lang: Some(lang),
-                        hint_count: opts.hints.len(),
-                        trim_silence: speech_ms.is_some(),
-                        hints_used: done.transcript.hints_used,
-                        raw,
-                        audio_ms: info.duration_ms,
-                        ms,
-                    },
-                    audio,
-                );
-            }
-            response
+            // Requests from apps are never kept: history holds only utter's own
+            // dictations. `keep` is still accepted (contract v1) and has no effect.
+            respond(200, &reply)
         }
         Err(e) => {
             let stopping = app.state.load().phase == Phase::Stopping;

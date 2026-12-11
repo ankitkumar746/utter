@@ -142,8 +142,9 @@ The body is `multipart/form-data` with:
   - `trim_silence`: `true` or `false` to override the user's setting for this request.
     Trimming cuts silence at the start and end and shortens long pauses (over half a
     second) inside the recording; the words are not changed.
-  - `keep` (default `true`): whether utter may keep this recording in its history (the
-    user's "keep the last N" setting; 0 means nothing is kept, whatever you send).
+  - `keep` (default `true`): accepted and has no effect. utter keeps only the user's own
+    dictations in its history, never a recording sent by an app, so `keep` only ever
+    said a recording *may* be kept.
   - `correct`: reserved for post-correction; accepted and ignored for now.
   - Unknown options are ignored.
 
@@ -158,7 +159,7 @@ A success is 200:
  "trimmed": true, "speech_ms": 11040, "incomplete": false}
 ```
 
-- `id`: unique and opaque; it names this transcription in utter's history.
+- `id`: unique and opaque; it names this transcription in utter's log.
 - `text`: the text to use. `raw` is the engine's own output; they are the same until
   post-correction exists.
 - `ms`: wall time from the job starting to the text being ready, including a model load.
@@ -283,9 +284,8 @@ grow, so read only what you need.
   token files and the recording history), or against the administrator (root).
 - utter's speech worker runs as the same user; if a crafted recording ever took it over,
   it could do what that user can.
-- By default utter keeps the last 3 recordings and their text in `~/.utter/history/`
-  (`keep_recordings`, 0 to keep none; send `"keep": false` for a recording that must not
-  be kept). Time Machine and other backups copy `~/.utter` like any folder, including
+- utter never keeps recordings sent by apps. It keeps the user's last 3 dictations
+  (`keep_recordings`) in `~/.utter/history/`. Time Machine and other backups copy `~/.utter` like any folder, including
   tokens and kept recordings.
 - utter's log (`~/.utter/logs/utter.log`) records when and how long each job ran, its
   length, the app's name and errors, never audio or text. If utter or its worker

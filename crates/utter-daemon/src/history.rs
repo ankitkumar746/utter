@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use utter_core::clients::ClientName;
 use utter_core::ids::TranscriptionId;
@@ -24,11 +24,27 @@ use crate::logger::Logger;
 /// Saves that may wait at once.
 pub const QUEUE: usize = 2;
 
+/// Layout version of the entries this utter writes. Version 2 added `source`.
+pub const SCHEMA: u32 = 2;
+
+/// Largest entry file read back (the text of a 5-minute dictation is far smaller).
+const MAX_ENTRY: u64 = 1 << 20;
+
+/// Where a kept recording came from. Only utter's own dictations are kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    /// Dictated with the menu bar app's push-to-talk.
+    Dictation,
+}
+
 /// What is stored beside each recording.
 #[derive(Clone, Serialize)]
 pub struct HistoryEntry {
     /// Layout version of this file.
     pub schema: u32,
+    /// Where the recording came from.
+    pub source: Source,
     /// The transcription's ID.
     pub id: TranscriptionId,
     /// When it finished (UTC).
@@ -192,6 +208,57 @@ pub fn list(dir: &Path) -> io::Result<Vec<TranscriptionId>> {
     Ok(ids)
 }
 
+/// The parts of an entry file read back. Anything else in the file is ignored.
+#[derive(Deserialize)]
+struct Stamp {
+    schema: u32,
+    source: Option<Source>,
+    #[serde(default)]
+    raw: String,
+}
+
+/// Reads an entry file through [`utter_core::statefile::read_capped`] (no links, no
+/// blocking, capped). `None` when it is unreadable or not an entry.
+fn stamp(path: &Path) -> Option<Stamp> {
+    let bytes = utter_core::statefile::read_capped(path, MAX_ENTRY).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn is_own_dictation(stamp: Option<&Stamp>) -> bool {
+    stamp.is_some_and(|s| s.schema == SCHEMA && s.source == Some(Source::Dictation))
+}
+
+/// The text of the newest dictation that has any, read from disk each time (never
+/// cached: saves are asynchronous and `utter history clear` is another process).
+pub fn last_dictation_text(dir: &Path) -> io::Result<Option<String>> {
+    for id in list(dir)?.iter().rev() {
+        let found = stamp(&dir.join(format!("{id}.json")));
+        if is_own_dictation(found.as_ref())
+            && let Some(s) = found
+            && !s.raw.is_empty()
+        {
+            return Ok(Some(s.raw));
+        }
+    }
+    Ok(None)
+}
+
+/// Deletes every entry that is not one of utter's own dictations of this layout
+/// (requests from other apps kept by older versions, unreadable or unknown entries),
+/// the JSON first. The caller holds the folder's lock. Returns how many were deleted.
+fn remove_foreign(dir: &Path) -> usize {
+    let Ok(ids) = list(dir) else { return 0 };
+    let mut removed = 0;
+    for id in ids {
+        let json = dir.join(format!("{id}.json"));
+        if !is_own_dictation(stamp(&json).as_ref()) && std::fs::remove_file(&json).is_ok() {
+            let _ = std::fs::remove_file(dir.join(format!("{id}.wav")));
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Waits for, then holds until dropped, the history folder's lock. The history thread
 /// takes it for each save and prune, `utter history clear` for the clear, so the two
 /// never interleave. A link in place of the folder is refused.
@@ -259,6 +326,11 @@ impl Worker {
     fn run(mut self, rx: mpsc::Receiver<Msg>) {
         match self.ensure_dir().and_then(|()| lock(&self.dir)) {
             Ok(_held) => {
+                let removed = remove_foreign(&self.dir);
+                if removed > 0 {
+                    self.logger
+                        .log(LogLevel::Info, LogEvent::HistoryCleared { count: removed });
+                }
                 clean_leftovers(&self.dir);
                 self.prune();
             }
@@ -412,7 +484,8 @@ mod tests {
 
     fn entry(n: u64) -> HistoryEntry {
         HistoryEntry {
-            schema: 1,
+            schema: SCHEMA,
+            source: Source::Dictation,
             id: id_from_parts(1_000 + n, [n as u8; 10]),
             time: OffsetDateTime::UNIX_EPOCH,
             client: "cli".parse().expect("name"),
@@ -452,7 +525,8 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&json).expect("valid json");
         assert_eq!(v["raw"], "text 4");
         assert_eq!(v["hint_count"], 2);
-        assert_eq!(v["schema"], 1);
+        assert_eq!(v["schema"], 2);
+        assert_eq!(v["source"], "dictation");
         assert_eq!(
             std::fs::read(s.dir.join(format!("{}.wav", entry(4).id))).expect("wav"),
             vec![7u8; 10]
@@ -613,7 +687,7 @@ mod tests {
         for n in 0..6 {
             let id = entry(n).id;
             std::fs::write(s.dir.join(format!("{id}.wav")), b"w").expect("wav");
-            std::fs::write(s.dir.join(format!("{id}.json")), b"{}").expect("json");
+            put_json(&s.dir, &id, &dictation_json("x"));
         }
         let h = History::start_waiting(s.dir.clone(), s.logger.clone());
         h.save(entry(10), wav(8));
@@ -655,5 +729,104 @@ mod tests {
         h.flush();
         assert_eq!(std::fs::read_dir(&elsewhere).expect("read").count(), 0);
         assert!(log_text(&s).contains("history_write_failed"));
+    }
+
+    fn private_dir(s: &Setup) {
+        std::fs::create_dir(&s.dir).expect("dir");
+        std::fs::set_permissions(&s.dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    }
+
+    fn put_json(dir: &Path, id: &TranscriptionId, json: &str) {
+        std::fs::write(dir.join(format!("{id}.json")), json).expect("json");
+        std::fs::write(dir.join(format!("{id}.wav")), b"w").expect("wav");
+    }
+
+    fn dictation_json(raw: &str) -> String {
+        serde_json::json!({"schema": 2, "source": "dictation", "raw": raw}).to_string()
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut left: Vec<String> = std::fs::read_dir(dir)
+            .expect("dir")
+            .map(|e| e.expect("e").file_name().into_string().expect("utf8"))
+            .collect();
+        left.sort();
+        left
+    }
+
+    #[test]
+    fn entries_from_other_apps_are_removed_at_start() {
+        let s = setup();
+        private_dir(&s);
+        let (api, newer_api, junk, future, mine) = (
+            entry(1).id,
+            entry(2).id,
+            entry(3).id,
+            entry(4).id,
+            entry(5).id,
+        );
+        put_json(&s.dir, &api, r#"{"schema":1,"raw":"from an app"}"#);
+        put_json(
+            &s.dir,
+            &newer_api,
+            r#"{"schema":2,"source":"api","raw":"x"}"#,
+        );
+        put_json(&s.dir, &junk, "not json");
+        put_json(
+            &s.dir,
+            &future,
+            r#"{"schema":3,"source":"dictation","raw":"x"}"#,
+        );
+        put_json(&s.dir, &mine, &dictation_json("mine"));
+        std::fs::write(s.dir.join("notes.txt"), b"x").expect("unrelated");
+        let h = History::start_waiting(s.dir.clone(), s.logger.clone());
+        h.flush();
+        assert_eq!(
+            names(&s.dir),
+            vec![
+                format!("{mine}.json"),
+                format!("{mine}.wav"),
+                "notes.txt".into()
+            ]
+        );
+        let log = log_text(&s);
+        assert!(
+            log.contains("history_cleared") && log.contains("\"count\":4"),
+            "{log}"
+        );
+        assert!(!log.contains("from an app"), "no text in the log");
+    }
+
+    #[test]
+    fn clearing_other_apps_entries_is_quiet_when_there_are_none() {
+        let s = setup();
+        private_dir(&s);
+        put_json(&s.dir, &entry(1).id, &dictation_json("mine"));
+        let h = History::start_waiting(s.dir.clone(), s.logger.clone());
+        h.flush();
+        assert_eq!(list(&s.dir).expect("list"), vec![entry(1).id]);
+        assert!(!log_text(&s).contains("history_cleared"));
+    }
+
+    #[test]
+    fn last_dictation_text_is_the_newest_with_text() {
+        let s = setup();
+        private_dir(&s);
+        put_json(&s.dir, &entry(1).id, &dictation_json("older"));
+        put_json(&s.dir, &entry(2).id, &dictation_json("newest with text"));
+        put_json(&s.dir, &entry(3).id, &dictation_json(""));
+        put_json(&s.dir, &entry(4).id, r#"{"schema":1,"raw":"an app's"}"#);
+        assert_eq!(
+            last_dictation_text(&s.dir).expect("read").as_deref(),
+            Some("newest with text")
+        );
+    }
+
+    #[test]
+    fn last_dictation_text_is_none_without_entries() {
+        let s = setup();
+        assert_eq!(last_dictation_text(&s.dir).expect("missing dir"), None);
+        private_dir(&s);
+        assert_eq!(last_dictation_text(&s.dir).expect("empty dir"), None);
     }
 }

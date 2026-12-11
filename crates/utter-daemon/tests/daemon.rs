@@ -599,7 +599,8 @@ fn seed_history(home: &UtterHome, n: usize) {
         let id = utter_core::ids::new_id();
         let dir = home.history_dir();
         std::fs::write(dir.join(format!("{}.wav", id.as_str())), b"w").expect("wav");
-        std::fs::write(dir.join(format!("{}.json", id.as_str())), b"{}").expect("json");
+        let entry = br#"{"schema":2,"source":"dictation","raw":"x"}"#;
+        std::fs::write(dir.join(format!("{}.json", id.as_str())), entry).expect("json");
         std::thread::sleep(Duration::from_millis(2));
     }
 }
@@ -666,7 +667,8 @@ async fn unsafe_home_error_clears_when_fixed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shutdown_keeps_the_last_recording() {
+async fn a_request_finished_during_shutdown_is_not_kept() {
+    // API requests are never kept; M4 adds the dictation version of this test.
     let h = new_home(GOOD, true);
     let d = launch(options(&h.home)).await;
     wait_state(&h.home, "ready").await;
@@ -674,7 +676,7 @@ async fn shutdown_keeps_the_last_recording() {
     assert_eq!(status, 200);
     d.handle.shutdown();
     d.task.await.expect("join").expect("clean exit");
-    assert_eq!(history_len(&h.home), 1);
+    assert_eq!(history_len(&h.home), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

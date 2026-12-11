@@ -825,15 +825,16 @@ async fn worker_crash_500() {
 // ---------- history and log ----------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn history_keeps_last_n() {
+async fn api_requests_are_never_kept_in_history() {
+    // Only utter's own dictations are kept; `keep` is accepted and has no effect.
     let env = start("ok.gguf").await;
-    for _ in 0..4 {
-        assert_eq!(transcribe(&env, &plain_wav()).await.status, 200);
-        // The fake engine answers in about a millisecond, faster than a save; real jobs
-        // take far longer. Without this the two-save queue would rightly skip some.
-        env.app.history.flush();
+    for options in [&br#"{"keep": true}"#[..], b"{}"] {
+        let r = transcribe_parts(&env, &[("audio", &plain_wav()), ("options", options)]).await;
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body["raw"], "fake transcript of 1000 ms");
     }
-    assert_eq!(history_count(&env), 3, "{}", log_text(&env));
+    env.app.history.flush();
+    assert_eq!(history_count(&env), 0, "{}", log_text(&env));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -865,21 +866,6 @@ async fn keep_recordings_zero_beats_keep_true() {
     .await;
     assert_eq!(r.status, 200);
     assert_eq!(history_count(&env), 0);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn history_unwritable_still_returns_text() {
-    use std::os::unix::fs::PermissionsExt;
-    let env = start("ok.gguf").await;
-    let dir = env.home.history_dir();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).expect("chmod");
-    let r = transcribe(&env, &plain_wav()).await;
-    assert_eq!(r.status, 200);
-    assert_eq!(r.body["raw"], "fake transcript of 1000 ms");
-    env.app.history.flush();
-    assert!(log_text(&env).contains("history_write_failed"));
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
-    assert_eq!(transcribe(&env, &plain_wav()).await.status, 200);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

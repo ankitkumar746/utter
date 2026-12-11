@@ -92,7 +92,8 @@ utter transcribe recording.wav --json     # the full reply
 ```
 
 The file must be a WAV, 16 kHz, mono, 16-bit, at most 10 MB (about 5 minutes).
-`--lang`, `--no-trim` and `--no-keep` change one request.
+`--lang` and `--no-trim` change one request. utter never keeps recordings sent by
+`utter transcribe` or other apps (`--no-keep` is still accepted and changes nothing).
 
 ### Settings
 
@@ -109,7 +110,7 @@ transcriptions and `utter status` says what is wrong.
 | Setting | Default | What it does |
 |---|---|---|
 | `idle_unload_minutes` | 5 | Minutes without use before the model is unloaded; 0 = never (keeps about 1 GB in use) |
-| `keep_recordings` | 3 | Recent recordings kept, with their text (0 to 10) |
+| `keep_recordings` | 3 | Recent dictations kept, with their text (0 to 10) |
 | `trim_silence` | true | Cut silence before transcribing |
 | `use_hints` | false | Pass apps' vocabulary hints to the model |
 | `notifications` | true | A macOS notification when utter has a problem |
@@ -137,7 +138,7 @@ The `utter` command has its own token, `cli`, made by `utter setup`; revoking it
 ### Kept recordings and the log
 
 ```sh
-utter history list     # the last few recordings utter kept, with their text
+utter history list     # your last few dictations, with their text
 utter history clear    # delete them (asks first; --yes to skip the question)
 utter log              # the last 20 log lines; --tail N for more, -f to follow
 ```
@@ -168,8 +169,9 @@ and clicking one opens an empty Script Editor window: close it and run `utter st
   a model, and only when you ask.
 - Only your macOS user account can reach utter's socket, and each app needs its own
   token (`utter clients`), which you can revoke.
-- utter keeps the last 3 recordings and their text in `~/.utter/history/` so you can look
-  back (`utter config set keep_recordings 0` keeps none). The log has times and lengths,
+- utter keeps your last 3 dictations and their text in `~/.utter/history/` so you can
+  look back (`utter config set keep_recordings 0` keeps none). Recordings sent by other
+  apps are never kept. The log has times and lengths,
   never audio or text.
 - What it cannot protect against: other software already running as your user (it can
   read the token files and kept recordings), and the administrator (root). Time Machine

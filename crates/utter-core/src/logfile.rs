@@ -138,6 +138,11 @@ pub enum LogEvent {
         /// The system's error kind, as a fixed name from code.
         kind: &'static str,
     },
+    /// Entries that were not utter's own dictations were deleted at start.
+    HistoryCleared {
+        /// How many entries were deleted.
+        count: usize,
+    },
     /// A recording was not saved because saves were queued up.
     HistorySkipped {
         /// The transcription's ID.
@@ -195,6 +200,7 @@ impl LogEvent {
             LogEvent::ClientsUnreadable => "clients_unreadable",
             LogEvent::JobStopRequested => "job_stop_requested",
             LogEvent::HistoryWriteFailed { .. } => "history_write_failed",
+            LogEvent::HistoryCleared { .. } => "history_cleared",
             LogEvent::HistorySkipped { .. } => "history_skipped",
             LogEvent::ClientsLoaded { .. } => "clients_loaded",
             LogEvent::ConfigReloaded => "config_reloaded",
@@ -280,6 +286,7 @@ impl LogEvent {
                 vec![("id", Value::Str(id.as_str())), ("kind", Value::Str(kind))]
             }
             LogEvent::HistorySkipped { id } => vec![("id", Value::Str(id.as_str()))],
+            LogEvent::HistoryCleared { count } => vec![("count", Value::Num(*count as u64))],
             LogEvent::ClientsLoaded { count, skipped } => vec![
                 ("count", Value::Num(*count as u64)),
                 ("skipped", Value::Num(*skipped as u64)),
@@ -596,6 +603,7 @@ mod tests {
             LogEvent::ModelRefused { reason: "missing" },
             LogEvent::ClientsUnreadable,
             LogEvent::JobStopRequested,
+            LogEvent::HistoryCleared { count: 3 },
         ]
     }
 
@@ -628,6 +636,7 @@ mod tests {
             LogEvent::ConfigReloaded => 22,
             LogEvent::ConnectionRefused { .. } => 23,
             LogEvent::Suppressed { .. } => 24,
+            LogEvent::HistoryCleared { .. } => 25,
         }
     }
 
@@ -636,7 +645,7 @@ mod tests {
         let mut seen: Vec<usize> = all_events().iter().map(kind).collect();
         seen.sort_unstable();
         seen.dedup();
-        assert_eq!(seen, (0..25).collect::<Vec<_>>());
+        assert_eq!(seen, (0..26).collect::<Vec<_>>());
     }
 
     #[test]
