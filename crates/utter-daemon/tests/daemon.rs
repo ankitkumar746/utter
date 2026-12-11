@@ -12,7 +12,10 @@ use tokio::task::JoinHandle;
 use utter_core::clients::ClientStore;
 use utter_core::models::{Entry, Kind};
 use utter_core::paths::UtterHome;
-use utter_daemon::daemon::{ControlHandle, DaemonError, DaemonOptions, control, run};
+use utter_daemon::app_status::{AppStatus, DaemonPhase, Fault};
+use utter_daemon::daemon::{
+    ControlHandle, DaemonError, DaemonOptions, control, control_with_app, run,
+};
 use utter_daemon::supervisor::WorkerSpawn;
 
 const MAGIC: i16 = 0x7FAE;
@@ -245,6 +248,71 @@ async fn no_model_set_is_error() {
             .as_str()
             .is_some_and(|s| s.contains("no model")),
         "{health}"
+    );
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+/// Waits until the menu's status feed shows `want`.
+async fn wait_phase(
+    rx: &mut tokio::sync::watch::Receiver<Option<AppStatus>>,
+    want: DaemonPhase,
+) -> Vec<DaemonPhase> {
+    let mut seen = Vec::new();
+    let until = Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(status) = rx.borrow_and_update().clone() {
+            if seen.last() != Some(&status.phase) {
+                seen.push(status.phase.clone());
+            }
+            if status.phase == want {
+                return seen;
+            }
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(left, rx.changed()).await {
+            Ok(Ok(())) => {}
+            other => panic!("no {want:?} (seen {seen:?}): {other:?}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_menu_status_follows_the_daemon_and_ends_with_stopping() {
+    let h = new_home(GOOD, true);
+    let (handle, ctl, link) = control_with_app();
+    let mut rx = link.status;
+    let task = tokio::spawn(run(options(&h.home), ctl));
+    let seen = wait_phase(&mut rx, DaemonPhase::Ready).await;
+    assert_eq!(seen.first(), Some(&DaemonPhase::Starting), "{seen:?}");
+    handle.shutdown();
+    wait_phase(&mut rx, DaemonPhase::Stopping).await;
+    task.await.expect("join").expect("clean exit");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_menu_status_shows_an_error_with_its_reason() {
+    let h = new_home("model = \"ok\"\nkeep_recordings = 11\n", true);
+    let (handle, ctl, link) = control_with_app();
+    let mut rx = link.status;
+    let task = tokio::spawn(run(options(&h.home), ctl));
+    wait_phase(&mut rx, DaemonPhase::Error(Fault::Settings)).await;
+    handle.shutdown();
+    let _ = task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_without_the_lock_never_sends_a_status() {
+    let h = new_home(GOOD, true);
+    let d = launch(options(&h.home)).await;
+    let (_handle, ctl, link) = control_with_app();
+    let mut rx = link.status;
+    let second = run(options(&h.home), ctl).await;
+    assert!(matches!(second, Err(DaemonError::AlreadyRunning { .. })));
+    assert!(rx.borrow_and_update().is_none());
+    assert!(
+        rx.changed().await.is_err(),
+        "the sender is gone, never having sent"
     );
     d.handle.shutdown();
     let _ = d.task.await;

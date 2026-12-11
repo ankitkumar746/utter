@@ -19,6 +19,7 @@ use utter_core::types::ModelId;
 use utter_core::verified::FileCheck;
 
 use crate::api::{ApiSettings, App, DaemonState, Phase};
+use crate::app_status::{AppStatus, DaemonPhase, phase_of};
 use crate::health::ErrorReason;
 use crate::history::History;
 use crate::logger::Logger;
@@ -176,6 +177,16 @@ pub struct Control {
     reload: mpsc::UnboundedReceiver<()>,
     shutdown: mpsc::UnboundedReceiver<()>,
     stop_job: mpsc::UnboundedReceiver<()>,
+    status: Option<watch::Sender<Option<AppStatus>>>,
+}
+
+/// The menu bar app's side of a daemon started with [`control_with_app`].
+#[derive(Debug)]
+pub struct AppLink {
+    /// `None` until the daemon holds utter's lock, has opened its log and is listening
+    /// on its socket; then the daemon's state on every change, ending with `Stopping`.
+    /// A daemon that does not get that far drops the sender without sending.
+    pub status: watch::Receiver<Option<AppStatus>>,
 }
 
 /// Sends reload and shutdown requests to a running daemon.
@@ -220,8 +231,17 @@ pub fn control() -> (ControlHandle, Control) {
             reload,
             shutdown,
             stop_job,
+            status: None,
         },
     )
+}
+
+/// A connected pair plus the status feed for the menu bar app.
+pub fn control_with_app() -> (ControlHandle, Control, AppLink) {
+    let (handle, mut control) = control();
+    let (tx, status) = watch::channel(None);
+    control.status = Some(tx);
+    (handle, control, AppLink { status })
 }
 
 /// Connects SIGHUP to reload, SIGTERM and SIGINT to shutdown, and SIGUSR1 to stopping
@@ -303,6 +323,7 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
     // Serve first, in `starting`, so health answers while settings and clients load.
     // History prunes and saves nothing until the settings are known.
     let spawn_lock = Arc::new(Mutex::new(()));
+    let changed = Arc::new(tokio::sync::Notify::new());
     let (events_tx, events_rx) = mpsc::unbounded_channel();
     let supervisor = Arc::new(Supervisor::new(SupervisorConfig {
         spawn: opts.worker.clone(),
@@ -313,6 +334,7 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
         crash_cooldown: opts.crash_cooldown,
         events: Some(events_tx),
         spawn_lock: Some(spawn_lock.clone()),
+        changed: Some(changed.clone()),
     }));
     let keep_warm = Arc::new(AtomicBool::new(false));
     tokio::spawn(pump_events(
@@ -373,6 +395,14 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
         what: "creating the socket",
         source,
     })?;
+    if let Some(status) = control.status.take() {
+        let history_dir = home.history_dir();
+        let has_last = blocking(move || {
+            crate::history::last_dictation_text(&history_dir).is_ok_and(|t| t.is_some())
+        })
+        .await;
+        tokio::spawn(feed_status(app.clone(), changed.clone(), status, has_last));
+    }
     let (stop_tx, stop_rx) = watch::channel(false);
     tokio::spawn(crate::server::serve(
         listener,
@@ -387,6 +417,7 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
     let mut daemon = Daemon {
         opts: opts.clone(),
         app: app.clone(),
+        changed,
         store: ClientStore::new(&home),
         applied: None,
         model_seen: None,
@@ -443,6 +474,32 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
     .await;
     drop(lock);
     Ok(())
+}
+
+/// Sends the menu bar app the daemon's state now and on every change, until `Stopping`
+/// has been sent. Woken by the supervisor's snapshot and the daemon's own state.
+async fn feed_status(
+    app: Arc<App>,
+    changed: Arc<tokio::sync::Notify>,
+    status: watch::Sender<Option<AppStatus>>,
+    has_last: bool,
+) {
+    loop {
+        let phase = phase_of(&app.state.load(), &app.supervisor.snapshot());
+        let stopping = phase == DaemonPhase::Stopping;
+        let next = AppStatus { phase, has_last };
+        status.send_if_modified(|now| {
+            let differs = now.as_ref() != Some(&next);
+            if differs {
+                *now = Some(next);
+            }
+            differs
+        });
+        if stopping {
+            return;
+        }
+        changed.notified().await;
+    }
 }
 
 /// Runs blocking file work off the async runtime.
@@ -681,6 +738,8 @@ struct Daemon {
     /// The build and model file the self-test last started for (running or done), so it
     /// runs once each; cleared by `utter reload`, or when it could not start.
     self_test_tried: Arc<Mutex<Option<String>>>,
+    /// Wakes the menu bar's status feed.
+    changed: Arc<tokio::sync::Notify>,
 }
 
 impl Daemon {
@@ -688,6 +747,7 @@ impl Daemon {
         let mut next = DaemonState::clone(&self.app.state.load());
         change(&mut next);
         self.app.state.store(Arc::new(next));
+        self.changed.notify_one();
     }
 
     fn set_phase(&self, phase: Phase) {

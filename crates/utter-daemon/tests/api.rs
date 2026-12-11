@@ -68,6 +68,7 @@ async fn start_with(model: Option<&str>, settings: ApiSettings) -> Env {
         crash_cooldown: Duration::from_millis(500),
         events: None,
         spawn_lock: Some(lock.clone()),
+        changed: None,
     }));
     let logger = Logger::start(
         LogWriter::open(&home.logs_dir(), 2, 5_000_000, LogLevel::Debug).expect("log"),
