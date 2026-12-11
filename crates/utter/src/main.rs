@@ -511,7 +511,7 @@ fn finish(result: Result<(), cmd::CmdError>) -> ExitCode {
         // The reader went away (`utter log | head`): nothing more to say.
         Err(cmd::CmdError(message)) if message == cmd::BROKEN_PIPE => ExitCode::SUCCESS,
         // The command already said everything (`utter status` when utter is down).
-        Err(cmd::CmdError(message)) if message.is_empty() => ExitCode::from(1),
+        Err(cmd::CmdError(message)) if message == cmd::SAID_ALREADY => ExitCode::from(1),
         Err(cmd::CmdError(message)) => {
             eprintln!("utter: {message}");
             ExitCode::from(1)

@@ -47,8 +47,12 @@ impl View {
         crate::summary::lines(&run, self.login(), self.colour)
     }
 
-    /// `body` with what `--json` adds: running, and start at login.
+    /// `body` with what `--json` adds: running, and start at login. A body that is not
+    /// an object (not utter's) is replaced, so adding to it cannot fail.
     fn with_facts(&self, mut body: Value) -> Value {
+        if !body.is_object() {
+            body = json!({});
+        }
         body["running"] = json!(true);
         body["start_at_login"] = json!(self.login());
         body
@@ -144,7 +148,7 @@ fn down(view: &View, json: bool, io: &mut Out<'_>) -> Result<(), CmdError> {
     if starting {
         Ok(())
     } else {
-        Err(CmdError(String::new()))
+        Err(CmdError(crate::cmd::SAID_ALREADY.to_owned()))
     }
 }
 
@@ -172,7 +176,23 @@ fn print_status(
     s: &Value,
     io: &mut Out<'_>,
 ) -> Result<(), CmdError> {
-    let w = &mut *io.out;
+    // Built first, then printed line by line through `printable`, so no value from the
+    // daemon can reach the terminal with escapes in it.
+    let mut block = Vec::new();
+    write_details(home, list, s, &mut block)?;
+    for line in String::from_utf8_lossy(&block).lines() {
+        writeln!(io.out, "{}", crate::cmd::printable(line))?;
+    }
+    Ok(())
+}
+
+fn write_details(
+    home: &UtterHome,
+    list: &[Entry],
+    s: &Value,
+    w: &mut Vec<u8>,
+) -> Result<(), CmdError> {
+    use std::io::Write as _;
     writeln!(
         w,
         "utter {} (build {}): {}",
@@ -543,7 +563,7 @@ mod tests {
         );
         assert!(err.is_empty(), "{err}");
         assert!(
-            r.is_err_and(|e| e.0.is_empty()),
+            r.is_err_and(|e| e.0 == crate::cmd::SAID_ALREADY),
             "exit 1, nothing more to say"
         );
     }
@@ -596,6 +616,29 @@ mod tests {
         }
         let (_, err, _) = run(|io| status(&home, &c, &[], io, false, &view));
         assert!(err.contains("`utter restart` updates it"), "{err}");
+    }
+
+    #[test]
+    fn status_json_survives_a_health_reply_that_is_not_an_object() {
+        let f = fake_utter(|_| json_reply(200, &json!([1, 2])));
+        let home = UtterHome::at(f.socket.parent().expect("dir"));
+        let c = Client::with_token(f.socket.clone(), None);
+        let (out, _, _) = run(|io| status(&home, &c, &[], io, true, &launchd(true, Some(5))));
+        let v: Value = serde_json::from_str(&out).expect("json");
+        assert_eq!(v["running"], json!(true), "{out}");
+    }
+
+    #[test]
+    fn status_details_never_pass_terminal_escapes() {
+        let mut body = status_body(utter_core::BUILD_ID);
+        body["version"] = json!("1\u{1b}[31m");
+        body["model"]["id"] = json!("m\u{1b}]0;x\u{7}");
+        body["memory"]["pressure"] = json!("p\u{1b}[2J");
+        let f = fake_utter(move |_| json_reply(200, &body));
+        let home = UtterHome::at(f.socket.parent().expect("dir"));
+        let c = Client::with_token(f.socket.clone(), Some("t".into()));
+        let (out, _, _) = run(|io| status(&home, &c, &[], io, false, &View::default()));
+        assert!(!out.contains('\u{1b}') && !out.contains('\u{7}'), "{out:?}");
     }
 
     #[test]
