@@ -1,7 +1,7 @@
 #!/bin/bash
 # Removes utter (`just uninstall`): the login service, utter's macOS permissions, the
-# app, and the `utter` command link. Asks before deleting the signing keychain and
-# before deleting ~/.utter (models, settings, history, client tokens).
+# app, the `utter` command link, and ~/.utter (models, settings, history, client
+# tokens). Asks before deleting the signing keychain.
 set -euo pipefail
 umask 022
 
@@ -77,12 +77,9 @@ if [[ -e "$KC" ]] && ask "Also delete the signing keychain $KC?"; then
     echo "Deleted the signing keychain."
 fi
 
-# 6. utter's own folder.
+# 6. utter's own folder: models, settings, recent dictations, client tokens (the user's
+# decision 2026-12-11: uninstall removes everything).
 if [[ -d "$HOME/.utter" ]]; then
-    if ask "Also delete ~/.utter (downloaded models, settings, recent dictations, client tokens)?"; then
-        rm -rf "$HOME/.utter"
-        echo "Deleted ~/.utter."
-    else
-        echo "Kept ~/.utter. Delete it any time with: rm -rf ~/.utter"
-    fi
+    rm -rf "$HOME/.utter"
+    echo "Deleted ~/.utter (models, settings, recent dictations, client tokens)."
 fi

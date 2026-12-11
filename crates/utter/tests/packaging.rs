@@ -186,7 +186,7 @@ fn uninstall_in(home: &Path) -> std::process::Output {
 }
 
 #[test]
-fn uninstall_removes_only_its_own_link_and_keeps_utters_folder_unasked() {
+fn uninstall_removes_utters_folder_and_only_its_own_link() {
     let home = tempfile::tempdir().expect("home");
     let h = home.path();
     let bin = h.join(".cargo/bin");
@@ -203,8 +203,7 @@ fn uninstall_removes_only_its_own_link_and_keeps_utters_folder_unasked() {
     );
     assert!(!bin.join("utter").exists() && bin.join("utter").symlink_metadata().is_err());
     assert!(!h.join("Applications/.utter.app.new").exists());
-    assert!(h.join(".utter/models").is_dir(), "kept without an answer");
-    assert!(String::from_utf8_lossy(&out.stdout).contains("rm -rf ~/.utter"));
+    assert!(!h.join(".utter").exists(), "uninstall removes everything");
 
     std::os::unix::fs::symlink("/usr/bin/true", bin.join("utter")).expect("foreign link");
     let out = uninstall_in(h);

@@ -59,9 +59,8 @@ terminal, and without one tells you to run `utter models download <model>`.
 To update: `git pull`, then `just install` (it restarts utter if it is running).
 
 To remove utter: `just uninstall`. It removes the login service, the permissions macOS
-gave utter, the app and the `utter` link, then asks whether to also delete the signing
-keychain and `~/.utter` (models, tokens, settings and kept recordings); the answer
-defaults to keeping them.
+gave utter, the app, the `utter` link and `~/.utter` (models, tokens, settings and kept
+recordings), then asks whether to also delete the signing keychain.
 
 ## Using utter
 
