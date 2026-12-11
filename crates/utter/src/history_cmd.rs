@@ -118,8 +118,8 @@ mod tests {
         for i in 0..n {
             let id = utter_core::ids::id_from_parts(1_000 + i as u64, [i as u8; 10]);
             let entry = serde_json::json!({
-                "schema": 1, "id": id.to_string(), "time": "2026-12-06T10:00:00Z",
-                "client": "cli", "raw": format!("hello {i}\u{1b}[31m red\u{202e}x"),
+                "schema": 2, "source": "dictation", "id": id.to_string(),
+                "time": "2026-12-06T10:00:00Z", "client": "utter", "raw": format!("hello {i}\u{1b}[31m red\u{202e}x"),
                 "audio_ms": 3200,
             });
             std::fs::write(hist.join(format!("{id}.json")), entry.to_string()).expect("json");
@@ -148,7 +148,7 @@ mod tests {
         let (_d, home) = home_with(2);
         let (out, _, r) = run(|io| list(&home, io, false));
         r.expect("list");
-        assert!(out.contains("2026-12-06 10:00:00Z  cli"), "{out}");
+        assert!(out.contains("2026-12-06 10:00:00Z  utter"), "{out}");
         assert!(out.contains("3.2 s  \"hello 0[31m redx\""), "{out}");
         assert!(!out.contains('\u{1b}') && !out.contains('\u{202e}'));
         let (out, _, _) = run(|io| list(&home, io, true));

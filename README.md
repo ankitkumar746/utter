@@ -5,8 +5,9 @@ Local speech-to-text for the Mac, with a small local API for other apps.
 utter runs a speech model on your own Mac. Nothing is sent to a cloud service. Other apps
 on the same Mac talk to it over a private socket that only your user account can reach.
 
-**Status: first stage done.** utter works from the command line and as a login service
-with a local API; the apps that use it (dictation, a menu bar app) come later.
+**Status: second stage under way.** utter works from the command line, as a login
+service with a local API, and shows its state in the menu bar. Push-to-talk dictation
+comes next.
 
 ## Requirements
 
@@ -58,6 +59,22 @@ terminal, and without one tells you to run `utter models download <model>`.
 
 To update: `git pull`, then `just install` (it restarts utter if it is running).
 
+### The menu bar icon
+
+While utter runs, its icon sits in the menu bar. Click it for:
+
+- a status line: `utter: ready`, `utter: loading model…`, `utter: busy with another app`,
+  `utter: starting…`, `utter: stopping…`, or `utter: error — …` with a short reason
+  (`utter status` and `utter doctor` give the details);
+- **Copy last transcript**: copies your last dictation (greyed out until there is one);
+- **Quit utter**: stops utter, the same as `utter stop`. It starts again at your next
+  login (if login start is on), with `utter start`, or by opening utter.app.
+
+There is only ever one utter. Opening utter.app from Finder, or typing `utter daemon`,
+does what `utter start` does. Only `utter daemon --no-ui` (for debugging) runs inside the
+terminal, without the icon, and only when no other utter is running. The icon never
+appears over SSH, or for a development home (`UTTER_HOME`).
+
 To remove utter: `just uninstall`. It removes the login service, the permissions macOS
 gave utter, the app, the `utter` link and `~/.utter` (models, tokens, settings and kept
 recordings), then asks whether to also delete the signing keychain.
@@ -70,13 +87,14 @@ that print data take `--json`.
 ### Running
 
 ```sh
-utter start                # start utter now, and at every login (installs the login service)
-utter stop                 # stop it until `utter start` or the next login
+utter start                # start utter now (does not change start at login)
+utter stop                 # stop it now; it starts again at login if login start is on
+utter enable               # start utter at every login from now on, and now
+utter disable              # stop utter and stop it starting at login
 utter restart              # a new utter process: how a newly installed utter is put to use
 utter cancel               # stop the transcription running now, and unload the model
 utter status               # running or not, state, model, memory, speed
-utter service status       # what launchd has: installed, running, its process
-utter service uninstall    # stop utter and remove the login service
+utter service status       # start at login on or off, running or not, its process
 ```
 
 utter runs under launchd (like a systemd service): `stop` and `restart` let a
@@ -92,7 +110,8 @@ utter transcribe recording.wav --json     # the full reply
 ```
 
 The file must be a WAV, 16 kHz, mono, 16-bit, at most 10 MB (about 5 minutes).
-`--lang`, `--no-trim` and `--no-keep` change one request.
+`--lang` and `--no-trim` change one request. utter never keeps recordings sent by
+`utter transcribe` or other apps (`--no-keep` is still accepted and changes nothing).
 
 ### Settings
 
@@ -109,7 +128,7 @@ transcriptions and `utter status` says what is wrong.
 | Setting | Default | What it does |
 |---|---|---|
 | `idle_unload_minutes` | 5 | Minutes without use before the model is unloaded; 0 = never (keeps about 1 GB in use) |
-| `keep_recordings` | 3 | Recent recordings kept, with their text (0 to 10) |
+| `keep_recordings` | 3 | Recent dictations kept, with their text (0 to 10) |
 | `trim_silence` | true | Cut silence before transcribing |
 | `use_hints` | false | Pass apps' vocabulary hints to the model |
 | `notifications` | true | A macOS notification when utter has a problem |
@@ -137,7 +156,7 @@ The `utter` command has its own token, `cli`, made by `utter setup`; revoking it
 ### Kept recordings and the log
 
 ```sh
-utter history list     # the last few recordings utter kept, with their text
+utter history list     # your last few dictations, with their text
 utter history clear    # delete them (asks first; --yes to skip the question)
 utter log              # the last 20 log lines; --tail N for more, -f to follow
 ```
@@ -168,8 +187,9 @@ and clicking one opens an empty Script Editor window: close it and run `utter st
   a model, and only when you ask.
 - Only your macOS user account can reach utter's socket, and each app needs its own
   token (`utter clients`), which you can revoke.
-- utter keeps the last 3 recordings and their text in `~/.utter/history/` so you can look
-  back (`utter config set keep_recordings 0` keeps none). The log has times and lengths,
+- utter keeps your last 3 dictations and their text in `~/.utter/history/` so you can
+  look back (`utter config set keep_recordings 0` keeps none). Recordings sent by other
+  apps are never kept. The log has times and lengths,
   never audio or text.
 - What it cannot protect against: other software already running as your user (it can
   read the token files and kept recordings), and the administrator (root). Time Machine

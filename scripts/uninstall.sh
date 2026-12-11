@@ -5,7 +5,8 @@
 set -euo pipefail
 umask 022
 
-LAUNCHCTL=/bin/launchctl
+# Tests put a fake here so they never touch the real service.
+LAUNCHCTL=${UTTER_TEST_LAUNCHCTL:-/bin/launchctl}
 TCCUTIL=/usr/bin/tccutil
 SECURITY=/usr/bin/security
 LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister
@@ -15,6 +16,7 @@ APPS="$HOME/Applications"
 APP="$APPS/utter.app"
 EXE="$APP/Contents/MacOS/utter"
 PLIST="$HOME/Library/LaunchAgents/$ID.plist"
+SESSION_PLIST="$HOME/.utter/state/$ID.plist"
 LINK="$HOME/.cargo/bin/utter"
 KC="${UTTER_SIGN_KEYCHAIN:-$HOME/Library/Keychains/utter-signing.keychain-db}"
 
@@ -30,8 +32,9 @@ if [[ -d "$APP" ]]; then
     "$LSREGISTER" -f "$APP"
 fi
 
-# 2. The login service (only when this user's plist exists; it names the service).
-if [[ -e "$PLIST" ]]; then
+# 2. The login service: its login entry, its this-session-only entry, or a loaded job.
+if [[ -e "$PLIST" || -e "$SESSION_PLIST" ]] ||
+    "$LAUNCHCTL" print "gui/$(id -u)/$ID" >/dev/null 2>&1; then
     if [[ -x "$EXE" ]] && "$EXE" service uninstall; then
         :
     else
@@ -40,9 +43,9 @@ if [[ -e "$PLIST" ]]; then
             "$LAUNCHCTL" print "gui/$(id -u)/$ID" >/dev/null 2>&1 || break
             sleep 1
         done
-        rm -f "$PLIST"
+        rm -f "$PLIST" "$SESSION_PLIST"
     fi
-    echo "Removed the login service."
+    echo "Stopped utter and removed its login service."
 fi
 
 # 3. Permissions (microphone, Accessibility, Input Monitoring) granted to utter.

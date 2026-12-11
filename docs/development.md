@@ -34,6 +34,27 @@ To start over: `just uninstall` (say yes to deleting the keychain), then
 `just signing-setup` and `just install`. The tests never sign with the keychain: they lay
 out a bundle without signing (`scripts/bundle.sh --assemble-only`) or sign one ad hoc.
 
+## The menu bar app (`utter-app`)
+
+The daemon runs on its own thread; the main thread runs AppKit (`NSApplication`,
+accessory app) for the menu bar icon. `utter_app::handover::decide` picks how a start
+ends in exactly one utter: launchd's copy (`daemon --launchd`) runs, with the menu only
+for the default home and a window server; a typed `utter daemon` or opening utter.app
+does what `utter start` does; `--no-ui` or `UTTER_HOME` runs headless in the foreground.
+Every test runs headless (tests use their own `UTTER_HOME`).
+
+- The daemon sends the menu its state through `control_with_app()`: nothing until it
+  holds the lock and listens on its socket, then each change (no polling), ending with
+  `Stopping`. A copy that loses the lock never shows an icon.
+- Menu texts are fixed per state (`menu::view`); the menu is changed only where a value
+  changed (`menu::changes`). The icons are `crates/utter-app/assets/menu-*.png`, drawn by
+  `python3 packaging/icon/draw.py --menu <dir>`.
+- Unsafe code: none in `utter-app` (plan C10); `crates/utter/tests/no_unsafe.rs` allows it
+  only in `peer.rs` and `memory.rs`, and bans the objc2 macros that hide it.
+- Step 4 (dictation) plugs in here: a key tap and microphone on the main thread's run
+  loop, dictations sent to the daemon over an in-process channel, saved to history with
+  `source = dictation` (the only entries history keeps).
+
 ## Real-model tests
 
 `just test-model` runs the real speech engine against the installed model, one test at a

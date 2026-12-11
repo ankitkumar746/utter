@@ -40,6 +40,7 @@ fn config(model: Option<LoadSpec>) -> (SupervisorConfig, UnboundedReceiver<Event
             crash_cooldown: Duration::from_millis(500),
             events: Some(tx),
             spawn_lock: None,
+            changed: None,
         },
         rx,
     )

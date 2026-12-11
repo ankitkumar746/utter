@@ -93,6 +93,9 @@ pub enum ClientError {
     /// The client already has a token.
     #[error("client '{0}' already exists; use `utter clients rotate {0}` for a new token")]
     Exists(ClientName),
+    /// The name belongs to utter's menu bar app; no token may use it.
+    #[error("the name '{0}' is reserved for utter's menu bar app; pick another name")]
+    Reserved(ClientName),
     /// No such client.
     #[error("no client named '{0}'")]
     NotFound(ClientName),
@@ -120,7 +123,12 @@ pub enum SkipReason {
     NotAFile,
     /// The content is not 64 hex characters.
     Malformed,
+    /// Named after utter's menu bar app (`utter.token`), which never uses a token.
+    Reserved,
 }
+
+/// The client name of utter's own dictations. No token can authenticate as it.
+pub const RESERVED: &str = "utter";
 
 /// The token files in utter's clients folder.
 #[derive(Debug, Clone)]
@@ -138,6 +146,7 @@ impl ClientStore {
 
     /// Creates a client and returns its new token.
     pub fn add(&self, name: &ClientName) -> Result<Token, ClientError> {
+        refuse_reserved(name)?;
         let _changing = self.lock_for_change()?;
         let token = Token::generate()?;
         let tmp = self.write_temp(name, &token)?;
@@ -163,6 +172,7 @@ impl ClientStore {
     /// Like [`ClientStore::rotate`], also returning the token it replaced (read under
     /// the same lock, so it is the one that stops working), if it was readable.
     pub fn rotate_taking(&self, name: &ClientName) -> Result<(Token, Option<Token>), ClientError> {
+        refuse_reserved(name)?;
         let _changing = self.lock_for_change()?;
         let path = self.path_of(name);
         if !path.exists() {
@@ -216,6 +226,10 @@ impl ClientStore {
                 table.skipped.push((path, SkipReason::BadName));
                 continue;
             };
+            if name.as_str() == RESERVED {
+                table.skipped.push((path, SkipReason::Reserved));
+                continue;
+            }
             match read_token_file(&path) {
                 Ok(token) => table.tokens.push((name, token.into_bytes())),
                 Err(reason) => table.skipped.push((path, reason)),
@@ -331,6 +345,13 @@ impl ClientStore {
         }
         Ok(out)
     }
+}
+
+fn refuse_reserved(name: &ClientName) -> Result<(), ClientError> {
+    if name.as_str() == RESERVED {
+        return Err(ClientError::Reserved(name.clone()));
+    }
+    Ok(())
 }
 
 /// A temporary file that is removed when dropped, unless kept.
@@ -464,6 +485,33 @@ mod tests {
 
     fn name(s: &str) -> ClientName {
         s.parse().expect("valid name")
+    }
+
+    #[test]
+    fn the_name_utter_is_refused_by_add_and_rotate() {
+        let (_d, home, store) = store();
+        assert!(matches!(
+            store.add(&name("utter")),
+            Err(ClientError::Reserved(_))
+        ));
+        assert!(!home.clients_dir().join("utter.token").exists());
+        assert!(matches!(
+            store.rotate(&name("utter")),
+            Err(ClientError::Reserved(_))
+        ));
+    }
+
+    #[test]
+    fn a_hand_made_utter_token_never_authenticates_and_can_be_revoked() {
+        let (_d, home, store) = store();
+        let path = home.clients_dir().join("utter.token");
+        std::fs::write(&path, "b".repeat(64)).expect("plant");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        let table = store.load_all().expect("load");
+        assert_eq!(table.verify(&"b".repeat(64)), None);
+        assert_eq!(table.skipped(), &[(path.clone(), SkipReason::Reserved)]);
+        store.revoke(&name("utter")).expect("revoke still works");
+        assert!(!path.exists());
     }
 
     #[test]

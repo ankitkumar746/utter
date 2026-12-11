@@ -78,6 +78,8 @@ pub struct SupervisorConfig {
     /// Held while a worker is started. The server holds it during each accept, so a
     /// worker never inherits a client connection whose close-on-exec flag is not yet set.
     pub spawn_lock: Option<Arc<std::sync::Mutex<()>>>,
+    /// Woken whenever the health snapshot changes (the menu bar's status feed).
+    pub changed: Option<Arc<tokio::sync::Notify>>,
 }
 
 /// One transcription. Its `Debug` shows the audio's size, never the audio.
@@ -331,6 +333,7 @@ impl Supervisor {
             crash_limit: cfg.crash_limit,
             crash_cooldown: cfg.crash_cooldown,
             events: cfg.events,
+            changed: cfg.changed,
             spawn_lock: cfg.spawn_lock,
             requests: requests_rx,
             urgent: urgent_rx,
@@ -598,6 +601,7 @@ struct Owner {
     crash_limit: u32,
     crash_cooldown: Duration,
     events: Option<mpsc::UnboundedSender<Event>>,
+    changed: Option<Arc<tokio::sync::Notify>>,
     spawn_lock: Option<Arc<std::sync::Mutex<()>>>,
     info: Option<EngineInfo>,
     /// Unload after this much idle time; `None` = never.
@@ -1392,6 +1396,9 @@ impl Owner {
             unload_at: self.idle_deadline().map(Instant::into_std),
             warming: self.warming,
         }));
+        if let Some(changed) = &self.changed {
+            changed.notify_one();
+        }
     }
 }
 

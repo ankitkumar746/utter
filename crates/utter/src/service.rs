@@ -44,8 +44,12 @@ impl Launchd for RealLaunchd {
 pub struct Service<'a> {
     /// utter's home (must be the default one; one service per user).
     pub home: &'a UtterHome,
-    /// The plist's path, `~/Library/LaunchAgents/local.utter.plist`.
+    /// The login entry, `~/Library/LaunchAgents/local.utter.plist`: present means utter
+    /// starts at login (`utter enable`).
     pub plist: PathBuf,
+    /// The same entry for this login session only (`utter start` while login start is
+    /// off), `~/.utter/state/local.utter.plist`. launchd forgets it at logout.
+    pub session_plist: PathBuf,
     /// The `utter` program the service runs.
     pub program: PathBuf,
     /// This user's ID.
@@ -167,22 +171,42 @@ impl Service<'_> {
         )
     }
 
-    /// Writes the plist if it is missing or differs. Returns whether it changed.
+    /// Whether utter starts at login.
+    fn login_on(&self) -> bool {
+        self.plist.symlink_metadata().is_ok()
+    }
+
+    /// The entry launchd loads utter from: the login entry when login start is on, else
+    /// the session-only one.
+    fn source(&self) -> &Path {
+        if self.login_on() {
+            &self.plist
+        } else {
+            &self.session_plist
+        }
+    }
+
+    /// Writes the entry launchd loads utter from, if missing or different.
     fn write_plist(&self) -> Result<bool, CmdError> {
+        self.write_plist_at(self.source())
+    }
+
+    /// Writes a plist at `path` if it is missing or differs. Returns whether it changed.
+    fn write_plist_at(&self, path: &Path) -> Result<bool, CmdError> {
         check_program(&self.program, self.signature)?;
         // launchd opens `logs/stderr.log` before utter runs, and does not create folders.
         self.home.ensure()?;
         let text = self.plist_text();
-        let now = utter_core::statefile::read_capped(&self.plist, 65_536).ok();
+        let now = utter_core::statefile::read_capped(path, 65_536).ok();
         if now.as_deref() == Some(text.as_bytes()) {
             return Ok(false);
         }
-        if let Some(dir) = self.plist.parent() {
+        if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)
                 .map_err(|e| CmdError(format!("{}: {e}", dir.display())))?;
         }
-        utter_core::statefile::write_atomic(&self.plist, text.as_bytes())
-            .map_err(|e| CmdError(format!("{}: {e}", self.plist.display())))?;
+        utter_core::statefile::write_atomic(path, text.as_bytes())
+            .map_err(|e| CmdError(format!("{}: {e}", path.display())))?;
         Ok(true)
     }
 
@@ -200,10 +224,13 @@ impl Service<'_> {
     /// `utter service refresh` (run by `just install`): when the login service is
     /// installed, points it at this program; never starts or stops utter.
     pub fn refresh(&self, io: &mut Out<'_>) -> Result<(), CmdError> {
-        if !self.plist.exists() {
-            return Ok(());
+        let mut changed = false;
+        for path in [&self.plist, &self.session_plist] {
+            if path.symlink_metadata().is_ok() {
+                changed |= self.write_plist_at(path)?;
+            }
         }
-        if self.write_plist()? {
+        if changed {
             writeln!(
                 io.out,
                 "Login service updated; it runs this utter from now on."
@@ -212,31 +239,29 @@ impl Service<'_> {
         Ok(())
     }
 
-    /// `utter service install`: writes the login service and starts it.
-    pub fn install(&self, io: &mut Out<'_>) -> Result<(), CmdError> {
-        let changed = self.write_plist()?;
-        match self.loaded()? {
-            Some(_) if !changed => {
-                writeln!(io.out, "The login service is installed and loaded.")?;
-                return Ok(());
-            }
-            Some(_) => {
-                // A new program path: launchd reads the file only when it loads it.
-                self.bootout()?;
-            }
-            None => self.refuse_hand_started()?,
+    /// `utter enable` (and `utter service install`): utter starts at login from now on,
+    /// and now. A running utter keeps running.
+    pub fn enable(&self, io: &mut Out<'_>) -> Result<(), CmdError> {
+        let changed = self.write_plist_at(&self.plist)?;
+        let loaded_from_session = remove_if_there(&self.session_plist)?;
+        writeln!(io.out, "utter starts at login from now on.")?;
+        // A loaded entry that differs (an older utter, another program) would keep
+        // running as it was: reload it, as `utter restart` does.
+        if changed && !loaded_from_session && self.loaded()?.is_some() {
+            self.bootout()?;
+            self.bootstrap()?;
+            return self.wait_started(None, io);
         }
-        self.bootstrap()?;
-        writeln!(
-            io.out,
-            "Installed the login service ({}): utter starts at login and now.",
-            self.plist.display()
-        )?;
-        Ok(())
+        self.start(io)
+    }
+
+    /// The same as [`Service::enable`].
+    pub fn install(&self, io: &mut Out<'_>) -> Result<(), CmdError> {
+        self.enable(io)
     }
 
     fn bootstrap(&self) -> Result<(), CmdError> {
-        let plist = self.plist.to_string_lossy();
+        let plist = self.source().to_string_lossy();
         let (ok, text) = self.launchctl(&["bootstrap", &self.domain(), &plist])?;
         if !ok {
             return Err(CmdError(format!(
@@ -247,34 +272,39 @@ impl Service<'_> {
         Ok(())
     }
 
-    /// `utter service uninstall`: stops utter and removes the login service.
-    pub fn uninstall(&self, io: &mut Out<'_>) -> Result<(), CmdError> {
+    /// `utter disable` (and `utter service uninstall`): utter stops now and no longer
+    /// starts at login.
+    pub fn disable(&self, io: &mut Out<'_>) -> Result<(), CmdError> {
         if self.loaded()?.is_some() {
             self.bootout()?;
+        } else {
+            self.refuse_hand_started()?;
         }
-        match std::fs::remove_file(&self.plist) {
-            Ok(()) => writeln!(
-                io.out,
-                "Removed the login service; utter is stopped and will not start at login."
-            )?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                writeln!(io.out, "The login service was not installed.")?;
-            }
-            Err(e) => return Err(CmdError(format!("{}: {e}", self.plist.display()))),
-        }
+        remove_if_there(&self.plist)?;
+        remove_if_there(&self.session_plist)?;
+        writeln!(
+            io.out,
+            "utter is stopped and will not start at login; `utter start` runs it until you log out, `utter enable` turns login start back on."
+        )?;
         Ok(())
+    }
+
+    /// The same as [`Service::disable`].
+    pub fn uninstall(&self, io: &mut Out<'_>) -> Result<(), CmdError> {
+        self.disable(io)
     }
 
     /// `utter service status`.
     pub fn status(&self, io: &mut Out<'_>, json: bool) -> Result<(), CmdError> {
-        let installed = self.plist.exists();
-        let current = utter_core::statefile::read_capped(&self.plist, 65_536)
+        let login = self.login_on();
+        let current = utter_core::statefile::read_capped(self.source(), 65_536)
             .ok()
             .is_some_and(|t| t == self.plist_text().as_bytes());
         let loaded = self.loaded()?;
         if json {
             let v = serde_json::json!({
-                "installed": installed,
+                "installed": login,
+                "start_at_login": login,
                 "up_to_date": current,
                 "loaded": loaded.is_some(),
                 "pid": loaded.flatten(),
@@ -283,14 +313,18 @@ impl Service<'_> {
             writeln!(io.out, "{v}")?;
             return Ok(());
         }
-        let line = match (installed, loaded) {
-            (false, _) => "not installed; `utter start` installs it".to_owned(),
-            (true, None) => "installed, stopped; `utter start` starts it".to_owned(),
-            (true, Some(None)) => "installed, loaded, not running right now".to_owned(),
-            (true, Some(Some(pid))) => format!("installed and running (pid {pid})"),
+        let on_off = if login {
+            "on (`utter disable` turns it off)"
+        } else {
+            "off (`utter enable` turns it on)"
         };
-        writeln!(io.out, "Login service: {line}")?;
-        if installed && !current {
+        writeln!(io.out, "Start at login: {on_off}")?;
+        let line = match loaded.flatten() {
+            Some(pid) => format!("running (pid {pid})"),
+            None => "not running; `utter start` starts it".to_owned(),
+        };
+        writeln!(io.out, "utter: {line}")?;
+        if loaded.is_some() && !current {
             writeln!(
                 io.out,
                 "It runs another utter program than this one, or was set up by an older utter; `utter restart` updates it."
@@ -299,7 +333,8 @@ impl Service<'_> {
         Ok(())
     }
 
-    /// `utter start`: installs the login service if needed and starts utter.
+    /// `utter start`: starts utter now through launchd. It never changes login start:
+    /// with login start off, launchd runs it for this login session only.
     pub fn start(&self, io: &mut Out<'_>) -> Result<(), CmdError> {
         match self.loaded()? {
             Some(Some(_)) => {
@@ -312,6 +347,9 @@ impl Service<'_> {
             }
             None => {
                 self.refuse_hand_started()?;
+                if self.login_on() {
+                    remove_if_there(&self.session_plist)?;
+                }
                 self.write_plist()?;
                 self.bootstrap()?;
             }
@@ -350,27 +388,48 @@ impl Service<'_> {
         }
     }
 
-    /// `utter stop`: takes utter out of launchd until `utter start` or the next login.
-    /// A running job gets its 15 s grace first.
+    /// `utter stop`: ends utter now, as Quit in its menu does (exit 0, which launchd does
+    /// not restart). A running job gets its 15 s grace first. Login start is unchanged.
     pub fn stop(&self, io: &mut Out<'_>) -> Result<(), CmdError> {
-        if self.loaded()?.is_none() {
-            self.refuse_hand_started()?;
-            writeln!(io.out, "utter is not running.")?;
-            return Ok(());
-        }
-        let busy = busy(self.home);
-        if busy {
+        let pid = match self.loaded()? {
+            None => {
+                self.refuse_hand_started()?;
+                writeln!(io.out, "utter is not running.")?;
+                return Ok(());
+            }
+            // Loaded with no process: stopped by Quit, or between launchd's retries of a
+            // start that keeps failing. Unloading ends such a loop; `start` loads it again.
+            Some(None) => {
+                self.bootout()?;
+                writeln!(io.out, "utter stopped; {}.", self.again())?;
+                return Ok(());
+            }
+            Some(Some(pid)) => pid,
+        };
+        if busy(self.home) {
             writeln!(
                 io.err,
                 "A job is running; utter lets it finish for up to 15 seconds."
             )?;
         }
-        self.bootout()?;
-        writeln!(
-            io.out,
-            "utter stopped; it starts again at login, or with `utter start`."
-        )?;
+        self.launchctl(&["kill", "SIGTERM", &self.target()])?;
+        if !self.wait_ended(pid)? {
+            return Err(CmdError(format!(
+                "utter did not stop within {} s; see `utter log`",
+                STOP_WAIT.as_secs()
+            )));
+        }
+        writeln!(io.out, "utter stopped; {}.", self.again())?;
         Ok(())
+    }
+
+    /// How utter comes back after a stop.
+    fn again(&self) -> &'static str {
+        if self.login_on() {
+            "it starts again at login, or with `utter start`"
+        } else {
+            "`utter start` starts it again"
+        }
     }
 
     /// `utter restart`: a new utter process (how a rebuilt utter is put to use). The old
@@ -379,8 +438,10 @@ impl Service<'_> {
         let Some(running) = self.loaded()? else {
             return self.start(io);
         };
-        // A changed program path needs the service reloaded, not just restarted.
-        if self.write_plist()? {
+        // A changed program path, or a loaded entry from before `--launchd`, needs the
+        // service reloaded, not just restarted.
+        let (_, print) = self.launchctl(&["print", &self.target()])?;
+        if self.write_plist()? || loaded_entry_outdated(&print) {
             self.bootout()?;
             self.bootstrap()?;
             return self.wait_started(None, io);
@@ -432,6 +493,26 @@ impl Service<'_> {
             )?;
         }
         Ok(())
+    }
+}
+
+/// Whether `launchctl print` shows the loaded job running utter without `--launchd`
+/// (an entry from before Stage B). `false` when the arguments are not shown.
+fn loaded_entry_outdated(print: &str) -> bool {
+    let Some(start) = print.find("arguments = {") else {
+        return false;
+    };
+    let block = &print[start..];
+    let block = &block[..block.find('}').unwrap_or(block.len())];
+    !block.lines().any(|l| l.trim() == "--launchd")
+}
+
+/// Removes a file; a missing one is fine. Returns whether there was one.
+fn remove_if_there(path: &Path) -> Result<bool, CmdError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(CmdError(format!("{}: {e}", path.display()))),
     }
 }
 
@@ -607,8 +688,10 @@ pub enum ServiceView {
     NotForThisHome,
     /// No plist.
     NotInstalled,
-    /// The plist is there.
+    /// A login entry or a session-only entry is there.
     Installed {
+        /// Whether utter starts at login (else the entry is for this session only).
+        login: bool,
         /// Whether it runs this program for this home (as `utter start` would write it).
         current: bool,
         /// Not loaded, loaded but stopped, or running with this pid.
@@ -619,10 +702,11 @@ pub enum ServiceView {
 impl Service<'_> {
     /// What launchd has for the login service.
     pub fn view(&self) -> Result<ServiceView, CmdError> {
-        let Ok(now) = utter_core::statefile::read_capped(&self.plist, 65_536) else {
+        let Ok(now) = utter_core::statefile::read_capped(self.source(), 65_536) else {
             return Ok(ServiceView::NotInstalled);
         };
         Ok(ServiceView::Installed {
+            login: self.login_on(),
             current: now == self.plist_text().as_bytes(),
             loaded: self.loaded()?,
         })
@@ -773,6 +857,7 @@ mod tests {
         Service {
             home: &s.home,
             plist: s.plist.clone(),
+            session_plist: s.home.state_dir().join("local.utter.plist"),
             program: s.program.clone(),
             uid: 501,
             launchd: fake,
@@ -836,22 +921,107 @@ mod tests {
         }
     }
 
+    fn session_plist(s: &Setup) -> PathBuf {
+        s.home.state_dir().join("local.utter.plist")
+    }
+
     #[test]
-    fn start_installs_bootstraps_and_reports_a_silent_utter() {
+    fn start_with_login_start_off_runs_utter_for_this_session_only() {
         let s = setup();
         let fake = Fake::new(None);
         // Nothing answers on the socket in this test, so start reports the failure.
         let (_, r) = run(|io| service(&s, &fake).start(io));
         assert!(r.is_err_and(|e| e.0.contains("did not answer")));
-        assert!(s.plist.exists());
-        assert_eq!(
-            fake.calls()[1],
-            format!("bootstrap gui/501 {}", s.plist.display())
+        assert!(!s.plist.exists(), "start never turns on login start");
+        assert!(session_plist(&s).exists());
+        let calls = fake.calls();
+        assert!(
+            calls.contains(&format!(
+                "bootstrap gui/501 {}",
+                session_plist(&s).display()
+            )),
+            "{calls:?}"
         );
     }
 
     #[test]
-    fn stop_boots_out_and_cancel_sends_sigusr1_through_launchd() {
+    fn start_with_login_start_on_uses_the_login_entry() {
+        let s = setup();
+        let fake = Fake::new(None);
+        service(&s, &fake).write_plist_at(&s.plist).expect("plist");
+        let _ = run(|io| service(&s, &fake).start(io));
+        let calls = fake.calls();
+        assert!(
+            calls.contains(&format!("bootstrap gui/501 {}", s.plist.display())),
+            "{calls:?}"
+        );
+        assert!(!session_plist(&s).exists());
+    }
+
+    #[test]
+    fn stop_ends_utter_like_quit_and_leaves_login_start_alone() {
+        let s = setup();
+        let fake = Fake::new(Some(Some(42)));
+        service(&s, &fake).write_plist_at(&s.plist).expect("plist");
+        let (out, r) = run(|io| service(&s, &fake).stop(io));
+        r.expect("stop");
+        assert!(out.contains("starts again at login"), "{out}");
+        let calls = fake.calls();
+        assert!(
+            calls.contains(&"kill SIGTERM gui/501/local.utter".to_owned()),
+            "{calls:?}"
+        );
+        assert!(!calls.iter().any(|c| c.starts_with("bootout")), "{calls:?}");
+        assert!(s.plist.exists());
+        let (_, r) = run(|io| service(&s, &fake).stop(io));
+        r.expect("a second stop unloads the stopped job");
+        let (out, r) = run(|io| service(&s, &fake).stop(io));
+        r.expect("third stop");
+        assert!(out.contains("not running"), "{out}");
+    }
+
+    #[test]
+    fn stop_between_failed_starts_ends_the_restart_loop() {
+        // A start that keeps failing is loaded with no process between launchd's retries.
+        let s = setup();
+        let fake = Fake::new(Some(None));
+        let (out, r) = run(|io| service(&s, &fake).stop(io));
+        r.expect("stop");
+        assert!(out.contains("utter stopped"), "{out}");
+        assert!(
+            fake.calls()
+                .contains(&"bootout gui/501/local.utter".to_owned()),
+            "{:?}",
+            fake.calls()
+        );
+    }
+
+    #[test]
+    fn disable_says_so_when_a_hand_started_utter_runs() {
+        let s = setup();
+        let fake = Fake::new(None);
+        let utter = crate::client::tests::fake_utter(|_| {
+            crate::client::tests::json_reply(200, &serde_json::json!({"state": "ready"}))
+        });
+        std::fs::rename(&utter.socket, s.home.socket()).expect("socket into the home");
+        let (_, r) = run(|io| service(&s, &fake).disable(io));
+        assert!(r.is_err_and(|e| e.0.contains("started by hand")));
+    }
+
+    #[test]
+    fn a_loaded_entry_without_the_launchd_flag_is_outdated() {
+        let old = "{\n\targuments = {\n\t\t/x/utter.app/Contents/MacOS/utter\n\t\tdaemon\n\t}\n\tpid = 4\n}";
+        let new = "{\n\targuments = {\n\t\t/x/utter\n\t\tdaemon\n\t\t--launchd\n\t}\n}";
+        assert!(loaded_entry_outdated(old));
+        assert!(!loaded_entry_outdated(new));
+        assert!(
+            !loaded_entry_outdated("{\n\tpid = 4\n}"),
+            "no arguments shown: unknown"
+        );
+    }
+
+    #[test]
+    fn cancel_sends_sigusr1_through_launchd() {
         let s = setup();
         let fake = Fake::new(Some(Some(42)));
         let (out, r) = run(|io| service(&s, &fake).cancel(io));
@@ -861,22 +1031,99 @@ mod tests {
             fake.calls()
                 .contains(&"kill SIGUSR1 gui/501/local.utter".to_owned())
         );
-        let (out, r) = run(|io| service(&s, &fake).stop(io));
-        r.expect("stop");
-        assert!(out.contains("utter stopped"));
+        fake.set(Some(None));
+        let (_, r) = run(|io| service(&s, &fake).cancel(io));
+        assert!(r.is_err_and(|e| e.0.contains("not running")));
+    }
+
+    #[test]
+    fn enable_turns_on_login_start_and_starts_utter() {
+        let s = setup();
+        let fake = Fake::new(None);
+        let _ = run(|io| service(&s, &fake).enable(io));
+        assert!(s.plist.exists());
+        let calls = fake.calls();
+        assert!(
+            calls.contains(&format!("bootstrap gui/501 {}", s.plist.display())),
+            "{calls:?}"
+        );
+    }
+
+    #[test]
+    fn enable_while_running_keeps_the_running_utter() {
+        let s = setup();
+        let fake = Fake::new(Some(Some(42)));
+        service(&s, &fake)
+            .write_plist_at(&session_plist(&s))
+            .expect("session plist");
+        let (out, r) = run(|io| service(&s, &fake).enable(io));
+        r.expect("enable");
+        assert!(out.contains("starts at login"), "{out}");
+        assert!(s.plist.exists());
+        assert!(!session_plist(&s).exists());
+        let calls = fake.calls();
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with("bootout") || c.starts_with("kill")),
+            "{calls:?}"
+        );
+    }
+
+    #[test]
+    fn enable_reloads_an_outdated_entry_so_the_new_one_runs() {
+        let s = setup();
+        let fake = Fake::new(Some(Some(42)));
+        std::fs::create_dir_all(s.plist.parent().expect("dir")).expect("dir");
+        std::fs::write(&s.plist, "an older entry").expect("old plist");
+        let _ = run(|io| service(&s, &fake).enable(io));
+        let calls = fake.calls();
+        let out = calls.iter().position(|c| c.starts_with("bootout"));
+        let boot = calls.iter().position(|c| c.starts_with("bootstrap"));
+        assert!(
+            matches!((out, boot), (Some(o), Some(b)) if b > o),
+            "{calls:?}"
+        );
+    }
+
+    #[test]
+    fn disable_stops_utter_and_turns_off_login_start() {
+        let s = setup();
+        let fake = Fake::new(Some(Some(42)));
+        service(&s, &fake).write_plist_at(&s.plist).expect("plist");
+        service(&s, &fake)
+            .write_plist_at(&session_plist(&s))
+            .expect("session plist");
+        let (out, r) = run(|io| service(&s, &fake).disable(io));
+        r.expect("disable");
+        assert!(out.contains("will not start at login"), "{out}");
         assert!(
             fake.calls()
                 .contains(&"bootout gui/501/local.utter".to_owned())
         );
-        let (_, r) = run(|io| service(&s, &fake).cancel(io));
-        assert!(r.is_err_and(|e| e.0.contains("not running")));
+        assert!(!s.plist.exists() && !session_plist(&s).exists());
+    }
+
+    #[test]
+    fn status_shows_login_start_apart_from_running() {
+        let s = setup();
+        let fake = Fake::new(Some(Some(42)));
+        let (out, r) = run(|io| service(&s, &fake).status(io, false));
+        r.expect("status");
+        assert!(out.contains("Start at login: off"), "{out}");
+        assert!(out.contains("running (pid 42)"), "{out}");
+        service(&s, &fake).write_plist_at(&s.plist).expect("plist");
+        fake.set(Some(None));
+        let (out, _) = run(|io| service(&s, &fake).status(io, false));
+        assert!(out.contains("Start at login: on"), "{out}");
+        assert!(out.contains("not running"), "{out}");
     }
 
     #[test]
     fn restart_ends_the_old_process_gently_then_starts_a_new_one() {
         let s = setup();
         let fake = Fake::new(None);
-        service(&s, &fake).write_plist().expect("plist");
+        service(&s, &fake).write_plist_at(&s.plist).expect("plist");
         fake.set(Some(Some(42)));
         let _ = run(|io| service(&s, &fake).restart(io));
         let calls = fake.calls();
@@ -899,7 +1146,7 @@ mod tests {
     fn restart_with_a_moved_program_reloads_after_launchd_lets_go() {
         let s = setup();
         let fake = Fake::new(None);
-        service(&s, &fake).write_plist().expect("plist");
+        service(&s, &fake).write_plist_at(&s.plist).expect("plist");
         fake.set(Some(Some(42)));
         let other = s._dir.path().join("bin/other.app/Contents/MacOS");
         std::fs::create_dir_all(&other).expect("other bundle");
@@ -955,7 +1202,7 @@ mod tests {
     fn restart_waits_until_utter_has_finished_starting() {
         let s = setup();
         let fake = Fake::new(None);
-        service(&s, &fake).write_plist().expect("plist");
+        service(&s, &fake).write_plist_at(&s.plist).expect("plist");
         fake.set(Some(Some(42)));
         let utter = crate::client::tests::fake_utter(|_| {
             crate::client::tests::json_reply(200, &serde_json::json!({"state": "starting"}))
@@ -973,7 +1220,7 @@ mod tests {
     fn restart_reports_a_ready_utter() {
         let s = setup();
         let fake = Fake::new(None);
-        service(&s, &fake).write_plist().expect("plist");
+        service(&s, &fake).write_plist_at(&s.plist).expect("plist");
         fake.set(Some(Some(42)));
         let utter = crate::client::tests::fake_utter(|_| {
             crate::client::tests::json_reply(200, &serde_json::json!({"state": "ready"}))
@@ -988,11 +1235,11 @@ mod tests {
     fn uninstall_removes_the_service() {
         let s = setup();
         let fake = Fake::new(None);
-        service(&s, &fake).write_plist().expect("plist");
+        service(&s, &fake).write_plist_at(&s.plist).expect("plist");
         fake.set(Some(Some(42)));
         let (out, r) = run(|io| service(&s, &fake).uninstall(io));
         r.expect("uninstall");
-        assert!(out.contains("Removed"));
+        assert!(out.contains("will not start at login"), "{out}");
         assert!(!s.plist.exists());
     }
 

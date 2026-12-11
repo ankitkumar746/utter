@@ -223,6 +223,13 @@ mod tests {
     }
 
     #[test]
+    fn adding_a_client_named_utter_is_refused() {
+        let (_d, home) = home();
+        let (_, r) = run(|io| add(&home, "utter", io));
+        assert!(r.is_err_and(|e| e.0.contains("reserved for utter's menu bar app")));
+    }
+
+    #[test]
     fn revoking_cli_needs_force() {
         let (_d, home) = home();
         run(|io| add(&home, "cli", io)).1.expect("add");

@@ -1,6 +1,6 @@
 //! `utter setup [--yes]`: the first-run guide. Checks the Mac, creates utter's folders and
 //! the `cli` client token, offers the default model's download (adopting a correct file
-//! already on disk) and `models use`, then starts utter as a login service. Asks yes or no
+//! already on disk) and `models use`, then makes utter start at login (`utter enable`). Asks yes or no
 //! for each step; `--yes` answers yes, but never accepts a model licence (security review
 //! m12): that needs the person at a terminal.
 
@@ -20,7 +20,7 @@ pub struct Mac {
     pub free_mb: u64,
 }
 
-/// Starts utter as a login service (`utter start`), or `None` when this home cannot
+/// Makes utter start at login and starts it (`utter enable`), or `None` when this home cannot
 /// have one (a non-default `UTTER_HOME`).
 pub type Start<'a> = Option<&'a mut dyn FnMut(&mut Out<'_>) -> Result<(), CmdError>>;
 
@@ -106,8 +106,8 @@ pub fn setup(ctx: &mut Ctx<'_>, yes: bool, mac: &Mac, start: Start<'_>) -> Resul
                     err: &mut *ctx.err,
                 })?;
             } else {
-                writeln!(ctx.out, "Skipped. Later: utter start")?;
-                left.push("utter start".into());
+                writeln!(ctx.out, "Skipped. Later: utter enable")?;
+                left.push("utter enable".into());
             }
         }
     }
@@ -322,10 +322,10 @@ mod tests {
         assert_eq!(chosen(&home), None);
         assert_eq!(r.started, 0);
         assert!(r.out.contains("utter models download m-small"), "{}", r.out);
-        assert!(r.out.contains("utter start"), "{}", r.out);
+        assert!(r.out.contains("utter enable"), "{}", r.out);
         assert!(
             r.out.contains(
-                "Still to do: utter models download m-small; utter models use m-small; utter start"
+                "Still to do: utter models download m-small; utter models use m-small; utter enable"
             ),
             "{}",
             r.out

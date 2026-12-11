@@ -2,6 +2,7 @@
 whose bowl holds a rising sound wave) and writes the app icon set.
 
 usage: python3 draw.py <out.iconset>     then: iconutil -c icns <out.iconset>
+       python3 draw.py --menu <dir>      the four menu bar icons (menu-<state>.png)
 Needs Pillow. Only used to (re)make packaging/AppIcon.icns, never at build time.
 """
 import math
@@ -34,11 +35,29 @@ def glyph(name, size, color):
     def bars(xs, hs, cy, w):
         for x, h in zip(xs, hs):
             rr(x - w/2, cy - h/2, x + w/2, cy + h/2, w/2)
-    if name == "B":  # lowercase u whose bowl holds rising bars
+    def dot(cx, cy, r):
+        d.ellipse([(cx-r)*u, (cy-r)*u, (cx+r)*u, (cy+r)*u], fill=color)
+    def u_shape():
         line([(22, 14), (22, 58)], 12)
         line([(78, 14), (78, 86)], 12)
         arc(50, 58, 34, 0, 180, 12)
+    if name == "B":  # lowercase u whose bowl holds rising bars
+        u_shape()
         bars([36, 50, 64], [16, 30, 20], 46, 8)
+    elif name == "idle":  # the app icon's glyph
+        u_shape()
+        bars([36, 50, 64], [16, 30, 20], 46, 8)
+    elif name == "listening":  # the bars rise high: voice coming in
+        u_shape()
+        bars([36, 50, 64], [34, 58, 40], 40, 9)
+    elif name == "transcribing":  # three dots: working on it
+        u_shape()
+        for x in (36, 50, 64):
+            dot(x, 54, 6)
+    elif name == "attention":  # an exclamation mark in the bowl
+        u_shape()
+        rr(45, 18, 55, 56, 5)
+        dot(50, 70, 6)
     return im.resize((size, size), Image.LANCZOS)
 
 
@@ -61,6 +80,18 @@ def app_icon(name, size):
     return bg
 
 
+MENU_STATES = ("idle", "listening", "transcribing", "attention")
+
+
+def menu_icons(out):
+    """Menu bar icons: 18 pt drawn at 2x (36 px), black on transparent; macOS tints
+    template images to match the menu bar."""
+    import os
+    os.makedirs(out, exist_ok=True)
+    for state in MENU_STATES:
+        glyph(state, 36, (0, 0, 0, 255)).save(os.path.join(out, f"menu-{state}.png"))
+
+
 def main(out):
     import os
     os.makedirs(out, exist_ok=True)
@@ -72,4 +103,7 @@ def main(out):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    if sys.argv[1] == "--menu":
+        menu_icons(sys.argv[2])
+    else:
+        main(sys.argv[1])
