@@ -109,6 +109,7 @@ impl Engine for TranscribeCpp {
             languages: caps.languages.clone(),
             supports_hints: vocabulary,
             supports_streaming: caps.supports_streaming,
+            backend: Some(utter_core::types::Backend::from_engine(&model.backend())),
         };
         self.loaded = Some(Loaded {
             session,

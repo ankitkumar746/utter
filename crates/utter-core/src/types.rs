@@ -130,6 +130,36 @@ pub struct EngineInfo {
     pub supports_hints: bool,
     /// Whether the model can stream (live text, later).
     pub supports_streaming: bool,
+    /// Where the model runs. Missing from workers older than Stage B M3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<Backend>,
+}
+
+/// Where a loaded model runs. A closed set, so the worker's own text is never shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    /// The GPU (Metal).
+    Gpu,
+    /// The CPU: the GPU was not used.
+    Cpu,
+    /// Anything else the engine reports.
+    #[serde(other)]
+    Other,
+}
+
+impl Backend {
+    /// From the engine's backend name (`MTL0`, `Metal`, `CPU`, ...).
+    pub fn from_engine(name: &str) -> Backend {
+        let name = name.to_ascii_lowercase();
+        if name.starts_with("mtl") || name == "metal" {
+            Backend::Gpu
+        } else if name == "cpu" {
+            Backend::Cpu
+        } else {
+            Backend::Other
+        }
+    }
 }
 
 impl fmt::Debug for EngineInfo {
@@ -313,10 +343,31 @@ mod tests {
             languages: vec!["secretlang".into()],
             supports_hints: false,
             supports_streaming: false,
+            backend: None,
         };
         for shown in [format!("{t:?}"), format!("{e:?}")] {
             assert!(!shown.contains("secretlang"), "{shown}");
         }
+    }
+
+    #[test]
+    fn engine_info_backend_is_optional_and_closed() {
+        let old = r#"{"model_id":"m","languages":[],"supports_hints":false,"supports_streaming":false}"#;
+        let e: EngineInfo = serde_json::from_str(old).expect("a frame without backend");
+        assert_eq!(e.backend, None);
+        for (text, want) in [("gpu", Backend::Gpu), ("cpu", Backend::Cpu), ("npu", Backend::Other)] {
+            let json = old.replace('}', &format!(r#","backend":"{text}"}}"#));
+            let e: EngineInfo = serde_json::from_str(&json).expect("with backend");
+            assert_eq!(e.backend, Some(want), "{text}");
+        }
+    }
+
+    #[test]
+    fn backend_names_from_the_engine() {
+        assert_eq!(Backend::from_engine("MTL0"), Backend::Gpu);
+        assert_eq!(Backend::from_engine("Metal"), Backend::Gpu);
+        assert_eq!(Backend::from_engine("CPU"), Backend::Cpu);
+        assert_eq!(Backend::from_engine("BLAS"), Backend::Other);
     }
 
     #[test]

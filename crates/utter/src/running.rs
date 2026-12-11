@@ -212,7 +212,12 @@ fn write_details(
                 (true, None) => "loaded".to_owned(),
                 (false, _) => "not loaded (loads on the next request)".to_owned(),
             };
-            writeln!(w, "  model      {id}, {when}")?;
+            let place = match (loaded, model["backend"].as_str()) {
+                (true, Some("gpu")) => ", on the GPU",
+                (true, Some("cpu")) => ", on the CPU (slow)",
+                _ => "",
+            };
+            writeln!(w, "  model      {id}, {when}{place}")?;
         }
         None => writeln!(w, "  model      none chosen")?,
     }
@@ -639,6 +644,23 @@ mod tests {
         let c = Client::with_token(f.socket.clone(), Some("t".into()));
         let (out, _, _) = run(|io| status(&home, &c, &[], io, false, &View::default()));
         assert!(!out.contains('\u{1b}') && !out.contains('\u{7}'), "{out:?}");
+    }
+
+    #[test]
+    fn status_says_where_the_model_runs() {
+        for (backend, shown) in [("gpu", "on the GPU"), ("cpu", "on the CPU (slow)")] {
+            let mut body = status_body(utter_core::BUILD_ID);
+            body["model"]["backend"] = json!(backend);
+            let f = fake_utter(move |_| json_reply(200, &body));
+            let home = UtterHome::at(f.socket.parent().expect("dir"));
+            let c = Client::with_token(f.socket.clone(), Some("t".into()));
+            let (out, _, r) = run(|io| status(&home, &c, &[], io, false, &View::default()));
+            r.expect("status");
+            assert!(
+                out.contains(&format!("loaded (unloads in 4 min), {shown}")),
+                "{out}"
+            );
+        }
     }
 
     #[test]

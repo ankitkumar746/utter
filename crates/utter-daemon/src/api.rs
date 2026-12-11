@@ -274,6 +274,10 @@ fn status(app: &App, req: &Request<Incoming>) -> Resp {
         .and_then(|m| m.first())
         .cloned()
         .unwrap_or(Value::Null);
+    let mut model = model;
+    if let (Some(info), true) = (&snap.info, model.is_object()) {
+        model["backend"] = json!(info.backend);
+    }
     let mut out = json!({
         "state": health["state"],
         "version": utter_core::VERSION,
