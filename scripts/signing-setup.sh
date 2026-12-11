@@ -7,7 +7,7 @@
 # other apps do not see it; utter's install passes its path to codesign. Then, after
 # asking, it deletes the old "utter-dev" from the login keychain.
 #
-# Run it in a terminal (it asks for a password; the password never leaves this script).
+# Run it in a terminal. It asks for a password, which is never put in any command's arguments.
 # UTTER_SIGN_IDENTITY and UTTER_SIGN_KEYCHAIN change the name and the keychain file.
 set -euo pipefail
 umask 077
@@ -17,6 +17,15 @@ KC="${UTTER_SIGN_KEYCHAIN:-$HOME/Library/Keychains/utter-signing.keychain-db}"
 LOGIN="$HOME/Library/Keychains/login.keychain-db"
 SSL=/usr/bin/openssl
 SECURITY=/usr/bin/security
+
+# Passwords never go into a command's arguments (other processes can read those):
+# `security -i` reads the command, password included, on its input instead.
+quote() { local v=${1//\\/\\\\}; printf '%s' "${v//\"/\\\"}"; }
+sec_stdin() {
+    # One command per call, so the exit status is that command's. Its messages never
+    # repeat the command line.
+    printf '%s\n' "$1" | "$SECURITY" -i >/dev/null
+}
 
 if [[ ! -t 0 ]]; then
     echo "Run this in a terminal: it asks you to choose a password." >&2
@@ -63,17 +72,18 @@ CFG
 "$SSL" req -x509 -newkey rsa:2048 -nodes -days 3650 -config "$TMP/cfg" \
     -keyout "$TMP/key.pem" -out "$TMP/cert.pem" 2>/dev/null
 P12PW=$("$SSL" rand -hex 16)
+export P12PW
 "$SSL" pkcs12 -export -inkey "$TMP/key.pem" -in "$TMP/cert.pem" -name "$NAME" \
-    -out "$TMP/id.p12" -passout "pass:$P12PW"
+    -out "$TMP/id.p12" -passout env:P12PW
 
 # Keep the keychain out of the search list: create it, then restore the list.
 SEARCH=()
 while IFS= read -r k; do SEARCH+=("$k"); done < <("$SECURITY" list-keychains -d user | sed -e 's/^ *"//' -e 's/"$//')
-"$SECURITY" create-keychain -p "$PW" "$KC"
+sec_stdin "$(printf 'create-keychain -p "%s" "%s"' "$(quote "$PW")" "$(quote "$KC")")"
 if ((${#SEARCH[@]})); then "$SECURITY" list-keychains -d user -s "${SEARCH[@]}"; else "$SECURITY" list-keychains -d user -s; fi
 "$SECURITY" set-keychain-settings -l -u -t 300 "$KC"
-"$SECURITY" import "$TMP/id.p12" -k "$KC" -P "$P12PW" -T /usr/bin/codesign >/dev/null
-"$SECURITY" set-key-partition-list -S apple-tool:,apple: -k "$PW" "$KC" >/dev/null
+sec_stdin "$(printf 'import "%s" -k "%s" -P "%s" -T /usr/bin/codesign' "$(quote "$TMP/id.p12")" "$(quote "$KC")" "$P12PW")"
+sec_stdin "$(printf 'set-key-partition-list -S apple-tool:,apple: -k "%s" "%s"' "$(quote "$PW")" "$(quote "$KC")")"
 "$SECURITY" lock-keychain "$KC"
 unset PW P12PW
 
