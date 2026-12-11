@@ -39,10 +39,14 @@ enum Cmd {
         #[arg(long)]
         no_ui: bool,
     },
-    /// Starts utter (installing the login service if needed).
+    /// Starts utter now (start at login stays as it is).
     Start,
-    /// Stops utter until `utter start` or the next login.
+    /// Stops utter now; it starts again at login if login start is on.
     Stop,
+    /// Makes utter start at login from now on, and starts it now.
+    Enable,
+    /// Stops utter and stops it starting at login.
+    Disable,
     /// Restarts utter (puts a newly installed utter to use).
     Restart,
     /// Stops the running job and unloads the model.
@@ -133,15 +137,15 @@ enum Cmd {
 
 #[derive(Debug, Subcommand)]
 enum ServiceCmd {
-    /// Makes utter start at login, and starts it now.
+    /// The same as `utter enable`.
     Install,
-    /// Stops utter and removes the login service.
+    /// The same as `utter disable`.
     Uninstall,
     /// Points an installed login service at this program without starting it (used by
     /// `just install`).
     #[command(hide = true)]
     Refresh,
-    /// Shows whether the login service is installed and running.
+    /// Shows whether utter starts at login and whether it is running.
     Status {
         /// Machine-readable output.
         #[arg(long)]
@@ -254,6 +258,8 @@ fn main() -> ExitCode {
         }
         Some(Cmd::Start) => with_service(|svc, io| svc.start(io)),
         Some(Cmd::Stop) => with_service(|svc, io| svc.stop(io)),
+        Some(Cmd::Enable) => with_service(|svc, io| svc.enable(io)),
+        Some(Cmd::Disable) => with_service(|svc, io| svc.disable(io)),
         Some(Cmd::Restart) => with_service(|svc, io| svc.restart(io)),
         Some(Cmd::Cancel) => with_service(|svc, io| svc.cancel(io)),
         Some(Cmd::Service { cmd }) => with_service(|svc, io| match cmd {
@@ -401,6 +407,7 @@ impl ServiceParts {
         service::Service {
             home,
             plist: self.plist.clone(),
+            session_plist: home.state_dir().join(format!("{}.plist", service::LABEL)),
             program: self.program.clone(),
             uid: rustix::process::getuid().as_raw(),
             launchd: &service::RealLaunchd,
@@ -512,7 +519,7 @@ fn run_setup(yes: bool) -> ExitCode {
             let parts = parts
                 .as_ref()
                 .ok_or_else(|| cmd::CmdError("no service".into()))?;
-            parts.service(&home).start(io)
+            parts.service(&home).enable(io)
         };
         let start: setup_cmd::Start<'_> = if parts.is_some() {
             Some(&mut start)
@@ -643,6 +650,20 @@ mod launchd_tests {
         assert!(super::started_by_launchd(false, Some("local.utter".into())));
         assert!(!super::started_by_launchd(false, Some("0".into())));
         assert!(!super::started_by_launchd(false, None));
+    }
+
+    #[test]
+    fn enable_and_disable_are_commands() {
+        use clap::Parser;
+        for (word, want) in [("enable", true), ("disable", false)] {
+            let cli = super::Cli::try_parse_from(["utter", word]).expect("parse");
+            let got = match cli.command {
+                Some(super::Cmd::Enable) => true,
+                Some(super::Cmd::Disable) => false,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(got, want);
+        }
     }
 
     #[test]

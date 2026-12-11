@@ -479,22 +479,29 @@ fn service(d: &Doctor<'_>, f: &mut Findings) {
         ),
         ServiceView::NotInstalled => f.note(
             "service",
-            "the login service is not installed, so utter does not start at login".into(),
-            Some("utter start".into()),
+            "utter does not start at login".into(),
+            Some("utter enable".into()),
         ),
         ServiceView::Installed { current: false, .. } => f.problem(
             "service",
             "the login service runs another utter program or folder, or was set up by an older utter".into(),
             "utter restart",
         ),
-        ServiceView::Installed { loaded, .. } => f.ok(
-            "service",
-            match loaded {
-                Some(Some(pid)) => format!("the login service runs utter (process {pid})"),
-                Some(None) => "the login service is installed; utter is not running".into(),
-                None => "the login service is installed; it starts utter at login".into(),
-            },
-        ),
+        ServiceView::Installed { login, loaded, .. } => {
+            let running = match loaded {
+                Some(Some(pid)) => format!("utter is running (process {pid})"),
+                _ => "utter is not running".into(),
+            };
+            if login {
+                f.ok("service", format!("utter starts at login; {running}"));
+            } else {
+                f.note(
+                    "service",
+                    format!("utter does not start at login; {running} for this session"),
+                    Some("utter enable".into()),
+                );
+            }
+        }
     }
     let stderr = d.home.logs_dir().join("stderr.log");
     if let Some(bytes) = tail(&stderr, 64 << 10)
@@ -790,6 +797,7 @@ mod tests {
             list,
             engine: "e",
             service: ServiceView::Installed {
+                login: true,
                 current: true,
                 loaded: Some(None),
             },
@@ -981,6 +989,7 @@ mod tests {
         set_up(&home, &list);
         let mut d = doctor_for(&home, &list);
         d.service = ServiceView::Installed {
+            login: true,
             current: false,
             loaded: Some(Some(42)),
         };
@@ -1002,7 +1011,17 @@ mod tests {
         let f = check(&d, &mut std::io::sink());
         let svc = f.iter().find(|f| f.check == "service").expect("service");
         assert_eq!(svc.level, Level::Note);
-        assert_eq!(svc.fix.as_deref(), Some("utter start"));
+        assert_eq!(svc.fix.as_deref(), Some("utter enable"));
+        d.service = ServiceView::Installed {
+            login: false,
+            current: true,
+            loaded: Some(Some(7)),
+        };
+        let f = check(&d, &mut std::io::sink());
+        let svc = f.iter().find(|f| f.check == "service").expect("service");
+        assert_eq!(svc.level, Level::Note);
+        assert!(svc.detail.contains("for this session"), "{svc:?}");
+        d.service = ServiceView::NotInstalled;
         std::fs::write(home.logs_dir().join("stderr.log"), "boom\u{1b}[2J\n").expect("stderr");
         let f = check(&d, &mut std::io::sink());
         let err = f.iter().find(|f| f.check == "stderr").expect("stderr");

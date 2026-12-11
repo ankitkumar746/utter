@@ -70,13 +70,14 @@ that print data take `--json`.
 ### Running
 
 ```sh
-utter start                # start utter now, and at every login (installs the login service)
-utter stop                 # stop it until `utter start` or the next login
+utter start                # start utter now (does not change start at login)
+utter stop                 # stop it now; it starts again at login if login start is on
+utter enable               # start utter at every login from now on, and now
+utter disable              # stop utter and stop it starting at login
 utter restart              # a new utter process: how a newly installed utter is put to use
 utter cancel               # stop the transcription running now, and unload the model
 utter status               # running or not, state, model, memory, speed
-utter service status       # what launchd has: installed, running, its process
-utter service uninstall    # stop utter and remove the login service
+utter service status       # start at login on or off, running or not, its process
 ```
 
 utter runs under launchd (like a systemd service): `stop` and `restart` let a
