@@ -266,7 +266,20 @@ fn token(home: &UtterHome, fix: bool, f: &mut Findings) {
     }
     if !home.clients_dir().exists() {
         f.ok("leftovers", "no leftover token files".into());
+        f.ok("reserved", "no token uses the reserved name utter".into());
         return;
+    }
+    let reserved = home
+        .clients_dir()
+        .join(format!("{}.token", utter_core::clients::RESERVED));
+    if reserved.symlink_metadata().is_ok() {
+        f.problem(
+            "reserved",
+            "a token file named utter.token exists; utter never uses it (the name is reserved for its menu bar app)".into(),
+            "utter clients revoke utter",
+        );
+    } else {
+        f.ok("reserved", "no token uses the reserved name utter".into());
     }
     match store.leftovers() {
         Ok(left) if left.is_empty() => f.ok("leftovers", "no leftover token files".into()),
@@ -934,6 +947,21 @@ mod tests {
         let f = check(&d, &mut std::io::sink());
         assert!(!tmp.exists());
         assert_eq!(level(&f, "leftovers"), Level::Ok);
+    }
+
+    #[test]
+    fn a_hand_made_utter_token_is_reported() {
+        let (_d, home) = home();
+        let list = test_list();
+        set_up(&home, &list);
+        let f = check(&doctor_for(&home, &list), &mut std::io::sink());
+        assert_eq!(level(&f, "reserved"), Level::Ok, "{f:?}");
+        let planted = home.clients_dir().join("utter.token");
+        std::fs::write(&planted, "c".repeat(64)).expect("plant");
+        let f = check(&doctor_for(&home, &list), &mut std::io::sink());
+        let found = f.iter().find(|f| f.check == "reserved").expect("reserved");
+        assert_eq!(found.level, Level::Problem, "{f:?}");
+        assert_eq!(found.fix.as_deref(), Some("utter clients revoke utter"));
     }
 
     #[test]
