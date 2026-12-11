@@ -197,6 +197,21 @@ impl Service<'_> {
         Ok(())
     }
 
+    /// `utter service refresh` (run by `just install`): when the login service is
+    /// installed, points it at this program; never starts or stops utter.
+    pub fn refresh(&self, io: &mut Out<'_>) -> Result<(), CmdError> {
+        if !self.plist.exists() {
+            return Ok(());
+        }
+        if self.write_plist()? {
+            writeln!(
+                io.out,
+                "Login service updated; it runs this utter from now on."
+            )?;
+        }
+        Ok(())
+    }
+
     /// `utter service install`: writes the login service and starts it.
     pub fn install(&self, io: &mut Out<'_>) -> Result<(), CmdError> {
         let changed = self.write_plist()?;
@@ -479,24 +494,44 @@ impl Signature for Codesign {
                 bundle.display()
             ));
         }
-        let shown = run(&["-d", "-r-"])?;
-        let text = String::from_utf8_lossy(&shown.stdout).into_owned()
-            + &String::from_utf8_lossy(&shown.stderr);
-        let designated = text
-            .lines()
-            .find(|l| l.starts_with("designated =>"))
-            .unwrap_or_default();
-        if !shown.status.success()
-            || !designated.contains(&format!("identifier \"{LABEL}\""))
-            || !designated.contains("certificate leaf")
+        // codesign evaluates the requirement itself: any certificate (ad hoc has none)
+        // and utter's identifier. Reading `-d -r-` text instead can be fooled.
+        let requirement =
+            format!("-R=identifier \"{LABEL}\" and certificate leaf[subject.CN] exists");
+        if !run(&["--verify", "--strict", &requirement])?
+            .status
+            .success()
         {
             return Err(format!(
                 "{} is not signed with utter's signing identity",
                 bundle.display()
             ));
         }
+        // Hardened runtime: the `CodeDirectory` line (not the path line, which a folder
+        // name could fake) shows the `runtime` flag.
+        let shown = run(&["-dv"])?;
+        let details = String::from_utf8_lossy(&shown.stderr);
+        let runtime = has_runtime(&details);
+        if !runtime {
+            return Err(format!(
+                "{} is not signed with hardened runtime",
+                bundle.display()
+            ));
+        }
         Ok(())
     }
+}
+
+/// Whether `codesign -dv` output shows hardened runtime: only its `CodeDirectory` line
+/// counts (the `Executable=` line holds a path, which a folder name could fake).
+fn has_runtime(details: &str) -> bool {
+    details
+        .lines()
+        .find(|l| l.starts_with("CodeDirectory v="))
+        .is_some_and(|l| {
+            l.split_whitespace()
+                .any(|w| w.starts_with("flags=") && w.contains("(runtime)"))
+        })
 }
 
 /// The `utter.app` folder that holds `program`, when `program` is
@@ -1029,6 +1064,22 @@ mod tests {
             err.contains("not signed with utter's signing identity"),
             "{err}"
         );
+        // A requirement written to look like utter's is evaluated, not read as text.
+        let ok = std::process::Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-", "--identifier", "local.utter"])
+            .arg(concat!(
+                "-r=designated => identifier \"local.utter\" or ",
+                "certificate leaf = H\"0000000000000000000000000000000000000000\""
+            ))
+            .arg(&app)
+            .status()
+            .expect("codesign");
+        assert!(ok.success());
+        let err = Codesign.verify(&app).expect_err("a look-alike requirement");
+        assert!(
+            err.contains("not signed with utter's signing identity"),
+            "{err}"
+        );
         // A changed executable fails the strict check first.
         std::fs::write(macos.join("utter"), b"changed").expect("tamper");
         let err = Codesign.verify(&app).expect_err("tampered");
@@ -1049,5 +1100,46 @@ mod tests {
             svc.view(),
             Ok(ServiceView::Installed { current: false, .. })
         ));
+    }
+
+    #[test]
+    fn hardened_runtime_is_read_from_the_code_directory_line_only() {
+        assert!(has_runtime(
+            "Executable=/x/utter.app/Contents/MacOS/utter\nCodeDirectory v=20500 size=1 flags=0x10000(runtime) hashes=1+7 location=embedded\n"
+        ));
+        assert!(!has_runtime(
+            "Executable=/x/flags=0x10000(runtime)/utter.app/Contents/MacOS/utter\nCodeDirectory v=20400 size=1 flags=0x2(adhoc) hashes=1+7 location=embedded\n"
+        ));
+        assert!(!has_runtime(""));
+    }
+
+    #[test]
+    fn refresh_rewrites_an_installed_plist_without_starting_utter() {
+        let s = setup();
+        let fake = Fake::new(None);
+        let svc = service(&s, &fake);
+        let (_, r) = run(|io| svc.refresh(io));
+        r.expect("nothing installed is fine");
+        assert!(!s.plist.exists(), "refresh never installs");
+        let old = svc
+            .plist_text()
+            .replace("\t\t<string>--launchd</string>\n", "");
+        std::fs::create_dir_all(s.plist.parent().expect("dir")).expect("dir");
+        std::fs::write(&s.plist, old).expect("old plist");
+        let (out, r) = run(|io| svc.refresh(io));
+        r.expect("refresh");
+        assert!(out.contains("updated"), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(&s.plist).expect("plist"),
+            svc.plist_text()
+        );
+        assert!(
+            !fake
+                .calls()
+                .iter()
+                .any(|c| c.starts_with("bootstrap") || c.starts_with("kickstart")),
+            "{:?}",
+            fake.calls()
+        );
     }
 }

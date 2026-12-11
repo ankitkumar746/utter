@@ -137,6 +137,10 @@ enum ServiceCmd {
     Install,
     /// Stops utter and removes the login service.
     Uninstall,
+    /// Points an installed login service at this program without starting it (used by
+    /// `just install`).
+    #[command(hide = true)]
+    Refresh,
     /// Shows whether the login service is installed and running.
     Status {
         /// Machine-readable output.
@@ -255,6 +259,7 @@ fn main() -> ExitCode {
         Some(Cmd::Service { cmd }) => with_service(|svc, io| match cmd {
             ServiceCmd::Install => svc.install(io),
             ServiceCmd::Uninstall => svc.uninstall(io),
+            ServiceCmd::Refresh => svc.refresh(io),
             ServiceCmd::Status { json } => svc.status(io, json),
         }),
         Some(Cmd::Config { cmd }) => run(|home, io| match cmd {

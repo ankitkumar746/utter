@@ -36,6 +36,10 @@ if [[ -e "$PLIST" ]]; then
         :
     else
         "$LAUNCHCTL" bootout "gui/$(id -u)/$ID" 2>/dev/null || true
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            "$LAUNCHCTL" print "gui/$(id -u)/$ID" >/dev/null 2>&1 || break
+            sleep 1
+        done
         rm -f "$PLIST"
     fi
     echo "Removed the login service."
@@ -44,7 +48,7 @@ fi
 # 3. Permissions (microphone, Accessibility, Input Monitoring) granted to utter.
 if [[ -d "$APP" ]]; then
     "$TCCUTIL" reset All "$ID" || {
-        echo "utter uninstall: could not reset utter's permissions; nothing else removed." >&2
+        echo "utter uninstall: could not reset utter's permissions; the app was kept." >&2
         echo "Remove utter under System Settings > Privacy & Security, then run this again." >&2
         exit 1
     }
@@ -55,12 +59,16 @@ if [[ -d "$APP" ]]; then
     rm -rf "$APP"
     echo "Removed $APP."
 else
-    echo "$APP is not installed."
+    echo "$APP is not installed. If utter is still listed under System Settings >"
+    echo "Privacy & Security (Microphone, Accessibility, Input Monitoring), remove it there."
 fi
 rm -rf "$APPS/.utter.app.new" "$APPS/.utter.app.old"
 if [[ -L "$LINK" && "$(readlink "$LINK")" == "$EXE" ]]; then
     rm -f "$LINK"
     echo "Removed $LINK."
+elif [[ -e "$LINK" || -L "$LINK" ]]; then
+    echo "Left $LINK alone: it is not a link to utter.app (an older \`cargo install\`?)."
+    echo "Remove it with: cargo uninstall utter   (or rm $LINK)"
 fi
 
 # 5. The signing keychain (only needed to install utter again).

@@ -19,7 +19,7 @@ fmt:
 # Lints, with warnings treated as errors; scripts are syntax-checked.
 lint:
     cargo clippy --workspace --all-targets -- -D warnings
-    for f in scripts/*.sh; do bash -n "$f" || exit 1; done
+    for f in scripts/*.sh; do /bin/bash -n "$f" || exit 1; done
 
 # Unit and integration tests (no real model needed).
 test:

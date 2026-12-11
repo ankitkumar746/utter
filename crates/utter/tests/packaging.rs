@@ -213,4 +213,5 @@ fn uninstall_removes_only_its_own_link_and_keeps_utters_folder_unasked() {
         bin.join("utter").symlink_metadata().is_ok(),
         "someone else's link stays"
     );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("cargo uninstall utter"));
 }

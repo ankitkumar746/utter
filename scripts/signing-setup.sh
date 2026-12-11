@@ -47,15 +47,28 @@ echo "  3. lock it (it also locks itself after 5 minutes and on sleep)"
 echo "  4. then ask before deleting the old \"$NAME\" from your login keychain"
 ask "Continue?" || { echo "Nothing done."; exit 0; }
 
-read -r -s -p "Choose a password for the new keychain: " PW; echo
-read -r -s -p "Type it again: " PW2; echo
+IFS= read -r -s -p "Choose a password for the new keychain: " PW; echo
+IFS= read -r -s -p "Type it again: " PW2; echo
 [[ "$PW" == "$PW2" ]] || { echo "The two passwords differ; nothing done." >&2; exit 1; }
 [[ ${#PW} -ge 8 ]] || { echo "Use at least 8 characters; nothing done." >&2; exit 1; }
 unset PW2
 
 TMP=$(mktemp -d)
 # On any failure: delete the temporary key files and lock the new keychain if it exists.
-trap 'rm -rf "$TMP"; [[ -e "$KC" ]] && "$SECURITY" lock-keychain "$KC" 2>/dev/null; true' EXIT INT TERM HUP
+CREATED=0 DONE=0
+# On any failure: delete the temporary key files, and a keychain this run created but
+# did not finish (so a rerun starts clean); otherwise lock it.
+cleanup() {
+    rm -rf "$TMP"
+    if [[ $CREATED == 1 && $DONE == 0 ]]; then
+        "$SECURITY" delete-keychain "$KC" 2>/dev/null || true
+        echo "Setup did not finish; the new keychain was removed. Nothing else changed." >&2
+    elif [[ -e "$KC" ]]; then
+        "$SECURITY" lock-keychain "$KC" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT
+trap 'cleanup; trap - EXIT; exit 130' INT TERM HUP
 cat > "$TMP/cfg" <<CFG
 [req]
 distinguished_name=dn
@@ -72,14 +85,14 @@ CFG
 "$SSL" req -x509 -newkey rsa:2048 -nodes -days 3650 -config "$TMP/cfg" \
     -keyout "$TMP/key.pem" -out "$TMP/cert.pem" 2>/dev/null
 P12PW=$("$SSL" rand -hex 16)
-export P12PW
-"$SSL" pkcs12 -export -inkey "$TMP/key.pem" -in "$TMP/cert.pem" -name "$NAME" \
+P12PW="$P12PW" "$SSL" pkcs12 -export -inkey "$TMP/key.pem" -in "$TMP/cert.pem" -name "$NAME" \
     -out "$TMP/id.p12" -passout env:P12PW
 
 # Keep the keychain out of the search list: create it, then restore the list.
 SEARCH=()
 while IFS= read -r k; do SEARCH+=("$k"); done < <("$SECURITY" list-keychains -d user | sed -e 's/^ *"//' -e 's/"$//')
 sec_stdin "$(printf 'create-keychain -p "%s" "%s"' "$(quote "$PW")" "$(quote "$KC")")"
+CREATED=1
 if ((${#SEARCH[@]})); then "$SECURITY" list-keychains -d user -s "${SEARCH[@]}"; else "$SECURITY" list-keychains -d user -s; fi
 "$SECURITY" set-keychain-settings -l -u -t 300 "$KC"
 sec_stdin "$(printf 'import "%s" -k "%s" -P "%s" -T /usr/bin/codesign' "$(quote "$TMP/id.p12")" "$(quote "$KC")" "$P12PW")"
@@ -90,6 +103,7 @@ unset PW P12PW
 echo
 echo "New identity:"
 "$SECURITY" find-identity -p codesigning "$KC" | grep "\"$NAME\""
+DONE=1
 echo "(\"NOT_TRUSTED\" is expected for a self-signed certificate; codesign still uses it.)"
 
 echo
