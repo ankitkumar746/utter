@@ -352,10 +352,15 @@ mod tests {
 
     #[test]
     fn engine_info_backend_is_optional_and_closed() {
-        let old = r#"{"model_id":"m","languages":[],"supports_hints":false,"supports_streaming":false}"#;
+        let old =
+            r#"{"model_id":"m","languages":[],"supports_hints":false,"supports_streaming":false}"#;
         let e: EngineInfo = serde_json::from_str(old).expect("a frame without backend");
         assert_eq!(e.backend, None);
-        for (text, want) in [("gpu", Backend::Gpu), ("cpu", Backend::Cpu), ("npu", Backend::Other)] {
+        for (text, want) in [
+            ("gpu", Backend::Gpu),
+            ("cpu", Backend::Cpu),
+            ("npu", Backend::Other),
+        ] {
             let json = old.replace('}', &format!(r#","backend":"{text}"}}"#));
             let e: EngineInfo = serde_json::from_str(&json).expect("with backend");
             assert_eq!(e.backend, Some(want), "{text}");

@@ -1,0 +1,40 @@
+;; utter worker sandbox profile (Stage B M3). Deny by default; every allow says why.
+;; Evidence: blueprints research 2026-12-08 (M0 spike, per-rule ablation) and 2026-12-11
+;; (M3 Task 0, the .app layout). The daemon passes real paths (symlinks resolved: the
+;; kernel matches resolved paths, so /var/folders/... arrives as /private/var/folders/...):
+;;   EXE         the utter binary
+;;   EXE_DIR     its directory
+;;   APP         utter.app when the binary is inside it, else EXE_DIR again
+;;   MODELS      utter's models directory
+;;   CACHE_ROOT  the per-user cache directory (getconf DARWIN_USER_CACHE_DIR)
+;; One allow per line: a test compares this file's allows with a fixed list.
+(version 1)
+(deny default)
+;; [exec] sandbox-exec applies the profile, then execs the worker: that one exec.
+(allow process-exec (literal (param "EXE")))
+;; [exe-dir] CoreFoundation's main-bundle lookup stats the binary's directory; without
+;; it Metal crashes at load. Metadata only: no listing, no reading.
+(allow file-read-metadata (literal (param "EXE_DIR")))
+;; [app] The same lookup stats utter.app itself when the binary is inside it (crash
+;; without it, M3 Task 0). Metadata only: Info.plist stays unreadable.
+(allow file-read-metadata (literal (param "APP")))
+;; [dyld-root] dyld opens "/" to find the shared cache; abort before main without it.
+(allow file-read* (literal "/"))
+;; [system-read] Framework resources and the GPU driver bundle; without it the engine
+;; silently runs on the CPU. Read-only.
+(allow file-read* (subpath "/System/Library"))
+;; [sysctl] CPU count, memory size, page size (libSystem, ggml, Metal). Read-only.
+(allow sysctl-read)
+;; [models] The model and silence-detector files, read-only.
+(allow file-read* (subpath (param "MODELS")))
+;; [gpu] The connection to the Apple GPU; CPU fallback without it.
+(allow iokit-open (iokit-user-client-class "AGXDeviceUserClient"))
+;; [mtl-compiler] Metal compiles shaders in this XPC service when the cache is cold.
+(allow mach-lookup (xpc-service-name "com.apple.MTLCompilerService"))
+;; [cache-path] Asking where the user's cache directory is, and following /var to it.
+(allow mach-lookup (global-name "com.apple.bsd.dirhelper"))
+(allow file-read-metadata (literal "/var") (literal (param "CACHE_ROOT")))
+;; [shader-cache] Metal's compiled-shader cache, in the folder named after the id
+;; embedded in the binary (local.utter.worker), which nothing else uses. The only place
+;; the worker can write. Without it every model load takes 11-18 s.
+(allow file-read* file-write* (subpath (string-append (param "CACHE_ROOT") "/local.utter.worker")))

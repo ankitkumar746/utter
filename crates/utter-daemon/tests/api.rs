@@ -298,7 +298,9 @@ async fn health_keys_stay_as_pinned_after_a_load() {
     };
     assert_eq!(
         keys(&r.body),
-        ["api", "build", "busy", "limits", "models", "state", "version"],
+        [
+            "api", "build", "busy", "limits", "models", "state", "version"
+        ],
         "{r:?}"
     );
     assert_eq!(
