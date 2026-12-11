@@ -399,6 +399,7 @@ impl ServiceParts {
             program: self.program.clone(),
             uid: rustix::process::getuid().as_raw(),
             launchd: &service::RealLaunchd,
+            signature: &service::Codesign,
             start_wait: service::START_WAIT,
         }
     }
@@ -642,16 +643,22 @@ mod launchd_tests {
     #[test]
     fn the_daemon_takes_launchd_and_no_ui_flags() {
         use clap::Parser;
-        let cli = super::Cli::try_parse_from(["utter", "daemon", "--launchd", "--no-ui"])
-            .expect("parse");
+        let cli =
+            super::Cli::try_parse_from(["utter", "daemon", "--launchd", "--no-ui"]).expect("parse");
         assert!(matches!(
             cli.command,
-            Some(super::Cmd::Daemon { launchd: true, no_ui: true })
+            Some(super::Cmd::Daemon {
+                launchd: true,
+                no_ui: true
+            })
         ));
         let cli = super::Cli::try_parse_from(["utter", "daemon"]).expect("parse");
         assert!(matches!(
             cli.command,
-            Some(super::Cmd::Daemon { launchd: false, no_ui: false })
+            Some(super::Cmd::Daemon {
+                launchd: false,
+                no_ui: false
+            })
         ));
     }
 
