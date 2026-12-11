@@ -64,6 +64,11 @@ model-memory-free:
 install:
     scripts/bundle.sh
 
+# Remove utter: login service, permissions, app and command link. Asks before deleting
+# the signing keychain and ~/.utter.
+uninstall:
+    scripts/uninstall.sh
+
 # One-time: create utter's code-signing identity in its own keychain (asks for a new
 # password). See docs/development.md.
 signing-setup:

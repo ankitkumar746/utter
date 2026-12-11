@@ -171,3 +171,39 @@ fn install_without_a_signing_identity_says_how_to_make_one() {
     assert!(!home.path().join("Applications/utter.app").exists());
     assert!(!home.path().join(".cargo/bin/utter").exists());
 }
+
+/// Runs `uninstall.sh` with HOME in a temp folder and no terminal. Never with an app in
+/// that folder: that would reset this Mac's real permissions for `local.utter`.
+fn uninstall_in(home: &Path) -> std::process::Output {
+    assert!(!home.join("Applications/utter.app").exists());
+    Command::new("/bin/bash")
+        .arg(packaging().join("../scripts/uninstall.sh"))
+        .env("HOME", home)
+        .env_remove("UTTER_SIGN_KEYCHAIN")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("uninstall.sh")
+}
+
+#[test]
+fn uninstall_removes_only_its_own_link_and_keeps_utters_folder_unasked() {
+    let home = tempfile::tempdir().expect("home");
+    let h = home.path();
+    let bin = h.join(".cargo/bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    std::fs::create_dir_all(h.join(".utter/models")).expect("utter home");
+    std::fs::create_dir_all(h.join("Applications/.utter.app.new")).expect("leftover");
+    let ours = h.join("Applications/utter.app/Contents/MacOS/utter");
+    std::os::unix::fs::symlink(&ours, bin.join("utter")).expect("link");
+    let out = uninstall_in(h);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!bin.join("utter").exists() && bin.join("utter").symlink_metadata().is_err());
+    assert!(!h.join("Applications/.utter.app.new").exists());
+    assert!(h.join(".utter/models").is_dir(), "kept without an answer");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("rm -rf ~/.utter"));
+
+    std::os::unix::fs::symlink("/usr/bin/true", bin.join("utter")).expect("foreign link");
+    let out = uninstall_in(h);
+    assert!(out.status.success());
+    assert!(bin.join("utter").symlink_metadata().is_ok(), "someone else's link stays");
+}
