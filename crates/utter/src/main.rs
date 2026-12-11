@@ -251,7 +251,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Some(Cmd::Worker) => run_worker(),
-        Some(Cmd::Daemon { launchd, no_ui: _ }) => run_daemon(launchd),
+        Some(Cmd::Daemon { launchd, no_ui }) => run_daemon(launchd, no_ui),
         Some(Cmd::Models { cmd }) => run_models(cmd),
         Some(Cmd::Log { tail, follow, json }) => {
             run(|home, io| log_cmd::log(home, tail, follow, json, io, &|| false))
@@ -344,8 +344,21 @@ fn main() -> ExitCode {
             running::transcribe(&client, &file, &opts, io)
         }),
         None => {
-            eprintln!("utter: no command given; run `utter --help`");
-            ExitCode::from(2)
+            let facts = utter_app::handover::Facts {
+                daemon_cmd: false,
+                launchd_flag: false,
+                no_ui: false,
+                default_home: default_home(),
+                opened_as_app: opened_as_app(),
+                window_server: false,
+            };
+            if utter_app::handover::decide(facts) == utter_app::handover::Start::AskLaunchd {
+                // Finder or System Settings opened utter.app: the same as `utter start`.
+                with_service(|svc, io| svc.start(io))
+            } else {
+                eprintln!("utter: no command given; run `utter --help`");
+                ExitCode::from(2)
+            }
         }
     }
 }
@@ -562,8 +575,53 @@ fn run_worker() -> ExitCode {
 }
 
 /// The daemon, in the foreground, until SIGTERM or SIGINT.
-fn run_daemon(launchd: bool) -> ExitCode {
-    use utter_daemon::daemon::{DaemonOptions, control, run, wire_signals};
+/// Whether utter's home is the default `~/.utter` (no `UTTER_HOME` elsewhere).
+fn default_home() -> bool {
+    utter_core::paths::UtterHome::resolve()
+        .is_ok_and(|home| service::require_default_home(&home).is_ok())
+}
+
+/// Whether Finder or System Settings opened utter.app: macOS's Launch Services starts
+/// it with no command, as a child of launchd (process 1), without a terminal.
+fn opened_as_app() -> bool {
+    use std::io::IsTerminal;
+    rustix::process::getppid().is_some_and(|p| p.as_raw_nonzero().get() == 1)
+        && !std::io::stdin().is_terminal()
+}
+
+/// `utter daemon`: exactly one utter, however it is started (see utter_app::handover).
+fn run_daemon(launchd: bool, no_ui: bool) -> ExitCode {
+    use utter_app::handover::{Facts, Start, decide};
+    let default = default_home();
+    let facts = Facts {
+        daemon_cmd: true,
+        launchd_flag: launchd,
+        no_ui,
+        default_home: default,
+        opened_as_app: false,
+        window_server: launchd && default && !no_ui && window_server(),
+    };
+    match decide(facts) {
+        Start::AskLaunchd => with_service(|svc, io| svc.start(io)),
+        Start::RunHeadless | Start::Usage => run_daemon_here(launchd, false),
+        Start::RunWithMenu => run_daemon_here(launchd, true),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn window_server() -> bool {
+    utter_app::macos::session::has_window_server()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn window_server() -> bool {
+    false
+}
+
+/// Runs the daemon in this process; with `menu`, AppKit runs the menu bar icon on the
+/// main thread and the daemon runs on its own thread.
+fn run_daemon_here(launchd: bool, menu: bool) -> ExitCode {
+    use utter_daemon::daemon::{DaemonOptions, control_with_app, wire_signals};
     use utter_daemon::supervisor::WorkerSpawn;
 
     let home = match utter_core::paths::UtterHome::resolve() {
@@ -587,45 +645,111 @@ fn run_daemon(launchd: bool) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    runtime.block_on(async move {
-        let (handle, ctl) = control();
-        if let Err(e) = wire_signals(handle) {
+    let (handle, ctl, link) = control_with_app();
+    {
+        let _inside = runtime.enter();
+        if let Err(e) = wire_signals(handle.clone()) {
             eprintln!("utter: cannot handle signals: {e}");
             return ExitCode::from(1);
         }
-        let config_file = home.config_file();
-        let mut opts = DaemonOptions::new(
-            home,
-            WorkerSpawn {
-                program,
-                args: vec!["worker".into()],
-            },
-        );
-        opts.selftest = Some(std::sync::Arc::new(self_test_clips()));
-        match run(opts, ctl).await {
-            Ok(()) => ExitCode::SUCCESS,
-            // Starting again would fail the same way: say so once, and exit 0 so launchd
-            // does not restart utter in a loop (its KeepAlive restarts failures only).
-            Err(e)
-                if e.is_permanent()
-                    && started_by_launchd(launchd, std::env::var_os("XPC_SERVICE_NAME")) =>
-            {
-                eprintln!("utter: {e}");
-                if notifications_on(&config_file) {
-                    let text = format!("utter could not start: {e}");
-                    let _ = tokio::task::spawn_blocking(move || {
-                        utter_daemon::notify::Notifier::Osascript.show(&text, None);
-                    })
-                    .await;
-                }
-                ExitCode::SUCCESS
+    }
+    let config_file = home.config_file();
+    let history = home.history_dir();
+    let mut opts = DaemonOptions::new(
+        home,
+        WorkerSpawn {
+            program,
+            args: vec!["worker".into()],
+        },
+    );
+    opts.selftest = Some(std::sync::Arc::new(self_test_clips()));
+    let daemon = async move {
+        let result = utter_daemon::daemon::run(opts, ctl).await;
+        daemon_exit(result, launchd, &config_file).await
+    };
+    if !menu {
+        return ExitCode::from(runtime.block_on(daemon));
+    }
+    menu_and_daemon(runtime, daemon, link, handle, history)
+}
+
+#[cfg(target_os = "macos")]
+fn menu_and_daemon(
+    runtime: tokio::runtime::Runtime,
+    daemon: impl std::future::Future<Output = u8> + Send + 'static,
+    mut link: utter_daemon::daemon::AppLink,
+    handle: utter_daemon::daemon::ControlHandle,
+    history: std::path::PathBuf,
+) -> ExitCode {
+    let rt = runtime.handle().clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("utter-daemon".into())
+        .spawn(move || {
+            let code = runtime.block_on(daemon);
+            let _ = done_tx.send(code);
+        });
+    if let Err(e) = spawned {
+        eprintln!("utter: cannot start: {e}");
+        return ExitCode::from(1);
+    }
+    // No menu until this copy holds utter's lock and serves its socket.
+    let first = rt.block_on(async {
+        link.status
+            .wait_for(Option::is_some)
+            .await
+            .map(|s| s.clone())
+    });
+    let Ok(Some(first)) = first else {
+        return ExitCode::from(done_rx.recv().unwrap_or(1));
+    };
+    std::thread::spawn(move || utter_app::exit_process(i32::from(done_rx.recv().unwrap_or(1))));
+    if let Err(e) = utter_app::run_menu(first, link.status, &rt, handle, history) {
+        eprintln!("utter: no menu bar icon ({e})");
+    }
+    // Only reached without AppKit: wait for the daemon, which ends the process.
+    loop {
+        std::thread::park();
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn menu_and_daemon(
+    runtime: tokio::runtime::Runtime,
+    daemon: impl std::future::Future<Output = u8> + Send + 'static,
+    _link: utter_daemon::daemon::AppLink,
+    _handle: utter_daemon::daemon::ControlHandle,
+    _history: std::path::PathBuf,
+) -> ExitCode {
+    ExitCode::from(runtime.block_on(daemon))
+}
+
+/// The exit code for how the daemon ended.
+async fn daemon_exit(
+    result: Result<(), utter_daemon::daemon::DaemonError>,
+    launchd: bool,
+    config_file: &std::path::Path,
+) -> u8 {
+    match result {
+        Ok(()) => 0,
+        // Starting again would fail the same way: say so once, and exit 0 so launchd
+        // does not restart utter in a loop (its KeepAlive restarts failures only).
+        Err(e) if e.is_permanent() && launchd => {
+            eprintln!("utter: {e}");
+            if notifications_on(config_file) {
+                let text = format!("utter could not start: {e}");
+                let _ = tokio::task::spawn_blocking(move || {
+                    utter_daemon::notify::Notifier::Osascript.show(&text, None);
+                })
+                .await;
             }
-            Err(e) => {
-                eprintln!("utter: {e}");
-                ExitCode::from(1)
-            }
+            0
         }
-    })
+        Err(e) => {
+            eprintln!("utter: {e}");
+            1
+        }
+    }
 }
 
 /// Whether the user's settings allow notifications. Settings that cannot be read count
@@ -634,24 +758,8 @@ fn notifications_on(config_file: &std::path::Path) -> bool {
     utter_core::config::load_config(config_file).map_or(true, |c| c.notifications)
 }
 
-/// Whether launchd started this process as utter's login service: its plist passes
-/// `--launchd`; a plist from before that flag is recognised by launchd naming the service
-/// in `XPC_SERVICE_NAME`. A daemon run by hand fails the usual way instead.
-fn started_by_launchd(flag: bool, service: Option<std::ffi::OsString>) -> bool {
-    flag || service.is_some_and(|s| s == service::LABEL)
-}
-
 #[cfg(test)]
 mod launchd_tests {
-    #[test]
-    fn only_the_login_service_counts_as_launchd() {
-        assert!(super::started_by_launchd(true, None));
-        // A Stage A plist has no `--launchd`: launchd's own variable still counts.
-        assert!(super::started_by_launchd(false, Some("local.utter".into())));
-        assert!(!super::started_by_launchd(false, Some("0".into())));
-        assert!(!super::started_by_launchd(false, None));
-    }
-
     #[test]
     fn enable_and_disable_are_commands() {
         use clap::Parser;

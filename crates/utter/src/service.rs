@@ -242,9 +242,16 @@ impl Service<'_> {
     /// `utter enable` (and `utter service install`): utter starts at login from now on,
     /// and now. A running utter keeps running.
     pub fn enable(&self, io: &mut Out<'_>) -> Result<(), CmdError> {
-        self.write_plist_at(&self.plist)?;
-        remove_if_there(&self.session_plist)?;
+        let changed = self.write_plist_at(&self.plist)?;
+        let loaded_from_session = remove_if_there(&self.session_plist)?;
         writeln!(io.out, "utter starts at login from now on.")?;
+        // A loaded entry that differs (an older utter, another program) would keep
+        // running as it was: reload it, as `utter restart` does.
+        if changed && !loaded_from_session && self.loaded()?.is_some() {
+            self.bootout()?;
+            self.bootstrap()?;
+            return self.wait_started(None, io);
+        }
         self.start(io)
     }
 
@@ -471,13 +478,12 @@ impl Service<'_> {
     }
 }
 
-/// Removes a file; a missing one is fine.
-fn remove_if_there(path: &Path) -> Result<(), CmdError> {
+/// Removes a file; a missing one is fine. Returns whether there was one.
+fn remove_if_there(path: &Path) -> Result<bool, CmdError> {
     match std::fs::remove_file(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            Err(CmdError(format!("{}: {e}", path.display())))
-        }
-        _ => Ok(()),
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(CmdError(format!("{}: {e}", path.display()))),
     }
 }
 
@@ -989,6 +995,22 @@ mod tests {
             !calls
                 .iter()
                 .any(|c| c.starts_with("bootout") || c.starts_with("kill")),
+            "{calls:?}"
+        );
+    }
+
+    #[test]
+    fn enable_reloads_an_outdated_entry_so_the_new_one_runs() {
+        let s = setup();
+        let fake = Fake::new(Some(Some(42)));
+        std::fs::create_dir_all(s.plist.parent().expect("dir")).expect("dir");
+        std::fs::write(&s.plist, "an older entry").expect("old plist");
+        let _ = run(|io| service(&s, &fake).enable(io));
+        let calls = fake.calls();
+        let out = calls.iter().position(|c| c.starts_with("bootout"));
+        let boot = calls.iter().position(|c| c.starts_with("bootstrap"));
+        assert!(
+            matches!((out, boot), (Some(o), Some(b)) if b > o),
             "{calls:?}"
         );
     }

@@ -50,6 +50,39 @@ pub fn view(status: &AppStatus) -> MenuView {
     }
 }
 
+/// One change to make to the menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    /// New status line.
+    Status(&'static str),
+    /// New icon.
+    Icon(Icon),
+    /// Copy clickable or not.
+    Copy(bool),
+    /// Quit clickable or not.
+    Quit(bool),
+}
+
+/// What differs between the menu shown and the one wanted. The menu is touched only
+/// where something changed (rewriting an unchanged status item can make the icon
+/// vanish; Handy issue 1948).
+pub fn changes(shown: &MenuView, wanted: &MenuView) -> Vec<Change> {
+    let mut out = Vec::new();
+    if shown.status != wanted.status {
+        out.push(Change::Status(wanted.status));
+    }
+    if shown.icon != wanted.icon {
+        out.push(Change::Icon(wanted.icon));
+    }
+    if shown.copy_enabled != wanted.copy_enabled {
+        out.push(Change::Copy(wanted.copy_enabled));
+    }
+    if shown.quit_enabled != wanted.quit_enabled {
+        out.push(Change::Quit(wanted.quit_enabled));
+    }
+    out
+}
+
 /// Short, fixed error texts; `utter status` and `utter doctor` give the details.
 fn error_text(fault: Fault) -> &'static str {
     match fault {
@@ -139,6 +172,24 @@ mod tests {
             assert_eq!(v.icon, Icon::Attention);
             assert!(v.quit_enabled);
         }
+    }
+
+    #[test]
+    fn only_what_changed_is_touched() {
+        let ready = at(DaemonPhase::Ready, false);
+        assert_eq!(changes(&ready, &ready), vec![]);
+        assert_eq!(
+            changes(&ready, &at(DaemonPhase::Busy, true)),
+            vec![
+                Change::Status("utter: busy with another app"),
+                Change::Icon(Icon::Transcribing),
+                Change::Copy(true),
+            ]
+        );
+        assert_eq!(
+            changes(&ready, &at(DaemonPhase::Stopping, false)),
+            vec![Change::Status("utter: stopping…"), Change::Quit(false)]
+        );
     }
 
     #[test]
