@@ -1292,18 +1292,17 @@ async fn a_model_not_tested_with_this_engine_is_refused() {
     let _ = d.task.await;
 }
 
-/// A stand-in for sandbox-exec: prints what the probe answers (`answer`), runs nothing.
+/// A stand-in for sandbox-exec: the probe gets `answer`; a worker runs unsandboxed.
 fn sandbox_stand_in(h: &Home, answer: &str) -> utter_daemon::sandbox::Setup {
     use std::os::unix::fs::PermissionsExt;
     let dir = h.home.root().join("state");
-    std::fs::create_dir_all(&dir).expect("state");
     let answer_file = dir.join("answer");
     std::fs::write(&answer_file, answer).expect("answer");
     let fake = dir.join("fake-sandbox-exec");
     std::fs::write(
         &fake,
         format!(
-            "#!/bin/sh\ncat > /dev/null\ncat '{}'\n",
+            "#!/bin/sh\ncase \"$*\" in *--sandbox-probe) cat > /dev/null; cat '{}'; exit 0;; esac\nshift 2\nwhile [ \"$1\" = -D ]; do shift 2; done\nexec \"$@\"\n",
             answer_file.display()
         ),
     )
@@ -1317,11 +1316,13 @@ fn sandbox_stand_in(h: &Home, answer: &str) -> utter_daemon::sandbox::Setup {
     }
 }
 
+const WARM: &str = "model = \"ok\"\nidle_unload_minutes = 0\n";
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_sandbox_that_fails_its_check_at_start_is_an_error() {
-    let h = new_home(GOOD, true);
+async fn a_leaking_sandbox_is_an_error_and_logged_by_its_first_leak() {
+    let h = new_home(WARM, true);
     let mut o = options(&h.home);
-    o.sandbox = Some(sandbox_stand_in(&h, "canary\tallowed\n"));
+    o.sandbox = Some(sandbox_stand_in(&h, "canary\trefused\ntcp\tallowed\n"));
     let d = launch(o).await;
     let health = wait_state(&h.home, "error").await;
     assert!(
@@ -1330,19 +1331,52 @@ async fn a_sandbox_that_fails_its_check_at_start_is_an_error() {
             .is_some_and(|d| d.contains("sandbox")),
         "{health}"
     );
+    assert_eq!(
+        log_count(
+            &h.home,
+            r#""event":"sandbox_checked","result":"leaked","first":"tcp""#
+        ),
+        1
+    );
     d.handle.shutdown();
     d.task.await.expect("join").expect("clean exit");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_sandbox_that_passes_its_check_changes_nothing() {
-    let h = new_home(GOOD, true);
+async fn turning_the_sandbox_off_and_on_reloads_a_model_kept_in_memory() {
+    let h = new_home(WARM, true);
     let mut o = options(&h.home);
     o.sandbox = Some(sandbox_stand_in(&h, utter_daemon::sandbox::EXPECTED));
     let d = launch(o).await;
-    wait_state(&h.home, "ready").await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(health(&h.home).await["state"], "ready");
+    let loads = |n: usize| {
+        let home = h.home.clone();
+        async move {
+            let until = Instant::now() + Duration::from_secs(8);
+            while log_count(&home, r#""event":"model_loaded""#) < n {
+                assert!(Instant::now() < until, "never loaded {n} times");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    };
+    loads(1).await;
+    assert_eq!(
+        log_count(&h.home, r#""event":"sandbox_checked","result":"passed""#),
+        1,
+        "checked before the first worker"
+    );
+    std::fs::write(
+        h.home.config_file(),
+        format!("{WARM}worker_sandbox = false\n"),
+    )
+    .expect("cfg");
+    loads(2).await;
+    std::fs::write(h.home.config_file(), WARM).expect("cfg");
+    loads(3).await;
+    assert_eq!(
+        log_count(&h.home, r#""event":"sandbox_checked","result":"passed""#),
+        2,
+        "checked again when turned back on"
+    );
     d.handle.shutdown();
     d.task.await.expect("join").expect("clean exit");
 }

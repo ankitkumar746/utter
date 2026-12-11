@@ -1258,6 +1258,18 @@ async fn status_shows_a_model_on_the_cpu() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_shows_whether_the_worker_is_sandboxed() {
+    let env = start("ok.gguf").await;
+    let auth = format!("Authorization: Bearer {}\r\n", env.token);
+    let r = get(&env, "/v1/status", &auth).await;
+    assert_eq!(
+        r.body["sandbox"],
+        serde_json::json!({"on": false, "check": "not_run"}),
+        "no sandbox in these tests: {r:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn status_needs_a_token() {
     let env = start("ok.gguf").await;
     assert_error(&get(&env, "/v1/status", "").await, 401, "unauthorized");

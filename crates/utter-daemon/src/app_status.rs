@@ -93,6 +93,8 @@ mod tests {
             info: None,
             unload_at: None,
             warming: false,
+            sandbox_on: false,
+            sandbox_check: crate::health::SandboxCheck::NotRun,
         }
     }
 

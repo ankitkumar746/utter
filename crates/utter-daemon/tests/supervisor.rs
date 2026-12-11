@@ -7,7 +7,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use utter_core::ids::new_id;
 use utter_core::proto::{LoadSpec, samples_to_bytes};
 use utter_core::types::JobOptions;
-use utter_daemon::health::{ErrorReason, State};
+use utter_daemon::health::{ErrorReason, SandboxCheck, State};
 use utter_daemon::supervisor::{
     Event, ExitCause, FailCause, Job, JobError, NotReadyWhy, Supervisor, SupervisorConfig,
     WorkerSpawn,
@@ -1135,6 +1135,10 @@ struct Sandboxed {
     _dir: tempfile::TempDir,
     models: std::path::PathBuf,
     args_file: std::path::PathBuf,
+    /// What the stand-in answers for the sandbox probe.
+    answer: std::path::PathBuf,
+    /// One line per probe run.
+    probes: std::path::PathBuf,
 }
 
 /// A home for sandboxed runs: a models folder with the fake model files, and a
@@ -1145,15 +1149,31 @@ fn sandboxed(exit: Option<u8>) -> (Sandboxed, utter_daemon::sandbox::Setup) {
     let root = std::fs::canonicalize(dir.path()).expect("real");
     let models = root.join("models");
     std::fs::create_dir(&models).expect("models");
-    for f in ["ok.gguf", "cpu-backend.gguf"] {
+    for f in [
+        "ok.gguf",
+        "cpu-backend.gguf",
+        "no-backend.gguf",
+        "crash-load.gguf",
+    ] {
         std::fs::write(models.join(f), b"fake").expect("model");
     }
+    // The self-check's folders: the home is the models folder's parent.
+    std::fs::create_dir(root.join("state")).expect("state");
     let args_file = root.join("wrapper-args");
+    let answer = root.join("probe-answer");
+    std::fs::write(&answer, utter_daemon::sandbox::EXPECTED).expect("answer");
+    let probes = root.join("probe-runs");
     let wrapper = root.join("sandbox-exec");
+    // The probe gets the prepared answer (and is counted); a worker runs, or `exit`.
+    let probe = format!(
+        "case \"$*\" in *--sandbox-probe) cat > /dev/null; echo run >> '{}'; cat '{}'; exit 0;; esac\n",
+        probes.display(),
+        answer.display()
+    );
     let body = match exit {
-        Some(code) => format!("#!/bin/sh\nexit {code}\n"),
+        Some(code) => format!("#!/bin/sh\n{probe}exit {code}\n"),
         None => format!(
-            "#!/bin/sh\n[ \"$1\" = -p ] || exit 64\nshift 2\nwhile [ \"$1\" = -D ]; do echo \"$2\" >> '{}'; shift 2; done\nexec \"$@\"\n",
+            "#!/bin/sh\n{probe}[ \"$1\" = -p ] || exit 64\nshift 2\nwhile [ \"$1\" = -D ]; do echo \"$2\" >> '{}'; shift 2; done\nexec \"$@\"\n",
             args_file.display()
         ),
     };
@@ -1170,6 +1190,8 @@ fn sandboxed(exit: Option<u8>) -> (Sandboxed, utter_daemon::sandbox::Setup) {
             _dir: dir,
             models,
             args_file,
+            answer,
+            probes,
         },
         setup,
     )
@@ -1281,4 +1303,89 @@ async fn a_model_reached_through_a_link_is_loaded_by_its_real_path() {
     s.transcribe(plain())
         .await
         .expect("the real path is inside the models folder");
+}
+
+fn probe_runs(home: &Sandboxed) -> usize {
+    std::fs::read_to_string(&home.probes).map_or(0, |s| s.lines().count())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sandbox_is_checked_once_before_the_first_worker_starts() {
+    let (s, _rx, home) = start_sandboxed("ok.gguf", None);
+    assert_eq!(s.snapshot().sandbox_check, SandboxCheck::NotRun);
+    s.transcribe(plain()).await.expect("job");
+    assert_eq!(probe_runs(&home), 1);
+    assert_eq!(s.snapshot().sandbox_check, SandboxCheck::Passed);
+    s.request_unload();
+    s.transcribe(plain()).await.expect("job after an unload");
+    assert_eq!(probe_runs(&home), 1, "not again for the next worker");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leaking_sandbox_never_starts_a_worker_until_the_setting_changes() {
+    let (s, _rx, home) = start_sandboxed("ok.gguf", None);
+    std::fs::write(&home.answer, "canary\tallowed\n").expect("answer");
+    assert!(s.transcribe(plain()).await.is_err());
+    assert_eq!(s.snapshot().state, State::Error(ErrorReason::Sandbox));
+    assert_eq!(s.snapshot().sandbox_check, SandboxCheck::Leaked);
+    assert!(!home.args_file.exists(), "no worker ever started");
+    s.retry_load().await;
+    assert_eq!(
+        s.snapshot().state,
+        State::Error(ErrorReason::Sandbox),
+        "a reload does not clear a leak"
+    );
+    s.change_sandbox(false).await;
+    std::fs::write(&home.answer, utter_daemon::sandbox::EXPECTED).expect("answer");
+    s.change_sandbox(true).await;
+    s.transcribe(plain())
+        .await
+        .expect("checked again, and passed");
+    assert_eq!(probe_runs(&home), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_that_could_not_run_fails_the_job_and_is_tried_again() {
+    let (s, _rx, home) = start_sandboxed("ok.gguf", None);
+    std::fs::write(&home.answer, "").expect("no answer");
+    assert!(s.transcribe(plain()).await.is_err());
+    assert_eq!(s.snapshot().state, State::Ready, "once is not an error");
+    std::fs::write(&home.answer, utter_daemon::sandbox::EXPECTED).expect("answer");
+    s.transcribe(plain()).await.expect("tried again");
+    assert_eq!(probe_runs(&home), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sandboxed_worker_that_dies_before_its_hello_is_a_sandbox_error_at_once() {
+    let (s, _rx, _home) = start_sandboxed("ok.gguf", Some(71));
+    assert!(s.transcribe(plain()).await.is_err());
+    assert_eq!(s.snapshot().state, State::Error(ErrorReason::Sandbox));
+    s.retry_load().await;
+    assert_eq!(
+        s.snapshot().state,
+        State::Ready,
+        "not a leak: a reload tries again"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_backend_inside_the_sandbox_is_the_cpu_error() {
+    let (s, _rx, _home) = start_sandboxed("no-backend.gguf", None);
+    assert!(s.transcribe(plain()).await.is_err());
+    assert_eq!(s.snapshot().state, State::Error(ErrorReason::SandboxCpu));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_crashed_sandboxed_worker_leaves_nothing_in_its_cache() {
+    let (s, _rx, home) = start_sandboxed("crash-load.gguf", None);
+    let cache = home
+        .models
+        .parent()
+        .expect("root")
+        .join("local.utter.worker");
+    std::fs::create_dir_all(&cache).expect("cache");
+    std::fs::write(cache.join("planted"), "x").expect("planted");
+    assert!(s.transcribe(plain()).await.is_err());
+    assert!(cache.is_dir());
+    assert!(!cache.join("planted").exists(), "wiped after the crash");
 }

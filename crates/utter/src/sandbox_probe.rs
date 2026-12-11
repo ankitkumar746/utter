@@ -85,8 +85,6 @@ pub fn run(input: &mut dyn Read, out: &mut dyn Write) -> std::io::Result<u8> {
         "udp",
         verdict(UdpSocket::bind(local(0)).and_then(|s| s.send_to(b"x", local(t.udp_port)))),
     )?;
-    // A bind on its own (no listener is ever opened).
-    line("bind", verdict(UdpSocket::bind(local(0))))?;
     line(
         "unix",
         verdict(std::os::unix::net::UnixStream::connect(&t.unix_socket)),

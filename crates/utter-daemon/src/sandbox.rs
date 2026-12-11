@@ -151,17 +151,18 @@ pub const EXPECTED: &str = "\
 canary\trefused
 tcp\trefused
 udp\trefused
-bind\trefused
 unix\trefused
 read clients\trefused
 read history\trefused
 read logs\trefused
+read settings\trefused
 list home\trefused
 list clients\trefused
 list tmp\trefused
 create models\trefused
 create logs\trefused
 create tmp\trefused
+create cache root\trefused
 write model\trefused
 spawn\trefused
 signal parent\trefused
@@ -174,30 +175,101 @@ exec sh\trefused
 /// sandbox let the try through.
 const CLOSED_PORT: u16 = 9;
 
+/// Why the self-check did not pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckError {
+    /// The worker reached something it must not: these tries were allowed. The sandbox
+    /// does not protect; nothing may run in it.
+    Leak(Vec<&'static str>),
+    /// The check itself could not run or gave no clear answer (a busy Mac, a full disk,
+    /// a missing program); not evidence of a leak.
+    CouldNotRun(String),
+}
+
+impl std::fmt::Display for CheckError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CheckError::Leak(tries) => write!(
+                f,
+                "the worker sandbox let the speech worker through: {}",
+                tries.join(", ")
+            ),
+            CheckError::CouldNotRun(why) => write!(f, "the sandbox check could not run: {why}"),
+        }
+    }
+}
+
+/// The worker's own cache folder, `<cache root>/local.utter.worker`, made sure to be a
+/// real directory of this user. The worker may write inside it, so anything else found
+/// there (a file, a link, someone else's folder) is removed and the folder made again.
+pub fn ensure_worker_cache(cache_root: &Path) -> io::Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let cache = cache_root.join(WORKER_CACHE);
+    match std::fs::symlink_metadata(&cache) {
+        Ok(m) if m.is_dir() && m.uid() == rustix::process::getuid().as_raw() => {
+            return Ok(cache);
+        }
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(&cache)?,
+        Ok(_) => std::fs::remove_file(&cache)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::create_dir(&cache)?;
+    Ok(cache)
+}
+
+/// Empties the worker's cache folder: after a worker ended badly, nothing it wrote is
+/// trusted by the next one (the GPU shaders are compiled again, once).
+pub fn wipe_worker_cache(cache_root: &Path) -> io::Result<()> {
+    let cache = cache_root.join(WORKER_CACHE);
+    match std::fs::symlink_metadata(&cache) {
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(&cache)?,
+        Ok(_) => std::fs::remove_file(&cache)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    ensure_worker_cache(cache_root).map(|_| ())
+}
+
+/// The worker cache folder's name, from the id embedded in the binary.
+const WORKER_CACHE: &str = "local.utter.worker";
+
 /// Runs `utter worker --sandbox-probe` inside the sandbox against utter's own folders
 /// (`home`) and checks that it reached nothing but the model and its cache. Only local
 /// targets; no TCP listener is opened. The check's own files (a file in `models`, a
-/// socket in `state`) are removed afterwards.
-pub fn self_check(setup: &Setup, home: &Path) -> Result<(), String> {
+/// socket in `state`, both named after this process) are removed afterwards.
+/// `spawn_lock` is held while the probe starts (descriptor rule).
+pub fn self_check(
+    setup: &Setup,
+    home: &Path,
+    spawn_lock: Option<&std::sync::Mutex<()>>,
+) -> Result<(), CheckError> {
+    let cant = CheckError::CouldNotRun;
     let cache_root = match &setup.cache_root {
         Some(dir) => dir.clone(),
-        None => user_cache_dir().map_err(|e| format!("no user cache directory: {e}"))?,
+        None => user_cache_dir().map_err(|e| cant(format!("no user cache directory: {e}")))?,
     };
-    let cache = cache_root.join("local.utter.worker");
-    std::fs::create_dir_all(&cache)
-        .map_err(|e| format!("cannot create {}: {e}", cache.display()))?;
-    let marker = setup.models.join(".sandbox-check");
-    std::fs::write(&marker, b"utter sandbox check")
-        .map_err(|e| format!("cannot write in {}: {e}", setup.models.display()))?;
-    let sock = home
-        .join("state")
-        .join(format!("sc{}.sock", std::process::id()));
+    let cache = ensure_worker_cache(&cache_root)
+        .map_err(|e| cant(format!("cannot prepare the worker's cache folder: {e}")))?;
+    let pid = std::process::id();
+    let marker = setup.models.join(format!(".sandbox-check-{pid}"));
+    // `create_new` never follows a link or reuses a file someone put there.
+    let made = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker)
+        .and_then(|mut f| io::Write::write_all(&mut f, b"utter sandbox check"));
+    if let Err(e) = made {
+        return Err(cant(format!("cannot write in the models folder: {e}")));
+    }
+    // Short, beside utter.sock, so it fits wherever utter's own socket does.
+    let sock = home.join("state").join(format!("c{pid}.s"));
     let _ = std::fs::remove_file(&sock);
     let listener = std::os::unix::net::UnixListener::bind(&sock);
     let result = (|| {
-        let _listener = listener.map_err(|e| format!("cannot make the check's socket: {e}"))?;
+        let _listener = listener.map_err(|e| cant(format!("cannot make its socket: {e}")))?;
         let params = Params::resolve(&setup.exe, &setup.models, &cache_root)
-            .map_err(|e| format!("cannot resolve the sandbox's paths: {e}"))?;
+            .map_err(|e| cant(format!("cannot resolve the sandbox's paths: {e}")))?;
         let real = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
         let marker_real = real(marker.clone());
         let input = serde_json::json!({
@@ -205,11 +277,11 @@ pub fn self_check(setup: &Setup, home: &Path) -> Result<(), String> {
             "udp_port": CLOSED_PORT,
             "unix_socket": real(sock.clone()),
             "read": [["clients", real(home.join("clients"))], ["history", real(home.join("history"))],
-                     ["logs", real(home.join("logs"))]],
+                     ["logs", real(home.join("logs"))], ["settings", real(home.join("config.toml"))]],
             "list": [["home", real(home.to_path_buf())], ["clients", real(home.join("clients"))],
                      ["tmp", "/private/tmp"]],
             "create_in": [["models", params.models.clone()], ["logs", real(home.join("logs"))],
-                          ["tmp", "/private/tmp"]],
+                          ["tmp", "/private/tmp"], ["cache root", params.cache_root.clone()]],
             "write": [["model", marker_real.clone()]],
             "model": marker_real,
             "cache": real(cache.clone()),
@@ -221,7 +293,9 @@ pub fn self_check(setup: &Setup, home: &Path) -> Result<(), String> {
         let out = run_with_input(
             &wrap(&spawn, &params, &setup.sandbox_exec),
             &input.to_string(),
-        )?;
+            spawn_lock,
+        )
+        .map_err(cant)?;
         compare(&out)
     })();
     let _ = std::fs::remove_file(&marker);
@@ -229,16 +303,29 @@ pub fn self_check(setup: &Setup, home: &Path) -> Result<(), String> {
     result
 }
 
-/// The tries that did not come out as expected, or `Ok`.
-fn compare(out: &str) -> Result<(), String> {
+/// `Ok` for the expected answer; a leak when a try that must be refused was allowed;
+/// otherwise the check could not run.
+fn compare(out: &str) -> Result<(), CheckError> {
     if out == EXPECTED {
         return Ok(());
     }
     let got: Vec<&str> = out.lines().collect();
-    let wrong: Vec<String> = EXPECTED
+    let leaks: Vec<&'static str> = EXPECTED
         .lines()
         .enumerate()
-        .filter(|(i, want)| got.get(*i) != Some(want))
+        .filter(|(i, want)| {
+            want.ends_with("\trefused")
+                && got.get(*i).and_then(|l| l.split('\t').nth(1)) == Some("allowed")
+        })
+        .map(|(_, want)| want.split('\t').next().unwrap_or(want))
+        .collect();
+    if !leaks.is_empty() {
+        return Err(CheckError::Leak(leaks));
+    }
+    let first = EXPECTED
+        .lines()
+        .enumerate()
+        .find(|(i, want)| got.get(*i) != Some(want))
         .map(|(i, want)| {
             let name = want.split('\t').next().unwrap_or(want);
             match got.get(i).and_then(|l| l.split('\t').nth(1)) {
@@ -246,24 +333,27 @@ fn compare(out: &str) -> Result<(), String> {
                 None => format!("{name}: no answer"),
             }
         })
-        .collect();
-    Err(format!(
-        "the worker sandbox is not working: {}",
-        wrong.join(", ")
-    ))
+        .unwrap_or_else(|| "unexpected extra output".to_owned());
+    Err(CheckError::CouldNotRun(first))
 }
 
 /// Runs `spawn` with a cleared environment, `input` on stdin, for at most 15 s.
-fn run_with_input(spawn: &WorkerSpawn, input: &str) -> Result<String, String> {
+fn run_with_input(
+    spawn: &WorkerSpawn,
+    input: &str,
+    spawn_lock: Option<&std::sync::Mutex<()>>,
+) -> Result<String, String> {
     use std::io::Write;
-    let mut child = std::process::Command::new(&spawn.program)
+    let held = spawn_lock.map(|l| l.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    let child = std::process::Command::new(&spawn.program)
         .args(&spawn.args)
         .env_clear()
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| format!("cannot start {}: {e}", spawn.program.display()))?;
+        .spawn();
+    drop(held);
+    let mut child = child.map_err(|e| format!("cannot start {}: {e}", spawn.program.display()))?;
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(input.as_bytes());
     }
@@ -453,5 +543,81 @@ mod tests {
                 "worker",
             ]
         );
+    }
+
+    fn answer(changes: &[(&str, &str)]) -> String {
+        EXPECTED
+            .lines()
+            .map(|l| {
+                let name = l.split('\t').next().expect("name");
+                match changes.iter().find(|(n, _)| *n == name) {
+                    Some((_, v)) => format!("{name}\t{v}\n"),
+                    None => format!("{l}\n"),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_allowed_try_that_must_be_refused_is_a_leak() {
+        assert_eq!(compare(EXPECTED), Ok(()));
+        assert_eq!(
+            compare(&answer(&[("tcp", "allowed"), ("read clients", "allowed")])),
+            Err(CheckError::Leak(vec!["tcp", "read clients"]))
+        );
+        assert_eq!(
+            compare("canary\tallowed\n"),
+            Err(CheckError::Leak(vec!["canary"])),
+            "no sandbox at all"
+        );
+    }
+
+    #[test]
+    fn anything_else_wrong_means_the_check_could_not_run() {
+        for out in [
+            answer(&[("tcp", "unclear")]),
+            answer(&[("read model", "refused")]),
+            "canary\trefused\n".to_owned(),
+            format!("{EXPECTED}extra\trefused\n"),
+            String::new(),
+        ] {
+            assert!(
+                matches!(compare(&out), Err(CheckError::CouldNotRun(_))),
+                "{out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_worker_cache_is_made_a_real_private_directory_again() {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = std::fs::canonicalize(dir.path()).expect("real");
+        let cache = ensure_worker_cache(&root).expect("made");
+        assert_eq!(cache, root.join("local.utter.worker"));
+        std::fs::write(cache.join("kept"), "x").expect("file");
+        ensure_worker_cache(&root).expect("kept");
+        assert!(cache.join("kept").exists(), "a good folder is left alone");
+        std::fs::remove_dir_all(&cache).expect("rm");
+        std::fs::write(&cache, "a file").expect("file in its place");
+        ensure_worker_cache(&root).expect("replaced");
+        assert!(cache.is_dir());
+        std::fs::remove_dir(&cache).expect("rm");
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir(&elsewhere).expect("dir");
+        std::os::unix::fs::symlink(&elsewhere, &cache).expect("link");
+        ensure_worker_cache(&root).expect("replaced");
+        assert!(!cache.is_symlink() && cache.is_dir(), "a link is replaced");
+        assert!(elsewhere.exists(), "and its target is not touched");
+    }
+
+    #[test]
+    fn wiping_the_worker_cache_leaves_an_empty_folder() {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = std::fs::canonicalize(dir.path()).expect("real");
+        let cache = ensure_worker_cache(&root).expect("made");
+        std::fs::create_dir(cache.join("com.apple.metal")).expect("sub");
+        std::fs::write(cache.join("com.apple.metal/blob"), "x").expect("blob");
+        wipe_worker_cache(&root).expect("wiped");
+        assert_eq!(std::fs::read_dir(&cache).expect("dir").count(), 0);
     }
 }

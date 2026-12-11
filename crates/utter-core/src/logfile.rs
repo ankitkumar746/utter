@@ -138,10 +138,12 @@ pub enum LogEvent {
         /// The system's error kind, as a fixed name from code.
         kind: &'static str,
     },
-    /// The worker sandbox's self-check ran at start: `passed` or `failed`.
+    /// The worker sandbox's self-check ran: `passed`, `leaked` or `could_not_run`.
     SandboxChecked {
-        /// `passed` or `failed`.
+        /// The result.
         result: &'static str,
+        /// The first try that leaked (a fixed name from code), if any.
+        first: Option<&'static str>,
     },
     /// Entries that were not utter's own dictations were deleted at start.
     HistoryCleared {
@@ -293,7 +295,10 @@ impl LogEvent {
             }
             LogEvent::HistorySkipped { id } => vec![("id", Value::Str(id.as_str()))],
             LogEvent::HistoryCleared { count } => vec![("count", Value::Num(*count as u64))],
-            LogEvent::SandboxChecked { result } => vec![("result", Value::Str(result))],
+            LogEvent::SandboxChecked { result, first } => vec![
+                ("result", Value::Str(result)),
+                ("first", first.map_or(Value::Null, Value::Str)),
+            ],
             LogEvent::ClientsLoaded { count, skipped } => vec![
                 ("count", Value::Num(*count as u64)),
                 ("skipped", Value::Num(*skipped as u64)),
@@ -611,7 +616,10 @@ mod tests {
             LogEvent::ClientsUnreadable,
             LogEvent::JobStopRequested,
             LogEvent::HistoryCleared { count: 3 },
-            LogEvent::SandboxChecked { result: "passed" },
+            LogEvent::SandboxChecked {
+                result: "leaked",
+                first: Some("tcp"),
+            },
         ]
     }
 

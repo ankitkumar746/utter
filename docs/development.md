@@ -68,7 +68,10 @@ cache, since inside the sandbox it cannot read utter.app's own Info.plist.
 
 - `utter worker --sandbox-probe` (hidden) tries what the worker must never do and prints
   `refused`/`allowed` per try; `sandbox::self_check` runs it through the real profile
-  (used by `utter doctor`, every daemon start, and `tests/sandbox_probe.rs`).
+  (used by `utter doctor`, by the supervisor before the first sandboxed worker and after
+  the sandbox is turned back on, and by `tests/sandbox_probe.rs`). A try allowed that
+  must be refused is a leak (latched until the setting changes); anything else means the
+  check could not run and counts like a crash.
 - Not by the probe, checked once by hand (blueprints research 2026-12-11): event taps,
   posting key events and opening input devices are refused.
 - To see what the sandbox refuses while debugging:

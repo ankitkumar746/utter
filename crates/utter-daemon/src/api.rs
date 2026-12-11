@@ -284,6 +284,10 @@ fn status(app: &App, req: &Request<Incoming>) -> Resp {
         "build": utter_core::BUILD_ID,
         "model": model,
         "busy": health["busy"],
+        "sandbox": {
+            "on": snap.sandbox_on,
+            "check": snap.sandbox_check.as_str(),
+        },
         "memory": {
             "daemon_mb": daemon.map(|f| mb(f.now)),
             "daemon_peak_mb": daemon.map(|f| mb(f.peak)),

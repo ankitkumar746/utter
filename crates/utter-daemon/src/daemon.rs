@@ -409,26 +409,6 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
             home.history_dir(),
         ));
     }
-    if let Some(setup) = opts.sandbox.clone() {
-        // Once per start, off the health path: a sandbox that lets the worker reach what
-        // it must not is never trusted.
-        let (root, supervisor, logger) = (
-            home.root().to_path_buf(),
-            app.supervisor.clone(),
-            app.logger.clone(),
-        );
-        tokio::spawn(async move {
-            let checked = blocking(move || crate::sandbox::self_check(&setup, &root)).await;
-            let (level, result) = match checked {
-                Ok(()) => (LogLevel::Info, "passed"),
-                Err(_) => (LogLevel::Warn, "failed"),
-            };
-            logger.log(level, LogEvent::SandboxChecked { result });
-            if result == "failed" {
-                supervisor.sandbox_check_failed();
-            }
-        });
-    }
     let (stop_tx, stop_rx) = watch::channel(false);
     tokio::spawn(crate::server::serve(
         listener,
@@ -826,6 +806,14 @@ impl Daemon {
         }
         self.app.pools.set_arriving(c.max_connections as usize);
         self.app.supervisor.set_sandbox(c.worker_sandbox);
+        if previous
+            .as_ref()
+            .is_some_and(|p| p.worker_sandbox != c.worker_sandbox)
+            && c.idle_unload_minutes == 0
+        {
+            // The worker was stopped for the change; load the model again now.
+            self.warm_pending = true;
+        }
         self.app.supervisor.set_idle_unload(
             (c.idle_unload_minutes > 0).then(|| self.opts.idle_minute * c.idle_unload_minutes),
         );
@@ -1225,6 +1213,14 @@ async fn pump_events(
                 },
             ),
             Event::LeftError => (LogLevel::Info, LogEvent::LeftError),
+            Event::SandboxChecked { result, first } => (
+                if result == "passed" {
+                    LogLevel::Info
+                } else {
+                    LogLevel::Warn
+                },
+                LogEvent::SandboxChecked { result, first },
+            ),
             Event::SpawnFailed { kind } => (
                 LogLevel::Error,
                 LogEvent::SpawnFailed {

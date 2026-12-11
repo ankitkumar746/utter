@@ -221,6 +221,13 @@ fn write_details(
         }
         None => writeln!(w, "  model      none chosen")?,
     }
+    if s["sandbox"]["on"].as_bool() == Some(false) {
+        writeln!(
+            w,
+            "  sandbox: OFF  the speech worker can reach the network and your files \
+             (utter config set worker_sandbox true)"
+        )?;
+    }
     writeln!(
         w,
         "  busy       {}",
@@ -660,6 +667,24 @@ mod tests {
                 out.contains(&format!("loaded (unloads in 4 min), {shown}")),
                 "{out}"
             );
+        }
+    }
+
+    #[test]
+    fn status_warns_when_the_worker_is_not_sandboxed() {
+        for (sandbox, warned) in [
+            (json!({"on": false, "check": "not_run"}), true),
+            (json!({"on": true, "check": "passed"}), false),
+            (json!(null), false),
+        ] {
+            let mut body = status_body(utter_core::BUILD_ID);
+            body["sandbox"] = sandbox.clone();
+            let f = fake_utter(move |_| json_reply(200, &body));
+            let home = UtterHome::at(f.socket.parent().expect("dir"));
+            let c = Client::with_token(f.socket.clone(), Some("t".into()));
+            let (out, _, r) = run(|io| status(&home, &c, &[], io, false, &View::default()));
+            r.expect("status");
+            assert_eq!(out.contains("sandbox: OFF"), warned, "{sandbox}: {out}");
         }
     }
 

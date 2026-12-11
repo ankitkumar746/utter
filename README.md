@@ -213,10 +213,12 @@ and clicking one opens an empty Script Editor window: close it and run `utter st
   sandbox. It can read only the model files, write only its own GPU cache
   (`<user cache>/local.utter.worker`), and is refused the network, your files (tokens,
   kept recordings, settings), the microphone, the keyboard, the clipboard and starting
-  other programs. `utter doctor` checks this every time, and utter checks it at every
-  start. If a macOS update ever breaks the sandbox, utter stops transcribing and says so;
-  `utter config set worker_sandbox false` keeps you working until an update of utter, at
-  the cost of that protection (`utter doctor` reports it as a problem while it is off).
+  other programs. `utter doctor` checks this every time, and utter checks it before it
+  first starts the worker. If a macOS update ever breaks the sandbox, utter stops
+  transcribing and says so; `utter doctor` explains, and only when the check could not
+  run does it offer `utter config set worker_sandbox false`, at the cost of that
+  protection (`utter status` and `utter doctor` show it while it is off). After a worker
+  crash its cache folder is emptied, so nothing it wrote is reused.
 
 App authors: `docs/integration.md` has the details.
 

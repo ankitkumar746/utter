@@ -14,7 +14,7 @@ use std::future::Future;
 use std::io;
 use std::ops::Range;
 use std::os::unix::process::ExitStatusExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,7 +31,8 @@ use utter_core::proto::{
 };
 use utter_core::types::{EngineInfo, ErrorCode, JobOptions, ModelId, Transcript};
 
-use crate::health::{ErrorReason, HealthSnapshot, State};
+use crate::health::{ErrorReason, HealthSnapshot, SandboxCheck, State};
+use crate::sandbox::CheckError;
 
 /// How to start a worker process.
 #[derive(Debug, Clone)]
@@ -259,6 +260,13 @@ pub enum Event {
         /// What the system said, as a kind.
         kind: io::ErrorKind,
     },
+    /// The sandbox self-check ran: `passed`, `leaked` or `could_not_run`.
+    SandboxChecked {
+        /// The result.
+        result: &'static str,
+        /// The first try that leaked, if any.
+        first: Option<&'static str>,
+    },
 }
 
 /// Runs jobs in a worker process. Create it inside a tokio runtime.
@@ -300,7 +308,6 @@ enum Request {
     SetIdle(Option<Duration>),
     SetModel(Option<LoadSpec>, Option<oneshot::Sender<()>>),
     SetSandbox(bool, oneshot::Sender<()>),
-    SandboxCheckFailed,
     Reset(oneshot::Sender<()>),
     RetryLoad(oneshot::Sender<()>),
     SelfTest {
@@ -328,6 +335,8 @@ impl Supervisor {
             info: None,
             unload_at: None,
             warming: false,
+            sandbox_on: cfg.sandbox.is_some(),
+            sandbox_check: SandboxCheck::NotRun,
         }));
         let warm_wait = cfg.load_limit + Duration::from_secs(5);
         let sandbox_on = cfg.sandbox.is_some();
@@ -335,6 +344,7 @@ impl Supervisor {
             sandbox: cfg.sandbox,
             sandbox_on,
             loaded_in_sandbox: false,
+            sandbox_check: SandboxCheck::NotRun,
             spawn: cfg.spawn,
             model: cfg.model,
             load_limit: cfg.load_limit,
@@ -452,12 +462,6 @@ impl Supervisor {
     pub fn set_sandbox(&self, on: bool) {
         let (ack, _) = oneshot::channel();
         let _ = self.requests.send(Request::SetSandbox(on, ack));
-    }
-
-    /// The sandbox's self-check failed: while the sandbox is on, no worker is started
-    /// (state `error`, [`ErrorReason::Sandbox`]) until the setting changes.
-    pub fn sandbox_check_failed(&self) {
-        let _ = self.requests.send(Request::SandboxCheckFailed);
     }
 
     /// Like [`Supervisor::set_sandbox`], returning once the change has taken effect.
@@ -631,6 +635,8 @@ struct Owner {
     /// A model has loaded inside the sandbox since it was turned on: later crashes are
     /// the worker's, not the sandbox's.
     loaded_in_sandbox: bool,
+    /// The self-check's result; a leak stays until the setting changes.
+    sandbox_check: SandboxCheck,
     spawn: WorkerSpawn,
     model: Option<LoadSpec>,
     load_limit: Duration,
@@ -819,18 +825,14 @@ impl Owner {
             }
             Request::Unload => self.stop_worker().await,
             Request::SetIdle(after) => self.idle_after = after,
-            Request::SandboxCheckFailed => {
-                if self.sandbox_on {
-                    self.stop_worker().await;
-                    self.enter_error(ErrorReason::Sandbox);
-                }
-            }
             Request::SetSandbox(on, ack) => {
                 let on = on && self.sandbox.is_some();
                 if on != self.sandbox_on {
                     self.stop_worker().await;
                     self.sandbox_on = on;
                     self.loaded_in_sandbox = false;
+                    // Turned back on: checked again before a worker starts in it.
+                    self.sandbox_check = SandboxCheck::NotRun;
                     self.crashes.clear();
                     self.looped_once = false;
                     if matches!(
@@ -888,10 +890,19 @@ impl Owner {
                 let _ = ack.send(());
             }
             Request::RetryLoad(ack) => {
-                if matches!(
+                let sandbox = matches!(
                     self.error,
-                    Some(ErrorReason::ModelLoadFailed | ErrorReason::SelfTestFailed)
-                ) {
+                    Some(ErrorReason::Sandbox | ErrorReason::SandboxCpu)
+                ) && self.sandbox_check != SandboxCheck::Leaked;
+                if sandbox {
+                    self.crashes.clear();
+                }
+                if sandbox
+                    || matches!(
+                        self.error,
+                        Some(ErrorReason::ModelLoadFailed | ErrorReason::SelfTestFailed)
+                    )
+                {
                     self.leave_error();
                 }
                 let _ = ack.send(());
@@ -1203,7 +1214,14 @@ impl Owner {
                 Err(JobError::Failed(FailCause::LoadTimeout))
             }
             LoadStep::Died => {
+                let greeted = self.worker.as_ref().is_some_and(|w| w.greeted);
                 self.reap_worker(ExitCause::Crashed).await;
+                if sandboxed && !greeted {
+                    // Ended before it said hello: sandbox-exec could not apply the profile
+                    // or start the worker. Not a crash of the model.
+                    self.wipe_cache();
+                    return Err(self.sandbox_failed());
+                }
                 self.count_crash();
                 Err(JobError::Failed(FailCause::LoadCrashed))
             }
@@ -1451,8 +1469,13 @@ impl Owner {
         }
     }
 
-    /// Finds the per-user cache directory once (a short `getconf` run).
+    /// Before a sandboxed worker starts: finds the per-user cache directory (once), makes
+    /// sure the worker's cache folder is a real folder of this user, and runs the
+    /// self-check unless it has passed. Off the health path (a blocking task).
     async fn prepare_sandbox(&mut self) -> Result<(), JobError> {
+        if self.sandbox_check == SandboxCheck::Leaked {
+            return Err(self.sandbox_failed());
+        }
         let Some(setup) = self.sandbox.as_mut() else {
             return Ok(());
         };
@@ -1462,7 +1485,67 @@ impl Owner {
                 _ => return Err(self.sandbox_failed()),
             }
         }
-        Ok(())
+        let setup = setup.clone();
+        if !setup.sandbox_exec.exists() {
+            // Not a passing hiccup: macOS has no sandbox-exec.
+            return Err(self.sandbox_failed());
+        }
+        if self.sandbox_check == SandboxCheck::Passed {
+            let root = setup.cache_root.clone().unwrap_or_default();
+            return match crate::sandbox::ensure_worker_cache(&root) {
+                Ok(_) => Ok(()),
+                Err(_) => Err(self.sandbox_failed()),
+            };
+        }
+        let home = setup
+            .models
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let lock = self.spawn_lock.clone();
+        let checked = tokio::task::spawn_blocking(move || {
+            crate::sandbox::self_check(&setup, &home, lock.as_deref())
+        })
+        .await
+        .unwrap_or_else(|_| Err(CheckError::CouldNotRun("the check stopped".into())));
+        match checked {
+            Ok(()) => {
+                self.sandbox_check = SandboxCheck::Passed;
+                self.event(Event::SandboxChecked {
+                    result: "passed",
+                    first: None,
+                });
+                Ok(())
+            }
+            Err(CheckError::Leak(tries)) => {
+                self.sandbox_check = SandboxCheck::Leaked;
+                self.event(Event::SandboxChecked {
+                    result: "leaked",
+                    first: tries.first().copied(),
+                });
+                Err(self.sandbox_failed())
+            }
+            Err(CheckError::CouldNotRun(_)) => {
+                self.event(Event::SandboxChecked {
+                    result: "could_not_run",
+                    first: None,
+                });
+                // Counted like a crash: three in a row are the sandbox error.
+                self.count_crash();
+                self.publish();
+                Err(JobError::Failed(FailCause::LoadCrashed))
+            }
+        }
+    }
+
+    /// Empties the worker's cache folder after a sandboxed worker ended badly.
+    fn wipe_cache(&self) {
+        if !self.sandbox_on {
+            return;
+        }
+        if let Some(root) = self.sandbox.as_ref().and_then(|s| s.cache_root.as_ref()) {
+            let _ = crate::sandbox::wipe_worker_cache(root);
+        }
     }
 
     /// The load spec with real paths, which must be inside the models folder (the only
@@ -1489,6 +1572,7 @@ impl Owner {
     }
 
     fn count_crash(&mut self) {
+        self.wipe_cache();
         let now = Instant::now();
         self.crashes.push_back(now);
         // After one crash loop, crashes count until a job succeeds, with no window.
@@ -1560,6 +1644,8 @@ impl Owner {
             info: self.info.clone(),
             unload_at: self.idle_deadline().map(Instant::into_std),
             warming: self.warming,
+            sandbox_on: self.sandbox_on,
+            sandbox_check: self.sandbox_check,
         }));
         if let Some(changed) = &self.changed {
             changed.notify_one();

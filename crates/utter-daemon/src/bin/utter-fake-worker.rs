@@ -76,11 +76,13 @@ impl Engine for FakeEngine {
             languages: vec!["en".into()],
             supports_hints: true,
             supports_streaming: false,
-            backend: Some(if name.contains("cpu-backend") {
-                utter_core::types::Backend::Cpu
+            backend: if name.contains("no-backend") {
+                None
+            } else if name.contains("cpu-backend") {
+                Some(utter_core::types::Backend::Cpu)
             } else {
-                utter_core::types::Backend::Gpu
-            }),
+                Some(utter_core::types::Backend::Gpu)
+            },
         })
     }
 

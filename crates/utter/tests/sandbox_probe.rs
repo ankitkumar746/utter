@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use utter_daemon::sandbox::{SANDBOX_EXEC, Setup, self_check};
+use utter_daemon::sandbox::{CheckError, SANDBOX_EXEC, Setup, self_check};
 
 struct Home {
     _dir: tempfile::TempDir,
@@ -20,6 +20,7 @@ fn home() -> Home {
         std::fs::create_dir_all(home.join(sub)).expect("folders");
     }
     std::fs::write(home.join("clients/cli.token"), "x").expect("token");
+    std::fs::write(home.join("config.toml"), "").expect("settings");
     let cache = root.join("cache");
     std::fs::create_dir(&cache).expect("cache");
     Home {
@@ -45,7 +46,7 @@ fn inside_the_sandbox_the_worker_reaches_nothing_but_its_model_and_cache() {
         "sandbox-exec is missing: this test must not be skipped"
     );
     let h = home();
-    self_check(&setup(&h, Path::new(SANDBOX_EXEC)), &h.home).expect("every try refused");
+    self_check(&setup(&h, Path::new(SANDBOX_EXEC)), &h.home, None).expect("every try refused");
     let left: Vec<_> = std::fs::read_dir(h.home.join("models"))
         .expect("models")
         .collect();
@@ -68,8 +69,25 @@ fn without_a_real_sandbox_the_check_fails_and_the_probe_tries_nothing() {
     )
     .expect("fake");
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    let err = self_check(&setup(&h, &fake), &h.home).expect_err("not sandboxed");
-    assert!(err.contains("canary"), "{err}");
-    let token = std::fs::read_to_string(h.home.join("clients/cli.token")).expect("token");
-    assert_eq!(token, "x", "untouched");
+    assert_eq!(
+        self_check(&setup(&h, &fake), &h.home, None),
+        Err(CheckError::Leak(vec!["canary"])),
+        "the probe stops at the canary: no other try is made"
+    );
+}
+
+#[test]
+fn the_check_passes_from_inside_an_app_bundle_too() {
+    let h = home();
+    let macos = h
+        .cache
+        .parent()
+        .expect("root")
+        .join("Test.app/Contents/MacOS");
+    std::fs::create_dir_all(&macos).expect("bundle");
+    let exe = macos.join("utter");
+    std::fs::copy(env!("CARGO_BIN_EXE_utter"), &exe).expect("copy");
+    let mut s = setup(&h, Path::new(SANDBOX_EXEC));
+    s.exe = exe;
+    self_check(&s, &h.home, None).expect("every try refused in the app layout");
 }
