@@ -16,9 +16,10 @@ fmt-check:
 fmt:
     cargo fmt --all
 
-# Lints, with warnings treated as errors.
+# Lints, with warnings treated as errors; scripts are syntax-checked.
 lint:
     cargo clippy --workspace --all-targets -- -D warnings
+    for f in scripts/*.sh; do bash -n "$f" || exit 1; done
 
 # Unit and integration tests (no real model needed).
 test:
@@ -61,6 +62,11 @@ model-memory-free:
 # build settings from the shell are cleared, so the installed program is the tested one.
 install:
     env -u TRANSCRIBE_DIR -u CMAKE_ARGS -u TRANSCRIBE_CMAKE_ARGS cargo install --path crates/utter --locked
+
+# One-time: create utter's code-signing identity in its own keychain (asks for a new
+# password). See docs/development.md.
+signing-setup:
+    scripts/signing-setup.sh
 
 # Dependency licences, security advisories and sources.
 deny:

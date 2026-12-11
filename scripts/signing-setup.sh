@@ -1,0 +1,99 @@
+#!/bin/bash
+# One-time setup of utter's code-signing identity in its own keychain.
+#
+# Creates ~/Library/Keychains/utter-signing.keychain-db with its own password, puts a new
+# self-signed code-signing certificate "utter-dev" (RSA 2048, 10 years) in it, usable by
+# codesign only, and locks it. The keychain is NOT added to your keychain search list, so
+# other apps do not see it; utter's install passes its path to codesign. Then, after
+# asking, it deletes the old "utter-dev" from the login keychain.
+#
+# Run it in a terminal (it asks for a password; the password never leaves this script).
+# UTTER_SIGN_IDENTITY and UTTER_SIGN_KEYCHAIN change the name and the keychain file.
+set -euo pipefail
+umask 077
+
+NAME="${UTTER_SIGN_IDENTITY:-utter-dev}"
+KC="${UTTER_SIGN_KEYCHAIN:-$HOME/Library/Keychains/utter-signing.keychain-db}"
+LOGIN="$HOME/Library/Keychains/login.keychain-db"
+SSL=/usr/bin/openssl
+SECURITY=/usr/bin/security
+
+if [[ ! -t 0 ]]; then
+    echo "Run this in a terminal: it asks you to choose a password." >&2
+    exit 1
+fi
+
+ask() { local a; read -r -p "$1 [y/N] " a; [[ "$a" == y || "$a" == Y ]]; }
+
+if [[ -e "$KC" ]]; then
+    echo "$KC already exists; nothing done." >&2
+    echo "To start over: security delete-keychain \"$KC\"" >&2
+    exit 1
+fi
+
+echo "This will:"
+echo "  1. create $KC with a password you choose"
+echo "  2. create a new self-signed code-signing certificate \"$NAME\" in it (codesign only)"
+echo "  3. lock it (it also locks itself after 5 minutes and on sleep)"
+echo "  4. then ask before deleting the old \"$NAME\" from your login keychain"
+ask "Continue?" || { echo "Nothing done."; exit 0; }
+
+read -r -s -p "Choose a password for the new keychain: " PW; echo
+read -r -s -p "Type it again: " PW2; echo
+[[ "$PW" == "$PW2" ]] || { echo "The two passwords differ; nothing done." >&2; exit 1; }
+[[ ${#PW} -ge 8 ]] || { echo "Use at least 8 characters; nothing done." >&2; exit 1; }
+unset PW2
+
+TMP=$(mktemp -d)
+# On any failure: delete the temporary key files and lock the new keychain if it exists.
+trap 'rm -rf "$TMP"; [[ -e "$KC" ]] && "$SECURITY" lock-keychain "$KC" 2>/dev/null; true' EXIT INT TERM HUP
+cat > "$TMP/cfg" <<CFG
+[req]
+distinguished_name=dn
+x509_extensions=ext
+prompt=no
+[dn]
+CN=$NAME
+[ext]
+basicConstraints=critical,CA:false
+keyUsage=critical,digitalSignature
+extendedKeyUsage=critical,codeSigning
+subjectKeyIdentifier=hash
+CFG
+"$SSL" req -x509 -newkey rsa:2048 -nodes -days 3650 -config "$TMP/cfg" \
+    -keyout "$TMP/key.pem" -out "$TMP/cert.pem" 2>/dev/null
+P12PW=$("$SSL" rand -hex 16)
+"$SSL" pkcs12 -export -inkey "$TMP/key.pem" -in "$TMP/cert.pem" -name "$NAME" \
+    -out "$TMP/id.p12" -passout "pass:$P12PW"
+
+# Keep the keychain out of the search list: create it, then restore the list.
+SEARCH=()
+while IFS= read -r k; do SEARCH+=("$k"); done < <("$SECURITY" list-keychains -d user | sed -e 's/^ *"//' -e 's/"$//')
+"$SECURITY" create-keychain -p "$PW" "$KC"
+if ((${#SEARCH[@]})); then "$SECURITY" list-keychains -d user -s "${SEARCH[@]}"; else "$SECURITY" list-keychains -d user -s; fi
+"$SECURITY" set-keychain-settings -l -u -t 300 "$KC"
+"$SECURITY" import "$TMP/id.p12" -k "$KC" -P "$P12PW" -T /usr/bin/codesign >/dev/null
+"$SECURITY" set-key-partition-list -S apple-tool:,apple: -k "$PW" "$KC" >/dev/null
+"$SECURITY" lock-keychain "$KC"
+unset PW P12PW
+
+echo
+echo "New identity:"
+"$SECURITY" find-identity -p codesigning "$KC" | grep "\"$NAME\""
+echo "(\"NOT_TRUSTED\" is expected for a self-signed certificate; codesign still uses it.)"
+
+echo
+OLD=$("$SECURITY" find-identity -p codesigning "$LOGIN" | grep "\"$NAME\"" || true)
+if [[ -n "$OLD" ]]; then
+    echo "Old identity in the login keychain:"
+    echo "$OLD"
+    if ask "Delete it from the login keychain?"; then
+        "$SECURITY" delete-identity -c "$NAME" "$LOGIN"
+        echo "Deleted."
+    else
+        echo "Kept. Delete it later with: security delete-identity -c $NAME \"$LOGIN\""
+    fi
+else
+    echo "No old \"$NAME\" in the login keychain."
+fi
+echo "Done."
