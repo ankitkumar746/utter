@@ -5,8 +5,9 @@ Local speech-to-text for the Mac, with a small local API for other apps.
 utter runs a speech model on your own Mac. Nothing is sent to a cloud service. Other apps
 on the same Mac talk to it over a private socket that only your user account can reach.
 
-**Status: first stage done.** utter works from the command line and as a login service
-with a local API; the apps that use it (dictation, a menu bar app) come later.
+**Status: second stage under way.** utter works from the command line, as a login
+service with a local API, and shows its state in the menu bar. Push-to-talk dictation
+comes next.
 
 ## Requirements
 
@@ -57,6 +58,22 @@ shows a one-time "Background Activity" notice for utter: that is the login servi
 terminal, and without one tells you to run `utter models download <model>`.
 
 To update: `git pull`, then `just install` (it restarts utter if it is running).
+
+### The menu bar icon
+
+While utter runs, its icon sits in the menu bar. Click it for:
+
+- a status line: `utter: ready`, `utter: loading model…`, `utter: busy with another app`,
+  `utter: starting…`, `utter: stopping…`, or `utter: error — …` with a short reason
+  (`utter status` and `utter doctor` give the details);
+- **Copy last transcript**: copies your last dictation (greyed out until there is one);
+- **Quit utter**: stops utter, the same as `utter stop`. It starts again at your next
+  login (if login start is on), with `utter start`, or by opening utter.app.
+
+There is only ever one utter. Opening utter.app from Finder, or typing `utter daemon`,
+does what `utter start` does. Only `utter daemon --no-ui` (for debugging) runs inside the
+terminal, without the icon, and only when no other utter is running. The icon never
+appears over SSH, or for a development home (`UTTER_HOME`).
 
 To remove utter: `just uninstall`. It removes the login service, the permissions macOS
 gave utter, the app, the `utter` link and `~/.utter` (models, tokens, settings and kept
