@@ -111,8 +111,47 @@ fn checked_cache_dir(output: &str) -> io::Result<PathBuf> {
     Ok(real)
 }
 
+/// What the supervisor needs to start the worker sandboxed.
+#[derive(Debug, Clone)]
+pub struct Setup {
+    /// The utter binary run inside the sandbox.
+    pub exe: PathBuf,
+    /// utter's models directory.
+    pub models: PathBuf,
+    /// The per-user cache directory; `None` asks `getconf` (once).
+    pub cache_root: Option<PathBuf>,
+    /// The tool that applies the profile: [`SANDBOX_EXEC`]; tests use a stand-in.
+    pub sandbox_exec: PathBuf,
+}
+
+impl Setup {
+    /// The setup for the installed utter: `exe` inside the real `sandbox-exec`.
+    pub fn new(exe: PathBuf, models: PathBuf) -> Setup {
+        Setup {
+            exe,
+            models,
+            cache_root: None,
+            sandbox_exec: SANDBOX_EXEC.into(),
+        }
+    }
+}
+
+/// `path` resolved, when it is inside `models` (resolved). A path that cannot be
+/// resolved is returned as it is: loading it fails the usual way.
+pub fn model_path_inside(path: &Path, models: &Path) -> Result<PathBuf, ()> {
+    let Ok(real) = std::fs::canonicalize(path) else {
+        return Ok(path.to_path_buf());
+    };
+    let models = std::fs::canonicalize(models).map_err(drop)?;
+    if real.starts_with(&models) {
+        Ok(real)
+    } else {
+        Err(())
+    }
+}
+
 /// The worker started inside the sandbox: `sandbox-exec -p <profile> -D ... <exe> <args>`.
-pub fn wrap(spawn: &WorkerSpawn, p: &Params) -> WorkerSpawn {
+pub fn wrap(spawn: &WorkerSpawn, p: &Params, sandbox_exec: &Path) -> WorkerSpawn {
     let define = |name: &str, path: &Path| {
         let mut d = OsString::from(format!("{name}="));
         d.push(path);
@@ -133,7 +172,7 @@ pub fn wrap(spawn: &WorkerSpawn, p: &Params) -> WorkerSpawn {
     args.push(p.exe.clone().into_os_string());
     args.extend(spawn.args.iter().cloned());
     WorkerSpawn {
-        program: SANDBOX_EXEC.into(),
+        program: sandbox_exec.to_path_buf(),
         args,
     }
 }
@@ -246,7 +285,7 @@ mod tests {
             program: "/somewhere/utter".into(),
             args: vec!["worker".into()],
         };
-        let w = wrap(&spawn, &p);
+        let w = wrap(&spawn, &p, Path::new(SANDBOX_EXEC));
         assert_eq!(w.program, PathBuf::from(SANDBOX_EXEC));
         let args: Vec<String> = w
             .args

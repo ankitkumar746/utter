@@ -25,6 +25,10 @@ pub enum ErrorReason {
     MemoryLimit,
     /// The model gave wrong or empty text for utter's built-in clips.
     SelfTestFailed,
+    /// The worker could not start inside its sandbox (`worker_sandbox`).
+    Sandbox,
+    /// Inside its sandbox the model would run on the CPU, not the GPU.
+    SandboxCpu,
 }
 
 impl ErrorReason {
@@ -48,6 +52,12 @@ impl ErrorReason {
                 "the speech worker went over its memory limit; utter will try again in a minute"
             }
             ErrorReason::SelfTestFailed => "the model failed its self-test; run `utter doctor`",
+            ErrorReason::Sandbox => {
+                "the speech worker could not start in its sandbox; run `utter doctor` (to run without the sandbox for now: `utter config set worker_sandbox false`)"
+            }
+            ErrorReason::SandboxCpu => {
+                "inside its sandbox the model would run on the CPU, not the GPU; run `utter doctor` (to run without the sandbox for now: `utter config set worker_sandbox false`)"
+            }
         }
     }
 }

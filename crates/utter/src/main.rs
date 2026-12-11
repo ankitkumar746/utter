@@ -723,6 +723,7 @@ fn run_daemon_here(launchd: bool, menu: bool) -> ExitCode {
             }
             !crashed
         };
+    let (sandbox_exe, sandbox_models) = (program.clone(), home.models_dir());
     let mut opts = DaemonOptions::new(
         home,
         WorkerSpawn {
@@ -731,6 +732,10 @@ fn run_daemon_here(launchd: bool, menu: bool) -> ExitCode {
         },
     );
     opts.selftest = Some(std::sync::Arc::new(self_test_clips()));
+    opts.sandbox = Some(utter_daemon::sandbox::Setup::new(
+        sandbox_exe,
+        sandbox_models,
+    ));
     let daemon = async move {
         let result = utter_daemon::daemon::run(opts, ctl).await;
         daemon_exit(result, launchd, &config_file).await

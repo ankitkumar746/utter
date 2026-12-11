@@ -69,6 +69,7 @@ async fn start_with(model: Option<&str>, settings: ApiSettings) -> Env {
         events: None,
         spawn_lock: Some(lock.clone()),
         changed: None,
+        sandbox: None,
     }));
     let logger = Logger::start(
         LogWriter::open(&home.logs_dir(), 2, 5_000_000, LogLevel::Debug).expect("log"),

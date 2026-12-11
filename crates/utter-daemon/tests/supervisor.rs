@@ -41,6 +41,7 @@ fn config(model: Option<LoadSpec>) -> (SupervisorConfig, UnboundedReceiver<Event
             events: Some(tx),
             spawn_lock: None,
             changed: None,
+            sandbox: None,
         },
         rx,
     )
@@ -1125,4 +1126,130 @@ async fn a_model_switch_waiting_for_the_job_applies_after_a_stop() {
         s.transcribe(plain()).await.expect("job").model.as_str(),
         "m-2"
     );
+}
+
+// --- The worker sandbox (Stage B M3). A stand-in for sandbox-exec runs the program
+// after its `-p <profile> -D ...` arguments, so these tests need no real sandbox.
+
+struct Sandboxed {
+    _dir: tempfile::TempDir,
+    models: std::path::PathBuf,
+    args_file: std::path::PathBuf,
+}
+
+/// A home for sandboxed runs: a models folder with the fake model files, and a
+/// stand-in `sandbox-exec` (`exit` = what it does instead of running the worker).
+fn sandboxed(exit: Option<u8>) -> (Sandboxed, utter_daemon::sandbox::Setup) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("dir");
+    let root = std::fs::canonicalize(dir.path()).expect("real");
+    let models = root.join("models");
+    std::fs::create_dir(&models).expect("models");
+    for f in ["ok.gguf", "cpu-backend.gguf"] {
+        std::fs::write(models.join(f), b"fake").expect("model");
+    }
+    let args_file = root.join("wrapper-args");
+    let wrapper = root.join("sandbox-exec");
+    let body = match exit {
+        Some(code) => format!("#!/bin/sh\nexit {code}\n"),
+        None => format!(
+            "#!/bin/sh\n[ \"$1\" = -p ] || exit 64\nshift 2\nwhile [ \"$1\" = -D ]; do echo \"$2\" >> '{}'; shift 2; done\nexec \"$@\"\n",
+            args_file.display()
+        ),
+    };
+    std::fs::write(&wrapper, body).expect("wrapper");
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let setup = utter_daemon::sandbox::Setup {
+        exe: env!("CARGO_BIN_EXE_utter-fake-worker").into(),
+        models: models.clone(),
+        cache_root: Some(root.clone()),
+        sandbox_exec: wrapper,
+    };
+    (
+        Sandboxed {
+            _dir: dir,
+            models,
+            args_file,
+        },
+        setup,
+    )
+}
+
+fn start_sandboxed(
+    file: &str,
+    exit: Option<u8>,
+) -> (Supervisor, UnboundedReceiver<Event>, Sandboxed) {
+    let (home, setup) = sandboxed(exit);
+    let mut spec = spec(file, "m-1");
+    spec.model_path = home.models.join(file);
+    let (mut cfg, rx) = config(Some(spec));
+    cfg.sandbox = Some(setup);
+    (Supervisor::new(cfg), rx, home)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sandboxed_worker_runs_through_sandbox_exec_with_real_paths() {
+    let (s, _, home) = start_sandboxed("ok.gguf", None);
+    let r = s.transcribe(plain()).await.expect("job");
+    assert_eq!(r.transcript.raw, "fake transcript of 1000 ms");
+    let defined = std::fs::read_to_string(&home.args_file).expect("the wrapper ran");
+    assert!(
+        defined.contains(&format!("MODELS={}", home.models.display())),
+        "{defined}"
+    );
+    assert!(defined.contains("CACHE_ROOT="), "{defined}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sandbox_that_cannot_start_is_a_sandbox_error_not_a_crash_loop() {
+    let (s, _, _home) = start_sandboxed("ok.gguf", Some(71));
+    for _ in 0..3 {
+        assert!(s.transcribe(plain()).await.is_err());
+    }
+    assert_eq!(s.snapshot().state, State::Error(ErrorReason::Sandbox));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_sandbox_exec_is_a_sandbox_error_at_once() {
+    let (home, mut setup) = sandboxed(None);
+    setup.sandbox_exec = home.models.join("no-such-sandbox-exec");
+    let mut spec = spec("ok.gguf", "m-1");
+    spec.model_path = home.models.join("ok.gguf");
+    let (mut cfg, _rx) = config(Some(spec));
+    cfg.sandbox = Some(setup);
+    let s = Supervisor::new(cfg);
+    assert!(s.transcribe(plain()).await.is_err());
+    assert_eq!(s.snapshot().state, State::Error(ErrorReason::Sandbox));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cpu_inside_the_sandbox_is_an_error_and_frees_the_worker() {
+    let (s, _, _home) = start_sandboxed("cpu-backend.gguf", None);
+    assert!(s.transcribe(plain()).await.is_err());
+    assert_eq!(s.snapshot().state, State::Error(ErrorReason::SandboxCpu));
+    wait_for("worker ended", || s.snapshot().worker_pid.is_none()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cpu_without_the_sandbox_is_allowed() {
+    let (s, _, _home) = start_sandboxed("cpu-backend.gguf", None);
+    s.change_sandbox(false).await;
+    s.transcribe(plain()).await.expect("job runs unsandboxed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turning_the_sandbox_off_clears_its_error_and_back_on_restarts_the_worker() {
+    let (s, _, home) = start_sandboxed("ok.gguf", Some(71));
+    let _ = s.transcribe(plain()).await;
+    let _ = s.transcribe(plain()).await;
+    let _ = s.transcribe(plain()).await;
+    assert_eq!(s.snapshot().state, State::Error(ErrorReason::Sandbox));
+    s.change_sandbox(false).await;
+    s.transcribe(plain())
+        .await
+        .expect("runs without the sandbox");
+    let unsandboxed = s.snapshot().worker_pid.expect("worker");
+    s.change_sandbox(true).await;
+    wait_for("the unsandboxed worker ended", || !pid_alive(unsandboxed)).await;
+    drop(home);
 }

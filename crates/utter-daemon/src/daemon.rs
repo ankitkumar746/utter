@@ -72,6 +72,9 @@ pub struct DaemonOptions {
     pub notifier: crate::notify::Notifier,
     /// How often the state is checked for notifications (1 s).
     pub notify_every: Duration,
+    /// How to start the worker in its sandbox (the `worker_sandbox` setting turns it on
+    /// and off); `None` never sandboxes it (tests with the fake worker).
+    pub sandbox: Option<crate::sandbox::Setup>,
 }
 
 impl DaemonOptions {
@@ -97,6 +100,7 @@ impl DaemonOptions {
             engine: utter_engine::ENGINE_VERSION,
             notifier: crate::notify::Notifier::Osascript,
             notify_every: Duration::from_secs(1),
+            sandbox: None,
         }
     }
 }
@@ -335,6 +339,7 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
         events: Some(events_tx),
         spawn_lock: Some(spawn_lock.clone()),
         changed: Some(changed.clone()),
+        sandbox: opts.sandbox.clone(),
     }));
     let keep_warm = Arc::new(AtomicBool::new(false));
     tokio::spawn(pump_events(
@@ -800,6 +805,7 @@ impl Daemon {
                 .log(LogLevel::Info, LogEvent::ConfigReloaded);
         }
         self.app.pools.set_arriving(c.max_connections as usize);
+        self.app.supervisor.set_sandbox(c.worker_sandbox);
         self.app.supervisor.set_idle_unload(
             (c.idle_unload_minutes > 0).then(|| self.opts.idle_minute * c.idle_unload_minutes),
         );
@@ -1234,5 +1240,7 @@ fn reason_name(reason: ErrorReason) -> &'static str {
         ErrorReason::Updated => "updated",
         ErrorReason::MemoryLimit => "memory_limit",
         ErrorReason::SelfTestFailed => "self_test_failed",
+        ErrorReason::Sandbox => "sandbox",
+        ErrorReason::SandboxCpu => "sandbox_cpu",
     }
 }

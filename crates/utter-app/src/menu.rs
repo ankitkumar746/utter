@@ -102,6 +102,10 @@ fn error_text(fault: Fault) -> &'static str {
         Fault::Engine(ErrorReason::SelfTestFailed) => {
             "utter: error — the model failed its self-test"
         }
+        Fault::Engine(ErrorReason::Sandbox) => "utter: error — the speech worker's sandbox failed",
+        Fault::Engine(ErrorReason::SandboxCpu) => {
+            "utter: error — the sandbox kept the model off the GPU"
+        }
         Fault::Settings => "utter: error — the settings file has a problem",
         Fault::UnsafeHome => "utter: error — utter's folder is not private",
     }
@@ -162,6 +166,14 @@ mod tests {
             (
                 Fault::Engine(ErrorReason::SelfTestFailed),
                 "the model failed its self-test",
+            ),
+            (
+                Fault::Engine(ErrorReason::Sandbox),
+                "the speech worker's sandbox failed",
+            ),
+            (
+                Fault::Engine(ErrorReason::SandboxCpu),
+                "the sandbox kept the model off the GPU",
             ),
             (Fault::Settings, "the settings file has a problem"),
             (Fault::UnsafeHome, "utter's folder is not private"),
