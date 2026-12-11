@@ -1066,6 +1066,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "utter-app"
+version = "0.1.0"
+dependencies = [
+ "utter-daemon",
+]
+
+[[package]]
 name = "utter-core"
 version = "0.1.0"
 dependencies = [
