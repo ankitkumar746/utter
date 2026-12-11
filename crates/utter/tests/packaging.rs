@@ -214,3 +214,21 @@ fn uninstall_removes_utters_folder_and_only_its_own_link() {
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("cargo uninstall utter"));
 }
+
+#[test]
+fn install_accepts_an_applications_folder_the_admin_group_can_change() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().expect("home");
+    let apps = home.path().join("Applications");
+    std::fs::create_dir(&apps).expect("apps");
+    std::fs::set_permissions(&apps, std::fs::Permissions::from_mode(0o775)).expect("chmod");
+    if std::os::unix::fs::chown(&apps, None, Some(80)).is_err() {
+        return; // this user is not an admin
+    }
+    let out = install_in(home.path());
+    let err = String::from_utf8_lossy(&out.stderr);
+    // Past the folder check, stopped at the next one (no signing identity here).
+    assert!(err.contains("just signing-setup"), "{err}");
+    let mode = std::fs::metadata(&apps).expect("apps").permissions().mode();
+    assert_eq!(mode & 0o777, 0o775, "left as it was");
+}

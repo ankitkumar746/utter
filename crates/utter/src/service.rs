@@ -629,16 +629,24 @@ impl Service<'_> {
     }
 }
 
+/// macOS's `admin` group. Its members can become root with sudo, and utter does not
+/// defend against root, so a folder they can change is no weaker than one root owns
+/// (/Applications is such a folder).
+const ADMIN_GID: u32 = 80;
+
 /// The first of `path` and the folders above it that another user could change (not
-/// owned by this user or root, or writable by group or others; a root-owned sticky
-/// folder like /tmp is fine: others can add files there, not replace ours).
+/// owned by this user or root, or writable by others, or by a group other than `admin`;
+/// a root-owned sticky folder like /tmp is fine: others can add files there, not
+/// replace ours).
 pub fn changeable_by_others(path: &Path) -> std::io::Result<Option<PathBuf>> {
     let me = rustix::process::getuid().as_raw();
     for p in path.ancestors() {
         let meta = std::fs::metadata(p)?;
         let owner_ok = meta.uid() == me || meta.uid() == 0;
         let sticky_root = meta.uid() == 0 && meta.mode() & 0o1000 != 0;
-        if !owner_ok || (meta.mode() & 0o022 != 0 && !sticky_root) {
+        let group_writes = meta.mode() & 0o020 != 0 && meta.gid() != ADMIN_GID;
+        let others_write = meta.mode() & 0o002 != 0;
+        if !owner_ok || ((group_writes || others_write) && !sticky_root) {
             return Ok(Some(p.to_path_buf()));
         }
     }
@@ -1140,6 +1148,34 @@ mod tests {
                 .any(|c| c.starts_with("bootstrap") || c.starts_with("kickstart")),
             "{:?}",
             fake.calls()
+        );
+    }
+
+    #[test]
+    fn a_folder_the_admin_group_can_change_is_fine_like_applications() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new()
+            .prefix("us")
+            .tempdir_in("/tmp")
+            .expect("dir");
+        let apps = dir.path().join("Applications");
+        std::fs::create_dir(&apps).expect("apps");
+        std::fs::set_permissions(&apps, std::fs::Permissions::from_mode(0o775)).expect("chmod");
+        // Some other group (the temp folder's): refused.
+        assert_eq!(
+            changeable_by_others(&apps).expect("check"),
+            Some(apps.clone())
+        );
+        // admin (gid 80): its members can become root anyway.
+        if std::os::unix::fs::chown(&apps, None, Some(ADMIN_GID)).is_err() {
+            return; // this user is not an admin; nothing more to check here
+        }
+        assert_eq!(changeable_by_others(&apps).expect("check"), None);
+        // Anyone at all: still refused.
+        std::fs::set_permissions(&apps, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+        assert_eq!(
+            changeable_by_others(&apps).expect("check"),
+            Some(apps.clone())
         );
     }
 }

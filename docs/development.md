@@ -12,7 +12,9 @@ The pre-push hook runs it (`just hooks` once after cloning).
 
 `just install` runs `scripts/bundle.sh`:
 
-1. refuses if `~/Applications` can be changed by other users (offers `chmod go-w`);
+1. refuses if `~/Applications` can be changed by other users (offers `chmod go-w`); like
+   `/Applications`, it may be changeable by the `admin` group, whose members can become
+   root anyway;
 2. finds the `utter-dev` identity in `~/Library/Keychains/utter-signing.keychain-db`
    (made by `just signing-setup`, `scripts/signing-setup.sh`);
 3. builds the release program and lays out `~/Applications/.utter.app.new` from

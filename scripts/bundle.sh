@@ -47,8 +47,9 @@ OLD="$APPS/.utter.app.old"
 LINK="$HOME/.cargo/bin/utter"
 
 # 1. ~/Applications must not be changeable by other users (the login service refuses).
+# Like /Applications, the admin group may change it: admins can become root anyway.
 mkdir -p "$APPS"
-if [[ -n "$(/usr/bin/find -L "$APPS" -maxdepth 0 -perm +022)" ]]; then
+if [[ -n "$(/usr/bin/find -L "$APPS" -maxdepth 0 \( -perm +002 -o \( -perm +020 ! -group admin \) \))" ]]; then
     ls -ld "$APPS"
     [[ -t 0 ]] || die "$APPS can be changed by other users; run \`chmod go-w $APPS\` and try again"
     read -r -p "Remove group/other write from $APPS? [y/N] " answer
