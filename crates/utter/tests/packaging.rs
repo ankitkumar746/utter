@@ -196,7 +196,11 @@ fn uninstall_removes_only_its_own_link_and_keeps_utters_folder_unasked() {
     let ours = h.join("Applications/utter.app/Contents/MacOS/utter");
     std::os::unix::fs::symlink(&ours, bin.join("utter")).expect("link");
     let out = uninstall_in(h);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(!bin.join("utter").exists() && bin.join("utter").symlink_metadata().is_err());
     assert!(!h.join("Applications/.utter.app.new").exists());
     assert!(h.join(".utter/models").is_dir(), "kept without an answer");
@@ -205,5 +209,8 @@ fn uninstall_removes_only_its_own_link_and_keeps_utters_folder_unasked() {
     std::os::unix::fs::symlink("/usr/bin/true", bin.join("utter")).expect("foreign link");
     let out = uninstall_in(h);
     assert!(out.status.success());
-    assert!(bin.join("utter").symlink_metadata().is_ok(), "someone else's link stays");
+    assert!(
+        bin.join("utter").symlink_metadata().is_ok(),
+        "someone else's link stays"
+    );
 }
