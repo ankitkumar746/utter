@@ -29,9 +29,16 @@ enum Cmd {
     /// Runs as the daemon's speech worker (started by the daemon, not by people).
     #[command(hide = true)]
     Worker,
-    /// Runs the daemon in the foreground (launchd starts it; `utter start` arrives later).
+    /// Runs the daemon in the foreground (the login service starts it this way).
     #[command(hide = true)]
-    Daemon,
+    Daemon {
+        /// Started by utter's login service (written into its launchd plist).
+        #[arg(long)]
+        launchd: bool,
+        /// Never show the menu bar or listen to keys or the microphone.
+        #[arg(long)]
+        no_ui: bool,
+    },
     /// Starts utter (installing the login service if needed).
     Start,
     /// Stops utter until `utter start` or the next login.
@@ -236,7 +243,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Some(Cmd::Worker) => run_worker(),
-        Some(Cmd::Daemon) => run_daemon(),
+        Some(Cmd::Daemon { launchd, no_ui: _ }) => run_daemon(launchd),
         Some(Cmd::Models { cmd }) => run_models(cmd),
         Some(Cmd::Log { tail, follow, json }) => {
             run(|home, io| log_cmd::log(home, tail, follow, json, io, &|| false))
@@ -542,7 +549,7 @@ fn run_worker() -> ExitCode {
 }
 
 /// The daemon, in the foreground, until SIGTERM or SIGINT.
-fn run_daemon() -> ExitCode {
+fn run_daemon(launchd: bool) -> ExitCode {
     use utter_daemon::daemon::{DaemonOptions, control, run, wire_signals};
     use utter_daemon::supervisor::WorkerSpawn;
 
@@ -587,7 +594,8 @@ fn run_daemon() -> ExitCode {
             // Starting again would fail the same way: say so once, and exit 0 so launchd
             // does not restart utter in a loop (its KeepAlive restarts failures only).
             Err(e)
-                if e.is_permanent() && started_by_launchd(std::env::var_os("XPC_SERVICE_NAME")) =>
+                if e.is_permanent()
+                    && started_by_launchd(launchd, std::env::var_os("XPC_SERVICE_NAME")) =>
             {
                 eprintln!("utter: {e}");
                 if notifications_on(&config_file) {
@@ -613,19 +621,38 @@ fn notifications_on(config_file: &std::path::Path) -> bool {
     utter_core::config::load_config(config_file).map_or(true, |c| c.notifications)
 }
 
-/// Whether launchd started this process as utter's login service (launchd names the
-/// service in `XPC_SERVICE_NAME`). A daemon run by hand fails the usual way instead.
-fn started_by_launchd(service: Option<std::ffi::OsString>) -> bool {
-    service.is_some_and(|s| s == service::LABEL)
+/// Whether launchd started this process as utter's login service: its plist passes
+/// `--launchd`; a plist from before that flag is recognised by launchd naming the service
+/// in `XPC_SERVICE_NAME`. A daemon run by hand fails the usual way instead.
+fn started_by_launchd(flag: bool, service: Option<std::ffi::OsString>) -> bool {
+    flag || service.is_some_and(|s| s == service::LABEL)
 }
 
 #[cfg(test)]
 mod launchd_tests {
     #[test]
     fn only_the_login_service_counts_as_launchd() {
-        assert!(super::started_by_launchd(Some("local.utter".into())));
-        assert!(!super::started_by_launchd(Some("0".into())));
-        assert!(!super::started_by_launchd(None));
+        assert!(super::started_by_launchd(true, None));
+        // A Stage A plist has no `--launchd`: launchd's own variable still counts.
+        assert!(super::started_by_launchd(false, Some("local.utter".into())));
+        assert!(!super::started_by_launchd(false, Some("0".into())));
+        assert!(!super::started_by_launchd(false, None));
+    }
+
+    #[test]
+    fn the_daemon_takes_launchd_and_no_ui_flags() {
+        use clap::Parser;
+        let cli = super::Cli::try_parse_from(["utter", "daemon", "--launchd", "--no-ui"])
+            .expect("parse");
+        assert!(matches!(
+            cli.command,
+            Some(super::Cmd::Daemon { launchd: true, no_ui: true })
+        ));
+        let cli = super::Cli::try_parse_from(["utter", "daemon"]).expect("parse");
+        assert!(matches!(
+            cli.command,
+            Some(super::Cmd::Daemon { launchd: false, no_ui: false })
+        ));
     }
 
     #[test]
