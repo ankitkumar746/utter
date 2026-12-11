@@ -324,6 +324,9 @@ fn main() -> ExitCode {
                 service,
                 pressure: utter_daemon::memory::pressure().as_str(),
                 fix,
+                sandbox: std::env::current_exe()
+                    .ok()
+                    .map(|exe| utter_daemon::sandbox::Setup::new(exe, home.models_dir())),
             };
             let findings = doctor_cmd::check(&d, io.err);
             let checked = doctor_cmd::report(&findings, io, json);

@@ -300,6 +300,7 @@ enum Request {
     SetIdle(Option<Duration>),
     SetModel(Option<LoadSpec>, Option<oneshot::Sender<()>>),
     SetSandbox(bool, oneshot::Sender<()>),
+    SandboxCheckFailed,
     Reset(oneshot::Sender<()>),
     RetryLoad(oneshot::Sender<()>),
     SelfTest {
@@ -451,6 +452,12 @@ impl Supervisor {
     pub fn set_sandbox(&self, on: bool) {
         let (ack, _) = oneshot::channel();
         let _ = self.requests.send(Request::SetSandbox(on, ack));
+    }
+
+    /// The sandbox's self-check failed: while the sandbox is on, no worker is started
+    /// (state `error`, [`ErrorReason::Sandbox`]) until the setting changes.
+    pub fn sandbox_check_failed(&self) {
+        let _ = self.requests.send(Request::SandboxCheckFailed);
     }
 
     /// Like [`Supervisor::set_sandbox`], returning once the change has taken effect.
@@ -812,6 +819,12 @@ impl Owner {
             }
             Request::Unload => self.stop_worker().await,
             Request::SetIdle(after) => self.idle_after = after,
+            Request::SandboxCheckFailed => {
+                if self.sandbox_on {
+                    self.stop_worker().await;
+                    self.enter_error(ErrorReason::Sandbox);
+                }
+            }
             Request::SetSandbox(on, ack) => {
                 let on = on && self.sandbox.is_some();
                 if on != self.sandbox_on {
@@ -1460,11 +1473,15 @@ impl Owner {
         };
         let inside = |p: &std::path::Path| crate::sandbox::model_path_inside(p, &models);
         let model = inside(&spec.model_path);
-        let vad = spec.vad_path.as_deref().map(inside).transpose();
+        let vad = spec.vad_path.as_deref().map(inside);
         match (model, vad) {
-            (Ok(model), Ok(vad)) => {
+            (Some(model), None) => {
                 spec.model_path = model;
-                spec.vad_path = vad;
+                Ok(spec)
+            }
+            (Some(model), Some(Some(vad))) => {
+                spec.model_path = model;
+                spec.vad_path = Some(vad);
                 Ok(spec)
             }
             _ => Err(self.sandbox_failed()),

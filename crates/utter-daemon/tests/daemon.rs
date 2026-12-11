@@ -1291,3 +1291,58 @@ async fn a_model_not_tested_with_this_engine_is_refused() {
     d.handle.shutdown();
     let _ = d.task.await;
 }
+
+/// A stand-in for sandbox-exec: prints what the probe answers (`answer`), runs nothing.
+fn sandbox_stand_in(h: &Home, answer: &str) -> utter_daemon::sandbox::Setup {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = h.home.root().join("state");
+    std::fs::create_dir_all(&dir).expect("state");
+    let answer_file = dir.join("answer");
+    std::fs::write(&answer_file, answer).expect("answer");
+    let fake = dir.join("fake-sandbox-exec");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\ncat > /dev/null\ncat '{}'\n",
+            answer_file.display()
+        ),
+    )
+    .expect("fake");
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    utter_daemon::sandbox::Setup {
+        exe: env!("CARGO_BIN_EXE_utter-fake-worker").into(),
+        models: h.home.models_dir(),
+        cache_root: Some(dir),
+        sandbox_exec: fake,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sandbox_that_fails_its_check_at_start_is_an_error() {
+    let h = new_home(GOOD, true);
+    let mut o = options(&h.home);
+    o.sandbox = Some(sandbox_stand_in(&h, "canary\tallowed\n"));
+    let d = launch(o).await;
+    let health = wait_state(&h.home, "error").await;
+    assert!(
+        health["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("sandbox")),
+        "{health}"
+    );
+    d.handle.shutdown();
+    d.task.await.expect("join").expect("clean exit");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sandbox_that_passes_its_check_changes_nothing() {
+    let h = new_home(GOOD, true);
+    let mut o = options(&h.home);
+    o.sandbox = Some(sandbox_stand_in(&h, utter_daemon::sandbox::EXPECTED));
+    let d = launch(o).await;
+    wait_state(&h.home, "ready").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(health(&h.home).await["state"], "ready");
+    d.handle.shutdown();
+    d.task.await.expect("join").expect("clean exit");
+}

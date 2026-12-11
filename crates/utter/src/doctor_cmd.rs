@@ -49,6 +49,9 @@ pub struct Doctor<'a> {
     pub pressure: &'a str,
     /// Remove what can be removed safely (leftover temporary token files).
     pub fix: bool,
+    /// How the daemon would start the worker in its sandbox; `None` skips the live
+    /// check (tests without a real utter binary).
+    pub sandbox: Option<utter_daemon::sandbox::Setup>,
 }
 
 /// Runs every check. Progress (the checksum) goes to `progress`.
@@ -93,6 +96,7 @@ pub fn check(d: &Doctor<'_>, progress: &mut dyn Write) -> Vec<Finding> {
     token(home, d.fix && safe.is_ok(), &mut f);
     model(d, config.as_ref(), progress, &mut f);
     running(d, &mut f);
+    sandbox(d, config.as_ref(), &mut f);
     service(d, &mut f);
     match d.pressure {
         "normal" => f.ok("memory", "macOS memory pressure is normal".into()),
@@ -392,6 +396,34 @@ fn model(
                 Some(format!("utter models download {id}")),
             );
         }
+    }
+}
+
+/// The worker sandbox: on (the setting), and working (the probe, run through the real
+/// profile).
+fn sandbox(d: &Doctor<'_>, config: Option<&utter_core::config::Config>, f: &mut Findings) {
+    if config.is_some_and(|c| !c.worker_sandbox) {
+        f.problem(
+            "sandbox",
+            "the worker sandbox is off: the speech worker can reach the network and your files"
+                .into(),
+            "utter config set worker_sandbox true",
+        );
+        return;
+    }
+    let Some(setup) = &d.sandbox else {
+        return;
+    };
+    match utter_daemon::sandbox::self_check(setup, d.home.root()) {
+        Ok(()) => f.ok(
+            "sandbox",
+            "the speech worker's sandbox refuses the network, your files and other programs".into(),
+        ),
+        Err(e) => f.problem(
+            "sandbox",
+            printable(&e),
+            "utter config set worker_sandbox false   (only to keep working until a fix)",
+        ),
     }
 }
 
@@ -803,6 +835,7 @@ mod tests {
             },
             pressure: "normal",
             fix: false,
+            sandbox: None,
         }
     }
 
@@ -850,6 +883,45 @@ mod tests {
         ] {
             assert_eq!(level(&f, check), Level::Ok, "{check}: {f:?}");
         }
+    }
+
+    #[test]
+    fn the_worker_sandbox_off_is_a_problem_with_its_fix() {
+        let (_d, home) = home();
+        let list = test_list();
+        set_up(&home, &list);
+        let with_model = std::fs::read_to_string(home.config_file()).expect("cfg");
+        std::fs::write(
+            home.config_file(),
+            format!("{with_model}worker_sandbox = false\n"),
+        )
+        .expect("cfg");
+        let f = check(&doctor_for(&home, &list), &mut std::io::sink());
+        let found = f.iter().find(|f| f.check == "sandbox").expect("sandbox");
+        assert_eq!(found.level, Level::Problem, "{found:?}");
+        assert!(found.detail.contains("network"), "{found:?}");
+        assert_eq!(
+            found.fix.as_deref(),
+            Some("utter config set worker_sandbox true")
+        );
+    }
+
+    #[test]
+    fn a_sandbox_that_does_not_work_is_a_problem() {
+        let (_d, home) = home();
+        let list = test_list();
+        set_up(&home, &list);
+        let mut d = doctor_for(&home, &list);
+        d.sandbox = Some(utter_daemon::sandbox::Setup {
+            exe: "/bin/true".into(),
+            models: home.models_dir(),
+            cache_root: Some(home.state_dir()),
+            sandbox_exec: home.root().join("no-sandbox-exec"),
+        });
+        let f = check(&d, &mut std::io::sink());
+        let found = f.iter().find(|f| f.check == "sandbox").expect("sandbox");
+        assert_eq!(found.level, Level::Problem, "{found:?}");
+        assert!(found.detail.contains("sandbox"), "{found:?}");
     }
 
     #[test]

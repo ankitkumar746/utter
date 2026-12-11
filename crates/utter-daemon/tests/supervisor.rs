@@ -1253,3 +1253,30 @@ async fn turning_the_sandbox_off_clears_its_error_and_back_on_restarts_the_worke
     wait_for("the unsandboxed worker ended", || !pid_alive(unsandboxed)).await;
     drop(home);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_model_outside_the_models_folder_is_a_sandbox_error() {
+    let (home, setup) = sandboxed(None);
+    let outside = home.models.parent().expect("root").join("elsewhere.gguf");
+    std::fs::write(&outside, b"fake").expect("model");
+    let mut spec = spec("ok.gguf", "m-1");
+    spec.model_path = outside;
+    let (mut cfg, _rx) = config(Some(spec));
+    cfg.sandbox = Some(setup);
+    let s = Supervisor::new(cfg);
+    assert!(s.transcribe(plain()).await.is_err());
+    assert_eq!(s.snapshot().state, State::Error(ErrorReason::Sandbox));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_model_reached_through_a_link_is_loaded_by_its_real_path() {
+    let (home, setup) = sandboxed(None);
+    let link = home.models.parent().expect("root").join("models-link");
+    std::os::unix::fs::symlink(&home.models, &link).expect("link");
+    let mut spec = spec("ok.gguf", "m-1");
+    spec.model_path = link.join("ok.gguf");
+    let (mut cfg, _rx) = config(Some(spec));
+    cfg.sandbox = Some(setup);
+    let s = Supervisor::new(cfg);
+    s.transcribe(plain()).await.expect("the real path is inside the models folder");
+}

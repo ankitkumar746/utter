@@ -409,6 +409,26 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
             home.history_dir(),
         ));
     }
+    if let Some(setup) = opts.sandbox.clone() {
+        // Once per start, off the health path: a sandbox that lets the worker reach what
+        // it must not is never trusted.
+        let (root, supervisor, logger) = (
+            home.root().to_path_buf(),
+            app.supervisor.clone(),
+            app.logger.clone(),
+        );
+        tokio::spawn(async move {
+            let checked = blocking(move || crate::sandbox::self_check(&setup, &root)).await;
+            let (level, result) = match checked {
+                Ok(()) => (LogLevel::Info, "passed"),
+                Err(_) => (LogLevel::Warn, "failed"),
+            };
+            logger.log(level, LogEvent::SandboxChecked { result });
+            if result == "failed" {
+                supervisor.sandbox_check_failed();
+            }
+        });
+    }
     let (stop_tx, stop_rx) = watch::channel(false);
     tokio::spawn(crate::server::serve(
         listener,

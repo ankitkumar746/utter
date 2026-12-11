@@ -136,18 +136,14 @@ impl Setup {
     }
 }
 
-/// `path` resolved, when it is inside `models` (resolved). A path that cannot be
-/// resolved is returned as it is: loading it fails the usual way.
-pub fn model_path_inside(path: &Path, models: &Path) -> Result<PathBuf, ()> {
+/// `path` resolved, when it is inside `models` (resolved); `None` when it is outside. A
+/// path that cannot be resolved is returned as it is: loading it fails the usual way.
+pub fn model_path_inside(path: &Path, models: &Path) -> Option<PathBuf> {
     let Ok(real) = std::fs::canonicalize(path) else {
-        return Ok(path.to_path_buf());
+        return Some(path.to_path_buf());
     };
-    let models = std::fs::canonicalize(models).map_err(drop)?;
-    if real.starts_with(&models) {
-        Ok(real)
-    } else {
-        Err(())
-    }
+    let models = std::fs::canonicalize(models).ok()?;
+    real.starts_with(&models).then_some(real)
 }
 
 /// What the probe must answer, line by line, inside a working sandbox.
