@@ -396,12 +396,13 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
         source,
     })?;
     if let Some(status) = control.status.take() {
-        let history_dir = home.history_dir();
-        let has_last = blocking(move || {
-            crate::history::last_dictation_text(&history_dir).is_ok_and(|t| t.is_some())
-        })
-        .await;
-        tokio::spawn(feed_status(app.clone(), changed.clone(), status, has_last));
+        // Spawned, so serving does not wait for the history scan.
+        tokio::spawn(feed_status(
+            app.clone(),
+            changed.clone(),
+            status,
+            home.history_dir(),
+        ));
     }
     let (stop_tx, stop_rx) = watch::channel(false);
     tokio::spawn(crate::server::serve(
@@ -447,6 +448,9 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
 
     // Shutdown: no new connections, then the running job gets its grace.
     daemon.set_phase(Phase::Stopping);
+    // Requests that arrived together with the first (two Quit clicks, Quit and
+    // `utter stop`) are the same request; only a later one ends the job at once.
+    while control.shutdown.try_recv().is_ok() {}
     logger.log(LogLevel::Info, LogEvent::DaemonStopping);
     let _ = stop_tx.send(true);
     let _ = memory_stop.send(true);
@@ -482,8 +486,12 @@ async fn feed_status(
     app: Arc<App>,
     changed: Arc<tokio::sync::Notify>,
     status: watch::Sender<Option<AppStatus>>,
-    has_last: bool,
+    history_dir: std::path::PathBuf,
 ) {
+    let has_last = blocking(move || {
+        crate::history::last_dictation_text(&history_dir).is_ok_and(|t| t.is_some())
+    })
+    .await;
     loop {
         let phase = phase_of(&app.state.load(), &app.supervisor.snapshot());
         let stopping = phase == DaemonPhase::Stopping;

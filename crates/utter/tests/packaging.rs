@@ -174,11 +174,30 @@ fn install_without_a_signing_identity_says_how_to_make_one() {
 
 /// Runs `uninstall.sh` with HOME in a temp folder and no terminal. Never with an app in
 /// that folder: that would reset this Mac's real permissions for `local.utter`.
+/// A stand-in for launchctl that records its arguments and reports nothing loaded, so
+/// no test ever reaches the real utter service.
+fn fake_launchctl(home: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = home.join("fake-launchctl");
+    let log = home.join("launchctl.log");
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\n[ \"$1\" = print ] && exit 113\nexit 0\n",
+            log.display()
+        ),
+    )
+    .expect("fake");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    path
+}
+
 fn uninstall_in(home: &Path) -> std::process::Output {
     assert!(!home.join("Applications/utter.app").exists());
     Command::new("/bin/bash")
         .arg(packaging().join("../scripts/uninstall.sh"))
         .env("HOME", home)
+        .env("UTTER_TEST_LAUNCHCTL", fake_launchctl(home))
         .env_remove("UTTER_SIGN_KEYCHAIN")
         .stdin(std::process::Stdio::null())
         .output()
@@ -213,6 +232,22 @@ fn uninstall_removes_utters_folder_and_only_its_own_link() {
         "someone else's link stays"
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("cargo uninstall utter"));
+}
+
+#[test]
+fn uninstall_stops_a_utter_started_for_this_session_only() {
+    let home = tempfile::tempdir().expect("home");
+    let h = home.path();
+    std::fs::create_dir_all(h.join(".utter/state")).expect("state");
+    std::fs::write(h.join(".utter/state/local.utter.plist"), "entry").expect("session plist");
+    let out = uninstall_in(h);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let calls = std::fs::read_to_string(h.join("launchctl.log")).unwrap_or_default();
+    assert!(calls.contains("bootout gui/"), "{calls}");
 }
 
 #[test]

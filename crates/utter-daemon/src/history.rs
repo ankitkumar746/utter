@@ -220,8 +220,20 @@ struct Stamp {
 /// Reads an entry file through [`utter_core::statefile::read_capped`] (no links, no
 /// blocking, capped). `None` when it is unreadable or not an entry.
 fn stamp(path: &Path) -> Option<Stamp> {
-    let bytes = utter_core::statefile::read_capped(path, MAX_ENTRY).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    read_stamp(path).ok().flatten()
+}
+
+/// Like [`stamp`], telling "not an entry" (`Ok(None)`: not JSON of an entry, too large,
+/// or a link or other non-file) apart from "cannot read it now" (`Err`).
+fn read_stamp(path: &Path) -> io::Result<Option<Stamp>> {
+    if std::fs::symlink_metadata(path)?.is_symlink() {
+        return Ok(None);
+    }
+    match utter_core::statefile::read_capped(path, MAX_ENTRY) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 fn is_own_dictation(stamp: Option<&Stamp>) -> bool {
@@ -251,7 +263,12 @@ fn remove_foreign(dir: &Path) -> usize {
     let mut removed = 0;
     for id in ids {
         let json = dir.join(format!("{id}.json"));
-        if !is_own_dictation(stamp(&json).as_ref()) && std::fs::remove_file(&json).is_ok() {
+        // Only a file that was read and is not a dictation is deleted; one that cannot
+        // be read now (no permission, I/O error) is left for the next start.
+        let Ok(found) = read_stamp(&json) else {
+            continue;
+        };
+        if !is_own_dictation(found.as_ref()) && std::fs::remove_file(&json).is_ok() {
             let _ = std::fs::remove_file(dir.join(format!("{id}.wav")));
             removed += 1;
         }
@@ -795,6 +812,24 @@ mod tests {
             "{log}"
         );
         assert!(!log.contains("from an app"), "no text in the log");
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_read_now_is_kept() {
+        let s = setup();
+        private_dir(&s);
+        let id = entry(1).id;
+        put_json(&s.dir, &id, &dictation_json("mine"));
+        let json = s.dir.join(format!("{id}.json"));
+        std::fs::set_permissions(&json, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let h = History::start_waiting(s.dir.clone(), s.logger.clone());
+        h.flush();
+        std::fs::set_permissions(&json, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        assert_eq!(
+            list(&s.dir).expect("list"),
+            vec![id],
+            "a read error is not a verdict"
+        );
     }
 
     #[test]

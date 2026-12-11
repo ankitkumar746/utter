@@ -14,39 +14,92 @@ const ALLOWED: &[&str] = &[
     "crates/utter-daemon/src/memory.rs",
 ];
 
-/// What counts as unsafe code. Built from pieces so this file does not match itself.
-fn patterns() -> Vec<String> {
-    let u = "unsafe";
-    let mut p: Vec<String> = [" {", " fn", " impl", " trait", " extern"]
-        .iter()
-        .map(|rest| format!("{u}{rest}"))
-        .collect();
-    p.push(format!("#[{u}("));
-    p.push(format!("allow({u}_code)"));
-    for m in ["define_class", "msg_send", "extern_methods"] {
-        p.push(format!("{m}!"));
+/// Words that count as unsafe code wherever they appear outside comments and strings:
+/// `unsafe` itself (blocks, functions, impls, `#[unsafe(...)]`, in any spacing), the lint
+/// name (any attribute that changes it), the objc2 macros that hide unsafe code, and the
+/// ways of pulling in code this scan would not see.
+const WORDS: &[&str] = &[
+    "unsafe",
+    "unsafe_code",
+    "define_class",
+    "msg_send",
+    "extern_methods",
+    "include",
+];
+
+/// `source` with comments removed and string and character literals blanked, so only
+/// code is left (`"unsafe permissions"` in a message is not code).
+fn code_only(source: &str) -> String {
+    let chars: Vec<char> = source.chars().collect();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if c == '/' && next == Some('/') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if c == '/' && next == Some('*') {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i += 2;
+            out.push(' ');
+        } else if c == '"' || (c == 'r' && matches!(next, Some('"' | '#'))) {
+            // A string, raw or not: skipped to its end.
+            let mut hashes = 0;
+            if c == 'r' {
+                i += 1;
+                while chars.get(i) == Some(&'#') {
+                    hashes += 1;
+                    i += 1;
+                }
+                if chars.get(i) != Some(&'"') {
+                    out.push('r');
+                    continue;
+                }
+            }
+            i += 1;
+            while i < chars.len() {
+                if c != 'r' && chars[i] == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == '"' && (0..hashes).all(|k| chars.get(i + 1 + k) == Some(&'#')) {
+                    i += 1 + hashes;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str("\"\"");
+        } else if c == '\'' && (chars.get(i + 2) == Some(&'\'') || next == Some('\\')) {
+            // A character literal (not a lifetime).
+            i += 1;
+            while i < chars.len() && chars[i] != '\'' {
+                i += if chars[i] == '\\' { 2 } else { 1 };
+            }
+            i += 1;
+            out.push(' ');
+        } else {
+            out.push(c);
+            i += 1;
+        }
     }
-    p
+    out
 }
 
-/// The patterns found in `source`, ignoring `//` comments.
+/// The words of [`WORDS`] found in `source`'s code, and `#[path`.
 fn offences(source: &str) -> Vec<String> {
-    let patterns = patterns();
-    let mut found = Vec::new();
-    for line in source.lines() {
-        let code = line.split("//").next().unwrap_or("");
-        for p in &patterns {
-            // A whole word only: `home_unsafe {` is a field, not an unsafe block.
-            let whole = code.match_indices(p.as_str()).any(|(at, _)| {
-                !code[..at]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
-            });
-            if whole {
-                found.push(p.clone());
-            }
-        }
+    let code = code_only(source);
+    let mut found: Vec<String> = code
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|w| WORDS.contains(w))
+        .map(str::to_owned)
+        .collect();
+    if code.replace(char::is_whitespace, "").contains("#[path") {
+        found.push("#[path".into());
     }
     found
 }
@@ -55,9 +108,7 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).expect("read dir") {
         let path = entry.expect("entry").path();
         if path.is_dir() {
-            if path.file_name().is_some_and(|n| n != "target") {
-                rust_files(&path, out);
-            }
+            rust_files(&path, out);
         } else if path.extension().is_some_and(|e| e == "rs") {
             out.push(path);
         }
@@ -65,12 +116,56 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 #[test]
-fn the_patterns_catch_each_form_and_skip_comments() {
-    let (u, m) = ("unsafe", "msg_send");
-    let sample = format!(
-        "let x = {u} {{ f() }};\n{u} fn g() {{}}\n#[{u}(no_mangle)]\n#![allow({u}_code)]\n{m}![a, b];\n// {u} {{ in a comment }}\nif home_{u} {{}}\n"
-    );
-    assert_eq!(offences(&sample).len(), 5, "{:?}", offences(&sample));
+fn every_form_is_caught_and_comments_and_strings_are_not() {
+    let u = "unsafe";
+    let caught = [
+        format!("let x = {u} {{ f() }};"),
+        format!("let x = {u}{{ f() }};"),
+        format!("let x = {u}\n{{ f() }};"),
+        format!("{u} fn g() {{}}"),
+        format!("#[{u}(no_mangle)]"),
+        format!("#[cfg_attr(all(), {u}(no_mangle))]"),
+        format!("#![allow({u}_code)]"),
+        format!("#[expect({u}_code)]"),
+        format!("#[allow(dead_code, {u}_code, reason = \"x\")]"),
+        "msg_send![a, b];".into(),
+        format!("f(\"http://x\", {u} {{ g() }});"),
+        "include!(\"x.inc\");".into(),
+        "#[path = \"x.inc\"]\nmod m;".into(),
+    ];
+    for code in &caught {
+        assert!(!offences(code).is_empty(), "missed: {code}");
+    }
+    let fine = [
+        format!("// {u} {{ in a comment }}"),
+        format!("/* {u} {{ }} */ let a = 1;"),
+        format!("if home_{u} {{}}"),
+        format!("let s = \"{u} permissions\";"),
+        format!("let s = r#\"{u} {{ }}\"#;"),
+        format!("let c = '\"'; let s = \"{u}\";"),
+        "fn f<'a>(x: &'a str) {}".into(),
+    ];
+    for code in &fine {
+        assert!(
+            offences(code).is_empty(),
+            "wrongly caught: {code}: {:?}",
+            offences(code)
+        );
+    }
+}
+
+#[test]
+fn every_crate_uses_the_workspace_lints() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    for entry in std::fs::read_dir(crates).expect("crates") {
+        let manifest = entry.expect("entry").path().join("Cargo.toml");
+        let text = std::fs::read_to_string(&manifest).expect("Cargo.toml");
+        assert!(
+            text.contains("[lints]\nworkspace = true"),
+            "{} must have [lints] workspace = true",
+            manifest.display()
+        );
+    }
 }
 
 #[test]

@@ -277,6 +277,8 @@ impl Service<'_> {
     pub fn disable(&self, io: &mut Out<'_>) -> Result<(), CmdError> {
         if self.loaded()?.is_some() {
             self.bootout()?;
+        } else {
+            self.refuse_hand_started()?;
         }
         remove_if_there(&self.plist)?;
         remove_if_there(&self.session_plist)?;
@@ -389,10 +391,20 @@ impl Service<'_> {
     /// `utter stop`: ends utter now, as Quit in its menu does (exit 0, which launchd does
     /// not restart). A running job gets its 15 s grace first. Login start is unchanged.
     pub fn stop(&self, io: &mut Out<'_>) -> Result<(), CmdError> {
-        let Some(Some(pid)) = self.loaded()? else {
-            self.refuse_hand_started()?;
-            writeln!(io.out, "utter is not running.")?;
-            return Ok(());
+        let pid = match self.loaded()? {
+            None => {
+                self.refuse_hand_started()?;
+                writeln!(io.out, "utter is not running.")?;
+                return Ok(());
+            }
+            // Loaded with no process: stopped by Quit, or between launchd's retries of a
+            // start that keeps failing. Unloading ends such a loop; `start` loads it again.
+            Some(None) => {
+                self.bootout()?;
+                writeln!(io.out, "utter stopped; {}.", self.again())?;
+                return Ok(());
+            }
+            Some(Some(pid)) => pid,
         };
         if busy(self.home) {
             writeln!(
@@ -407,13 +419,17 @@ impl Service<'_> {
                 STOP_WAIT.as_secs()
             )));
         }
-        let again = if self.login_on() {
+        writeln!(io.out, "utter stopped; {}.", self.again())?;
+        Ok(())
+    }
+
+    /// How utter comes back after a stop.
+    fn again(&self) -> &'static str {
+        if self.login_on() {
             "it starts again at login, or with `utter start`"
         } else {
             "`utter start` starts it again"
-        };
-        writeln!(io.out, "utter stopped; {again}.")?;
-        Ok(())
+        }
     }
 
     /// `utter restart`: a new utter process (how a rebuilt utter is put to use). The old
@@ -422,8 +438,10 @@ impl Service<'_> {
         let Some(running) = self.loaded()? else {
             return self.start(io);
         };
-        // A changed program path needs the service reloaded, not just restarted.
-        if self.write_plist()? {
+        // A changed program path, or a loaded entry from before `--launchd`, needs the
+        // service reloaded, not just restarted.
+        let (_, print) = self.launchctl(&["print", &self.target()])?;
+        if self.write_plist()? || loaded_entry_outdated(&print) {
             self.bootout()?;
             self.bootstrap()?;
             return self.wait_started(None, io);
@@ -476,6 +494,17 @@ impl Service<'_> {
         }
         Ok(())
     }
+}
+
+/// Whether `launchctl print` shows the loaded job running utter without `--launchd`
+/// (an entry from before Stage B). `false` when the arguments are not shown.
+fn loaded_entry_outdated(print: &str) -> bool {
+    let Some(start) = print.find("arguments = {") else {
+        return false;
+    };
+    let block = &print[start..];
+    let block = &block[..block.find('}').unwrap_or(block.len())];
+    !block.lines().any(|l| l.trim() == "--launchd")
 }
 
 /// Removes a file; a missing one is fine. Returns whether there was one.
@@ -944,9 +973,51 @@ mod tests {
         );
         assert!(!calls.iter().any(|c| c.starts_with("bootout")), "{calls:?}");
         assert!(s.plist.exists());
+        let (_, r) = run(|io| service(&s, &fake).stop(io));
+        r.expect("a second stop unloads the stopped job");
         let (out, r) = run(|io| service(&s, &fake).stop(io));
-        r.expect("second stop");
+        r.expect("third stop");
         assert!(out.contains("not running"), "{out}");
+    }
+
+    #[test]
+    fn stop_between_failed_starts_ends_the_restart_loop() {
+        // A start that keeps failing is loaded with no process between launchd's retries.
+        let s = setup();
+        let fake = Fake::new(Some(None));
+        let (out, r) = run(|io| service(&s, &fake).stop(io));
+        r.expect("stop");
+        assert!(out.contains("utter stopped"), "{out}");
+        assert!(
+            fake.calls()
+                .contains(&"bootout gui/501/local.utter".to_owned()),
+            "{:?}",
+            fake.calls()
+        );
+    }
+
+    #[test]
+    fn disable_says_so_when_a_hand_started_utter_runs() {
+        let s = setup();
+        let fake = Fake::new(None);
+        let utter = crate::client::tests::fake_utter(|_| {
+            crate::client::tests::json_reply(200, &serde_json::json!({"state": "ready"}))
+        });
+        std::fs::rename(&utter.socket, s.home.socket()).expect("socket into the home");
+        let (_, r) = run(|io| service(&s, &fake).disable(io));
+        assert!(r.is_err_and(|e| e.0.contains("started by hand")));
+    }
+
+    #[test]
+    fn a_loaded_entry_without_the_launchd_flag_is_outdated() {
+        let old = "{\n\targuments = {\n\t\t/x/utter.app/Contents/MacOS/utter\n\t\tdaemon\n\t}\n\tpid = 4\n}";
+        let new = "{\n\targuments = {\n\t\t/x/utter\n\t\tdaemon\n\t\t--launchd\n\t}\n}";
+        assert!(loaded_entry_outdated(old));
+        assert!(!loaded_entry_outdated(new));
+        assert!(
+            !loaded_entry_outdated("{\n\tpid = 4\n}"),
+            "no arguments shown: unknown"
+        );
     }
 
     #[test]

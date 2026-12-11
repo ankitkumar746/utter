@@ -1,6 +1,7 @@
 //! utter's menu bar app. Its decisions are plain Rust, tested without a Mac session;
 //! the macOS calls live in `macos/`.
 
+pub mod crash_guard;
 pub mod handover;
 #[cfg(target_os = "macos")]
 mod icons;
@@ -32,6 +33,7 @@ mod run {
         rt: &tokio::runtime::Handle,
         handle: ControlHandle,
         history: PathBuf,
+        state_dir: PathBuf,
     ) -> Result<(), String> {
         use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
         let mtm = objc2::MainThreadMarker::new().ok_or("not on the main thread")?;
@@ -39,9 +41,11 @@ mod run {
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
         // tray-icon builds the status item once the run loop is running.
         dispatch2::DispatchQueue::main().exec_async(move || {
+            crate::crash_guard::begin(&state_dir);
             if let Err(e) = tray::build(&first, handle, history) {
                 eprintln!("utter: no menu bar icon ({e}); utter keeps running without it");
             }
+            crate::crash_guard::done(&state_dir);
         });
         rt.spawn(async move {
             while status.changed().await.is_ok() {

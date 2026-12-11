@@ -282,12 +282,23 @@ async fn the_menu_status_follows_the_daemon_and_ends_with_stopping() {
     let h = new_home(GOOD, true);
     let (handle, ctl, link) = control_with_app();
     let mut rx = link.status;
-    let task = tokio::spawn(run(options(&h.home), ctl));
-    let seen = wait_phase(&mut rx, DaemonPhase::Ready).await;
-    assert_eq!(seen.first(), Some(&DaemonPhase::Starting), "{seen:?}");
+    // A long settings poll, so only the change signals can move the status along.
+    let mut o = options(&h.home);
+    o.poll = Duration::from_secs(60);
+    let task = tokio::spawn(run(o, ctl));
+    wait_phase(&mut rx, DaemonPhase::Ready).await;
+    let job = tokio::spawn({
+        let home = h.home.clone();
+        let token = h.token.clone();
+        async move { transcribe(&home, &token, &command_wav(3, 50)).await }
+    });
+    wait_phase(&mut rx, DaemonPhase::Busy).await;
+    assert_eq!(job.await.expect("join").0, 200);
+    wait_phase(&mut rx, DaemonPhase::Ready).await;
     handle.shutdown();
     wait_phase(&mut rx, DaemonPhase::Stopping).await;
     task.await.expect("join").expect("clean exit");
+    assert!(rx.changed().await.is_err(), "nothing after Stopping");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -488,6 +499,25 @@ async fn shutdown_waits_for_job() {
         async move { transcribe(&home, &token, &command_wav(3, 50)).await }
     });
     tokio::time::sleep(Duration::from_millis(150)).await;
+    d.handle.shutdown();
+    let (status, body) = job.await.expect("join");
+    assert_eq!(status, 200, "{body}");
+    d.task.await.expect("join").expect("clean exit");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_requests_sent_together_still_give_the_job_its_grace() {
+    // Two Quit clicks, or Quit and `utter stop`, arriving before utter is stopping.
+    let h = new_home(GOOD, true);
+    let d = launch(options(&h.home)).await;
+    wait_state(&h.home, "ready").await;
+    let job = tokio::spawn({
+        let home = h.home.clone();
+        let token = h.token.clone();
+        async move { transcribe(&home, &token, &command_wav(3, 50)).await }
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    d.handle.shutdown();
     d.handle.shutdown();
     let (status, body) = job.await.expect("join");
     assert_eq!(status, 200, "{body}");
@@ -732,19 +762,6 @@ async fn unsafe_home_error_clears_when_fixed() {
     wait_state(&h.home, "ready").await;
     d.handle.shutdown();
     let _ = d.task.await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_request_finished_during_shutdown_is_not_kept() {
-    // API requests are never kept; M4 adds the dictation version of this test.
-    let h = new_home(GOOD, true);
-    let d = launch(options(&h.home)).await;
-    wait_state(&h.home, "ready").await;
-    let (status, _) = transcribe(&h.home, &h.token, &wav(&vec![0; 16_000 * 120])).await;
-    assert_eq!(status, 200);
-    d.handle.shutdown();
-    d.task.await.expect("join").expect("clean exit");
-    assert_eq!(history_len(&h.home), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

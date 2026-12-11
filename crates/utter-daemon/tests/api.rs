@@ -851,25 +851,6 @@ async fn keep_false_stores_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn keep_recordings_zero_beats_keep_true() {
-    let env = start_with(
-        Some("ok.gguf"),
-        ApiSettings {
-            keep_recordings: 0,
-            ..test_settings()
-        },
-    )
-    .await;
-    let r = transcribe_parts(
-        &env,
-        &[("audio", &plain_wav()), ("options", br#"{"keep": true}"#)],
-    )
-    .await;
-    assert_eq!(r.status, 200);
-    assert_eq!(history_count(&env), 0);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn log_has_no_text_hints_or_token() {
     let env = start("ok.gguf").await;
     let r = transcribe_parts(

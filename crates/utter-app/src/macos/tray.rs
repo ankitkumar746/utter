@@ -8,7 +8,7 @@ use objc2_app_kit::NSPasteboard;
 use objc2_foundation::NSString;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{TrayIcon, TrayIconBuilder};
-use utter_daemon::app_status::AppStatus;
+use utter_daemon::app_status::{AppStatus, DaemonPhase};
 use utter_daemon::daemon::ControlHandle;
 
 use crate::menu::{Change, Icon, MenuView, changes, view};
@@ -69,6 +69,13 @@ pub fn build(first: &AppStatus, handle: ControlHandle, history: PathBuf) -> Resu
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
         if e.id == quit_id {
             handle.shutdown();
+            // Show it at once, so a second click cannot happen while the daemon is busy.
+            dispatch2::DispatchQueue::main().exec_async(|| {
+                update(&AppStatus {
+                    phase: DaemonPhase::Stopping,
+                    has_last: false,
+                });
+            });
         } else if e.id == copy_id {
             let dir = history.clone();
             // Reading history is file work: not on the main thread.

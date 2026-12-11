@@ -119,10 +119,17 @@ mv -f "$LINK.new" "$LINK"
 echo "Installed $APP (version $VERSION)."
 
 # 8. Put the new build to use when utter is running; a stopped utter stays stopped.
-if "$LAUNCHCTL" print "gui/$(id -u)/$ID" >/dev/null 2>&1; then
+# (Captured first: `print | grep -q` can fail on SIGPIPE under pipefail.)
+printed=$("$LAUNCHCTL" print "gui/$(id -u)/$ID" 2>/dev/null) || printed=""
+if [[ "$printed" =~ $'\n'[[:space:]]*pid\ =\ [0-9]+ ]]; then
     "$APP/Contents/MacOS/utter" restart
 else
-    # Installed but stopped: point the service at the new app without starting it.
+    if [[ -n "$printed" ]]; then
+        # Loaded but not running (Quit or `utter stop`): unload the old build's entry,
+        # so nothing starts it until you do.
+        "$APP/Contents/MacOS/utter" stop >/dev/null
+    fi
+    # Point the entries at the new app without starting it.
     "$APP/Contents/MacOS/utter" service refresh
     echo "utter is not running; \`utter start\` starts the new build."
 fi

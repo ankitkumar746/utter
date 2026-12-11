@@ -354,7 +354,26 @@ fn main() -> ExitCode {
             };
             if utter_app::handover::decide(facts) == utter_app::handover::Start::AskLaunchd {
                 // Finder or System Settings opened utter.app: the same as `utter start`.
-                with_service(|svc, io| svc.start(io))
+                // Nobody sees this process's output, so a failure is a notification.
+                let result = home().and_then(|home| {
+                    service::require_default_home(&home)?;
+                    if !home.root().exists() {
+                        return Err(cmd::CmdError(
+                            "utter is not set up yet; run `utter setup` in Terminal".into(),
+                        ));
+                    }
+                    let parts = service_parts()?;
+                    let (mut out, mut err) = (std::io::sink(), std::io::sink());
+                    parts.service(&home).start(&mut cmd::Out {
+                        out: &mut out,
+                        err: &mut err,
+                    })
+                });
+                if let Err(cmd::CmdError(message)) = &result {
+                    let text = format!("utter could not start: {message}");
+                    utter_daemon::notify::Notifier::Osascript.show(&text, None);
+                }
+                finish(result)
             } else {
                 eprintln!("utter: no command given; run `utter --help`");
                 ExitCode::from(2)
@@ -574,7 +593,6 @@ fn run_worker() -> ExitCode {
     utter_daemon::worker::worker_main(utter_engine::transcribe_cpp::TranscribeCpp::new)
 }
 
-/// The daemon, in the foreground, until SIGTERM or SIGINT.
 /// Whether utter's home is the default `~/.utter` (no `UTTER_HOME` elsewhere).
 fn default_home() -> bool {
     utter_core::paths::UtterHome::resolve()
@@ -593,15 +611,28 @@ fn opened_as_app() -> bool {
 fn run_daemon(launchd: bool, no_ui: bool) -> ExitCode {
     use utter_app::handover::{Facts, Start, decide};
     let default = default_home();
+    let wants_menu = launchd && default && !no_ui;
+    let has_window_server = wants_menu && window_server();
+    if wants_menu && !has_window_server {
+        eprintln!("utter: no window server in this session; running without the menu bar icon");
+    }
     let facts = Facts {
         daemon_cmd: true,
         launchd_flag: launchd,
         no_ui,
         default_home: default,
         opened_as_app: false,
-        window_server: launchd && default && !no_ui && window_server(),
+        window_server: has_window_server,
     };
     match decide(facts) {
+        // launchd's own job from an entry older than `--launchd`: asking launchd to start
+        // it would find itself. Say what fixes it, and exit 0 so launchd does not loop.
+        Start::AskLaunchd
+            if std::env::var_os("XPC_SERVICE_NAME").is_some_and(|s| s == service::LABEL) =>
+        {
+            eprintln!("utter: the login entry is from an older utter; run `utter restart`");
+            ExitCode::SUCCESS
+        }
         Start::AskLaunchd => with_service(|svc, io| svc.start(io)),
         Start::RunHeadless | Start::Usage => run_daemon_here(launchd, false),
         Start::RunWithMenu => run_daemon_here(launchd, true),
@@ -655,6 +686,17 @@ fn run_daemon_here(launchd: bool, menu: bool) -> ExitCode {
     }
     let config_file = home.config_file();
     let history = home.history_dir();
+    let state_dir = home.state_dir();
+    let menu = menu
+        && {
+            let crashed = utter_app::crash_guard::crashed_last_time(&state_dir);
+            if crashed {
+                eprintln!(
+                    "utter: the menu bar icon crashed utter last time; running without it until the next start"
+                );
+            }
+            !crashed
+        };
     let mut opts = DaemonOptions::new(
         home,
         WorkerSpawn {
@@ -670,7 +712,7 @@ fn run_daemon_here(launchd: bool, menu: bool) -> ExitCode {
     if !menu {
         return ExitCode::from(runtime.block_on(daemon));
     }
-    menu_and_daemon(runtime, daemon, link, handle, history)
+    menu_and_daemon(runtime, daemon, link, handle, history, state_dir)
 }
 
 #[cfg(target_os = "macos")]
@@ -680,6 +722,7 @@ fn menu_and_daemon(
     mut link: utter_daemon::daemon::AppLink,
     handle: utter_daemon::daemon::ControlHandle,
     history: std::path::PathBuf,
+    state_dir: std::path::PathBuf,
 ) -> ExitCode {
     let rt = runtime.handle().clone();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -704,7 +747,7 @@ fn menu_and_daemon(
         return ExitCode::from(done_rx.recv().unwrap_or(1));
     };
     std::thread::spawn(move || utter_app::exit_process(i32::from(done_rx.recv().unwrap_or(1))));
-    if let Err(e) = utter_app::run_menu(first, link.status, &rt, handle, history) {
+    if let Err(e) = utter_app::run_menu(first, link.status, &rt, handle, history, state_dir) {
         eprintln!("utter: no menu bar icon ({e})");
     }
     // Only reached without AppKit: wait for the daemon, which ends the process.
@@ -720,6 +763,7 @@ fn menu_and_daemon(
     _link: utter_daemon::daemon::AppLink,
     _handle: utter_daemon::daemon::ControlHandle,
     _history: std::path::PathBuf,
+    _state_dir: std::path::PathBuf,
 ) -> ExitCode {
     ExitCode::from(runtime.block_on(daemon))
 }
