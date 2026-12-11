@@ -267,3 +267,15 @@ fn install_accepts_an_applications_folder_the_admin_group_can_change() {
     let mode = std::fs::metadata(&apps).expect("apps").permissions().mode();
     assert_eq!(mode & 0o777, 0o775, "left as it was");
 }
+
+#[test]
+fn the_binary_carries_the_worker_id_for_its_own_shader_cache() {
+    // Inside the sandbox the worker cannot read utter.app's Info.plist, so Metal names its
+    // cache folder after this embedded id (M3 call e).
+    let bin = std::fs::read(env!("CARGO_BIN_EXE_utter")).expect("binary");
+    let needle = b"<string>local.utter.worker</string>";
+    assert!(
+        bin.windows(needle.len()).any(|w| w == needle),
+        "no embedded Info.plist with the worker id"
+    );
+}
