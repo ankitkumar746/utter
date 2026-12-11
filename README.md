@@ -34,10 +34,19 @@ To build from source you also need:
 
 ```sh
 git clone https://github.com/ankitkumar746/utter.git && cd utter
-brew bundle      # build tools (see Requirements)
-just install     # builds utter and puts it in ~/.cargo/bin
-utter setup      # checks the Mac, gets the model, starts utter at every login
+brew bundle          # build tools (see Requirements)
+just signing-setup   # once: makes utter's own code-signing identity
+just install         # builds and signs ~/Applications/utter.app
+utter setup          # checks the Mac, gets the model, starts utter at every login
 ```
+
+utter runs as a small signed app, `~/Applications/utter.app`, so that macOS remembers the
+permissions you give it (microphone, and later typing into other apps) across updates.
+`just signing-setup` makes a code-signing identity that never leaves your Mac, kept in
+its own keychain (`~/Library/Keychains/utter-signing.keychain-db`) with a password you
+choose; nothing else uses it. `just install` asks macOS for that password each time it
+signs a new build, then locks the keychain again. The `utter` command
+(`~/.cargo/bin/utter`) is a link to the app, so both are always the same build.
 
 `utter setup` asks before each step. It creates `~/.utter` (private to you) and a client
 token for the `utter` command itself, offers the default model's download (you accept
@@ -47,9 +56,12 @@ shows a one-time "Background Activity" notice for utter: that is the login servi
 `utter setup --yes` answers every step except the licence: setup asks for that at a
 terminal, and without one tells you to run `utter models download <model>`.
 
-To update: `git pull`, `just install`, then `utter restart`. To remove utter:
-`utter service uninstall`, delete `~/.cargo/bin/utter`, and delete `~/.utter` (models,
-tokens, settings and kept recordings).
+To update: `git pull`, then `just install` (it restarts utter if it is running).
+
+To remove utter: `just uninstall`. It removes the login service, the permissions macOS
+gave utter, the app and the `utter` link, then asks whether to also delete the signing
+keychain and `~/.utter` (models, tokens, settings and kept recordings); the answer
+defaults to keeping them.
 
 ## Using utter
 
