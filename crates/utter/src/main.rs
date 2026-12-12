@@ -608,7 +608,29 @@ fn run_setup(yes: bool) -> ExitCode {
         } else {
             None
         };
-        setup_cmd::setup(&mut ctx, yes, &mac, start)
+        // The menu bar app reports its grants a moment after utter starts.
+        let read = || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let p = doctor_cmd::trusted_permissions(&home, true);
+                if p.is_some() || std::time::Instant::now() >= deadline {
+                    return p;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        };
+        let mut open = |pane: utter_app::menu::Pane| {
+            let _ = std::process::Command::new("/usr/bin/open")
+                .arg(pane.url())
+                .status();
+        };
+        // Over SSH the Settings window would open on the Mac's own screen.
+        let at_screen = std::env::var_os("SSH_CONNECTION").is_none();
+        let mut guide = setup_cmd::Guide {
+            open: if at_screen { Some(&mut open) } else { None },
+            read: &read,
+        };
+        setup_cmd::setup(&mut ctx, yes, &mac, start, Some(&mut guide))
     });
     finish(result)
 }
