@@ -1,0 +1,397 @@
+//! The app's dictation flow: push-to-talk events in, microphone, sounds, the daemon and
+//! typed output out. Pure over [`Env`], so every path is tested without a microphone,
+//! a key tap or the clipboard.
+//!
+//! ```text
+//! key ─► Ptt ─► Action ─► Flow ─► Env (mic, sounds, tap, daemon, clipboard)
+//!                          ▲
+//!   daemon status, result, mic failure, restore timer
+//! ```
+
+use std::time::{Duration, Instant};
+
+use utter_core::config::Output as OutputKind;
+use utter_daemon::app_status::AppStatus;
+use utter_daemon::dictation::{Dictated, DictationError};
+
+use crate::output::{Output, Pasteboard, Pasted, Poster, RESTORE_DELAY, Reason, clean};
+use crate::ptt::{Action, Input, Ptt};
+
+/// The longest recording sent: 5 minutes of 16 kHz audio (the daemon refuses more).
+pub const MAX_SAMPLES: usize = 4_800_000;
+
+/// A sound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sound {
+    /// Listening (Tink).
+    Start,
+    /// Stopped listening (Pop).
+    Stop,
+    /// Something went wrong (Basso).
+    Fail,
+}
+
+/// Why the microphone gave nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicError {
+    /// No input device.
+    NoDevice,
+    /// Microphone access is not allowed.
+    Denied,
+    /// It failed or was lost (unplugged, AirPods away).
+    Lost,
+}
+
+/// Why a dictation gave no text, as the menu tells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// Microphone problem.
+    Mic(MicError),
+    /// A password field has focus (macOS secure input): nothing is recorded.
+    SecureInput,
+    /// The daemon gave no text.
+    Daemon(DictationError),
+    /// The text was not typed (it is in history: Copy last transcript).
+    NotDelivered(Reason),
+    /// Interrupted: locked, asleep, another user, or the key tap was lost.
+    Interrupted,
+}
+
+/// What the menu shows about dictation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// Dictation is turned off in settings.
+    Off,
+    /// Waiting for Right Option.
+    Idle,
+    /// Held and recording, waiting for the model (no start sound yet).
+    Loading,
+    /// Held, recording, start sound played.
+    Listening,
+    /// Waiting for text.
+    Transcribing,
+    /// The last dictation failed (until the next hold).
+    Failed(Failure),
+}
+
+/// What happened, besides keys.
+#[derive(Debug)]
+pub enum Event {
+    /// A push-to-talk input.
+    Key(Input),
+    /// The daemon's status changed.
+    Status(AppStatus),
+    /// The daemon answered dictation `seq`.
+    Transcribed(u64, Result<Dictated, DictationError>),
+    /// The microphone failed during a recording.
+    MicFailed,
+    /// [`Env::restore_after`]'s time has come.
+    RestoreDue,
+}
+
+/// Everything the flow acts on.
+pub trait Env {
+    /// Opens the microphone and starts recording.
+    fn mic_open(&mut self) -> Result<(), MicError>;
+    /// Stops recording: 16 kHz mono samples (what was captured before a failure too).
+    fn mic_stop(&mut self) -> Result<Vec<i16>, MicError>;
+    /// Stops recording and drops the audio.
+    fn mic_discard(&mut self);
+    /// Turns the short KeyDown tap on or off.
+    fn keydown_tap(&mut self, on: bool);
+    /// Plays a sound.
+    fn play(&mut self, sound: Sound);
+    /// Whether a password field has focus (secure input on).
+    fn secure_input(&self) -> bool;
+    /// Whether this user's session is on screen and unlocked (read just before typing).
+    fn session_ok(&self) -> bool;
+    /// Asks the daemon to load the model.
+    fn warm(&mut self);
+    /// Sends a recording; false if the daemon's queue is full.
+    fn transcribe(&mut self, seq: u64, wav: Vec<u8>) -> bool;
+    /// The clipboard and the key poster.
+    fn output(&mut self) -> (&mut dyn Pasteboard, &dyn Poster);
+    /// Sends [`Event::RestoreDue`] after `delay`.
+    fn restore_after(&mut self, delay: Duration);
+}
+
+/// This hold's microphone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    /// No hold.
+    None,
+    /// Not recording; the reason shows once the hold is confirmed.
+    Refused(Failure),
+    /// Recording.
+    Recording { confirmed: bool, started: bool },
+}
+
+/// The flow's state.
+#[derive(Debug)]
+pub struct Flow {
+    ptt: Ptt,
+    hold: Hold,
+    status: Option<AppStatus>,
+    output: Output,
+    /// The last dictation sent.
+    seq: u64,
+    /// Results up to this one are not typed (interrupted after they were sent).
+    drop_upto: u64,
+    /// Sent and not answered.
+    waiting: u32,
+    failed: Option<Failure>,
+}
+
+impl Default for Flow {
+    fn default() -> Self {
+        Flow {
+            ptt: Ptt::default(),
+            hold: Hold::None,
+            status: None,
+            output: Output::default(),
+            seq: 0,
+            drop_upto: 0,
+            waiting: 0,
+            failed: None,
+        }
+    }
+}
+
+impl Flow {
+    /// What the menu shows.
+    pub fn phase(&self) -> Phase {
+        if !self.on() {
+            return Phase::Off;
+        }
+        match self.hold {
+            Hold::Recording {
+                confirmed: true,
+                started,
+            } => {
+                return if started {
+                    Phase::Listening
+                } else {
+                    Phase::Loading
+                };
+            }
+            Hold::None | Hold::Refused(_) | Hold::Recording { .. } => {}
+        }
+        if self.waiting > 0 {
+            return Phase::Transcribing;
+        }
+        match self.failed {
+            Some(f) => Phase::Failed(f),
+            None => Phase::Idle,
+        }
+    }
+
+    fn on(&self) -> bool {
+        self.status.as_ref().is_none_or(|s| s.dictation.on)
+    }
+
+    fn sounds(&self) -> bool {
+        self.status.as_ref().is_none_or(|s| s.dictation.sounds)
+    }
+
+    fn loaded(&self) -> bool {
+        self.status.as_ref().is_some_and(|s| s.loaded)
+    }
+
+    fn play(&self, env: &mut dyn Env, sound: Sound) {
+        if self.sounds() {
+            env.play(sound);
+        }
+    }
+
+    fn fail(&mut self, env: &mut dyn Env, failure: Failure) {
+        self.failed = Some(failure);
+        self.play(env, Sound::Fail);
+    }
+
+    /// Handles one event.
+    pub fn handle(&mut self, env: &mut dyn Env, event: Event, now: Instant) {
+        match event {
+            Event::Key(input) => {
+                if !self.on() && self.hold == Hold::None {
+                    return;
+                }
+                for action in self.ptt.on(input, now) {
+                    self.act(env, action);
+                }
+            }
+            Event::Status(status) => {
+                let was_on = self.on();
+                self.status = Some(status);
+                if was_on && !self.on() {
+                    self.drop_hold(env);
+                }
+                self.maybe_start(env);
+            }
+            Event::Transcribed(seq, result) => {
+                self.waiting = self.waiting.saturating_sub(1);
+                if seq <= self.drop_upto {
+                    return;
+                }
+                self.deliver(env, result);
+            }
+            Event::MicFailed => {
+                if matches!(self.hold, Hold::Recording { .. }) {
+                    env.mic_discard();
+                    self.hold = Hold::Refused(Failure::Mic(MicError::Lost));
+                    self.fail(env, Failure::Mic(MicError::Lost));
+                }
+            }
+            Event::RestoreDue => {
+                let (pb, _) = env.output();
+                self.output.restore(pb);
+            }
+        }
+    }
+
+    /// Before utter exits: put the user's clipboard back now.
+    pub fn shutdown(&mut self, env: &mut dyn Env) {
+        self.drop_hold(env);
+        self.drop_upto = self.seq;
+        let (pb, _) = env.output();
+        self.output.restore(pb);
+    }
+
+    fn drop_hold(&mut self, env: &mut dyn Env) {
+        if matches!(self.hold, Hold::Recording { .. }) {
+            env.mic_discard();
+        }
+        self.hold = Hold::None;
+        self.ptt = Ptt::default();
+        env.keydown_tap(false);
+    }
+
+    fn act(&mut self, env: &mut dyn Env, action: Action) {
+        match action {
+            Action::OpenMic => {
+                self.failed = None;
+                self.hold = if env.secure_input() {
+                    Hold::Refused(Failure::SecureInput)
+                } else {
+                    match env.mic_open() {
+                        Ok(()) => Hold::Recording {
+                            confirmed: false,
+                            started: false,
+                        },
+                        Err(e) => Hold::Refused(Failure::Mic(e)),
+                    }
+                };
+            }
+            Action::KeyDownTap(on) => env.keydown_tap(on),
+            Action::Confirm => match self.hold {
+                Hold::Refused(f) => self.fail(env, f),
+                Hold::Recording { .. } => {
+                    self.hold = Hold::Recording {
+                        confirmed: true,
+                        started: false,
+                    };
+                    if !self.loaded() {
+                        env.warm();
+                    }
+                    self.maybe_start(env);
+                }
+                Hold::None => {}
+            },
+            Action::CancelQuiet => {
+                if matches!(self.hold, Hold::Recording { .. }) {
+                    env.mic_discard();
+                }
+                self.hold = Hold::None;
+            }
+            Action::Discard => {
+                let was = self.hold;
+                if matches!(was, Hold::Recording { .. }) {
+                    env.mic_discard();
+                }
+                self.hold = Hold::None;
+                self.drop_upto = self.seq;
+                if matches!(
+                    was,
+                    Hold::Recording {
+                        confirmed: true,
+                        ..
+                    }
+                ) {
+                    self.fail(env, Failure::Interrupted);
+                }
+            }
+            Action::Stop => {
+                let was = self.hold;
+                self.hold = Hold::None;
+                if let Hold::Recording { .. } = was {
+                    let samples = env.mic_stop();
+                    self.play(env, Sound::Stop);
+                    match samples {
+                        Ok(mut samples) => {
+                            samples.truncate(MAX_SAMPLES);
+                            self.send(env, &samples);
+                        }
+                        Err(e) => self.fail(env, Failure::Mic(e)),
+                    }
+                }
+            }
+        }
+    }
+
+    fn maybe_start(&mut self, env: &mut dyn Env) {
+        if let Hold::Recording {
+            confirmed: true,
+            started: false,
+        } = self.hold
+            && self.loaded()
+        {
+            self.hold = Hold::Recording {
+                confirmed: true,
+                started: true,
+            };
+            self.play(env, Sound::Start);
+        }
+    }
+
+    fn send(&mut self, env: &mut dyn Env, samples: &[i16]) {
+        if samples.is_empty() {
+            self.fail(env, Failure::Daemon(DictationError::Empty));
+            return;
+        }
+        self.seq += 1;
+        if env.transcribe(self.seq, utter_core::wav::wav_bytes(samples)) {
+            self.waiting += 1;
+        } else {
+            self.fail(env, Failure::Daemon(DictationError::Busy));
+        }
+    }
+
+    fn deliver(&mut self, env: &mut dyn Env, result: Result<Dictated, DictationError>) {
+        let text = match result {
+            Ok(done) => clean(&done.text),
+            Err(e) => return self.fail(env, Failure::Daemon(e)),
+        };
+        if text.is_empty() {
+            return self.fail(env, Failure::Daemon(DictationError::Empty));
+        }
+        if !env.session_ok() {
+            return self.fail(env, Failure::Interrupted);
+        }
+        let kind = self
+            .status
+            .as_ref()
+            .map_or(OutputKind::Type, |s| s.dictation.output);
+        let (pb, post) = env.output();
+        match kind {
+            OutputKind::Clipboard => self.output.copy(pb, &text),
+            OutputKind::Type => match self.output.paste(pb, post, &text) {
+                Pasted::Typed => env.restore_after(RESTORE_DELAY),
+                Pasted::OnClipboard(_) => {}
+                Pasted::NotDelivered(reason) => self.fail(env, Failure::NotDelivered(reason)),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "dictation_tests.rs"]
+mod tests;

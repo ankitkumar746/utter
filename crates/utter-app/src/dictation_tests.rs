@@ -1,0 +1,480 @@
+use std::cell::Cell;
+
+use utter_daemon::app_status::{DaemonPhase, DictationSettings};
+
+use super::*;
+use crate::output::{Item, Snapshot};
+use crate::ptt::{GRACE, TAP};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Call {
+    MicOpen,
+    MicStop,
+    MicDiscard,
+    Tap(bool),
+    Play(Sound),
+    Warm,
+    Send(u64, usize),
+    Paste(String),
+    Restore,
+    RestoreAfter,
+}
+
+struct Fake {
+    calls: Vec<Call>,
+    mic: Result<(), MicError>,
+    samples: Result<Vec<i16>, MicError>,
+    secure: bool,
+    session: bool,
+    queue_full: bool,
+    may_post: bool,
+    clip: String,
+    count: Cell<i64>,
+}
+
+impl Default for Fake {
+    fn default() -> Self {
+        Fake {
+            calls: vec![],
+            mic: Ok(()),
+            samples: Ok(vec![1; 16_000]),
+            secure: false,
+            session: true,
+            queue_full: false,
+            may_post: true,
+            clip: "user's".into(),
+            count: Cell::new(1),
+        }
+    }
+}
+
+impl Fake {
+    fn sounds(&self) -> Vec<Sound> {
+        self.calls
+            .iter()
+            .filter_map(|c| match c {
+                Call::Play(s) => Some(*s),
+                _ => None,
+            })
+            .collect()
+    }
+    fn has(&self, call: &Call) -> bool {
+        self.calls.contains(call)
+    }
+    fn pasted(&self) -> Vec<String> {
+        self.calls
+            .iter()
+            .filter_map(|c| match c {
+                Call::Paste(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+impl Pasteboard for Fake {
+    fn change_count(&self) -> i64 {
+        self.count.get()
+    }
+    fn snapshot(&self, _cap: usize) -> Snapshot {
+        Snapshot::Items {
+            items: vec![Item(vec![("text".into(), self.clip.clone().into_bytes())])],
+            skipped: 0,
+        }
+    }
+    fn write_text(&mut self, text: &str, _transient: bool) -> i64 {
+        self.clip = text.into();
+        self.calls.push(Call::Paste(text.into()));
+        self.count.set(self.count.get() + 1);
+        self.count.get()
+    }
+    fn restore(&mut self, items: &[Item]) {
+        self.clip = String::from_utf8(items[0].0[0].1.clone()).expect("utf8");
+        self.calls.push(Call::Restore);
+        self.count.set(self.count.get() + 1);
+    }
+}
+
+impl Poster for Fake {
+    fn may_post(&self) -> bool {
+        self.may_post
+    }
+    fn command_v(&self) -> bool {
+        true
+    }
+}
+
+impl Env for Fake {
+    fn mic_open(&mut self) -> Result<(), MicError> {
+        self.calls.push(Call::MicOpen);
+        self.mic
+    }
+    fn mic_stop(&mut self) -> Result<Vec<i16>, MicError> {
+        self.calls.push(Call::MicStop);
+        self.samples.clone()
+    }
+    fn mic_discard(&mut self) {
+        self.calls.push(Call::MicDiscard);
+    }
+    fn keydown_tap(&mut self, on: bool) {
+        self.calls.push(Call::Tap(on));
+    }
+    fn play(&mut self, sound: Sound) {
+        self.calls.push(Call::Play(sound));
+    }
+    fn secure_input(&self) -> bool {
+        self.secure
+    }
+    fn session_ok(&self) -> bool {
+        self.session
+    }
+    fn warm(&mut self) {
+        self.calls.push(Call::Warm);
+    }
+    fn transcribe(&mut self, seq: u64, wav: Vec<u8>) -> bool {
+        self.calls.push(Call::Send(seq, wav.len()));
+        !self.queue_full
+    }
+    fn output(&mut self) -> (&mut dyn Pasteboard, &dyn Poster) {
+        // A fake that is both: hand out the poster as a copy of its one flag.
+        let post: &dyn Poster = if self.may_post { &Allowed } else { &NotAllowed };
+        (self, post)
+    }
+    fn restore_after(&mut self, _delay: Duration) {
+        self.calls.push(Call::RestoreAfter);
+    }
+}
+
+struct Allowed;
+impl Poster for Allowed {
+    fn may_post(&self) -> bool {
+        true
+    }
+    fn command_v(&self) -> bool {
+        true
+    }
+}
+struct NotAllowed;
+impl Poster for NotAllowed {
+    fn may_post(&self) -> bool {
+        false
+    }
+    fn command_v(&self) -> bool {
+        true
+    }
+}
+
+fn status(loaded: bool) -> AppStatus {
+    AppStatus {
+        phase: DaemonPhase::Ready,
+        has_last: false,
+        loaded,
+        warming: false,
+        sandbox_on: true,
+        dictation: DictationSettings::default(),
+    }
+}
+
+struct T {
+    flow: Flow,
+    env: Fake,
+    now: Instant,
+}
+
+impl T {
+    fn new(loaded: bool) -> T {
+        let mut t = T {
+            flow: Flow::default(),
+            env: Fake::default(),
+            now: Instant::now(),
+        };
+        t.ev(Event::Status(status(loaded)));
+        t
+    }
+    fn ev(&mut self, e: Event) {
+        self.flow.handle(&mut self.env, e, self.now);
+    }
+    fn key(&mut self, i: Input) {
+        self.ev(Event::Key(i));
+    }
+    fn wait(&mut self, d: Duration) {
+        self.now += d;
+        self.key(Input::Tick);
+    }
+    /// Down, held past the tap time, released.
+    fn dictate(&mut self) {
+        self.key(Input::TriggerDown);
+        self.wait(TAP);
+        self.key(Input::TriggerUp);
+    }
+    fn answer(&mut self, seq: u64, text: &str) {
+        self.ev(Event::Transcribed(
+            seq,
+            Ok(Dictated {
+                id: utter_core::ids::id_from_parts(seq, [0; 10]),
+                text: text.into(),
+            }),
+        ));
+    }
+}
+
+#[test]
+fn a_hold_records_from_key_down_and_types_the_text() {
+    let mut t = T::new(true);
+    t.key(Input::TriggerDown);
+    assert_eq!(
+        t.env.calls[0],
+        Call::MicOpen,
+        "words before the ding are kept"
+    );
+    t.wait(TAP);
+    assert_eq!(t.flow.phase(), Phase::Listening);
+    t.key(Input::TriggerUp);
+    assert_eq!(t.flow.phase(), Phase::Transcribing);
+    assert_eq!(t.env.sounds(), vec![Sound::Start, Sound::Stop]);
+    let stop = t.env.calls.iter().position(|c| *c == Call::MicStop);
+    let pop = t
+        .env
+        .calls
+        .iter()
+        .position(|c| *c == Call::Play(Sound::Stop));
+    assert!(stop < pop, "the mic stops before the Pop is heard");
+    assert!(t.env.has(&Call::Send(1, 44 + 32_000)));
+    t.answer(1, "hello\nworld");
+    assert_eq!(t.env.pasted(), vec!["hello world"]);
+    assert!(t.env.has(&Call::RestoreAfter));
+    t.ev(Event::RestoreDue);
+    assert_eq!(t.env.clip, "user's", "clipboard put back");
+    assert_eq!(t.flow.phase(), Phase::Idle);
+}
+
+#[test]
+fn a_tap_does_nothing_audible() {
+    let mut t = T::new(true);
+    t.key(Input::TriggerDown);
+    t.key(Input::TriggerUp);
+    assert!(t.env.has(&Call::MicDiscard));
+    assert!(t.env.sounds().is_empty());
+    assert!(!t.env.calls.iter().any(|c| matches!(c, Call::Send(..))));
+    assert_eq!(t.flow.phase(), Phase::Idle);
+}
+
+#[test]
+fn the_start_sound_waits_for_the_model() {
+    let mut t = T::new(false);
+    t.key(Input::TriggerDown);
+    t.wait(TAP);
+    assert!(t.env.has(&Call::Warm));
+    assert_eq!(t.flow.phase(), Phase::Loading);
+    assert!(t.env.sounds().is_empty());
+    t.ev(Event::Status(status(true)));
+    assert_eq!(t.env.sounds(), vec![Sound::Start]);
+    assert_eq!(t.flow.phase(), Phase::Listening);
+    t.ev(Event::Status(status(true)));
+    assert_eq!(t.env.sounds(), vec![Sound::Start], "played once");
+}
+
+#[test]
+fn a_password_field_records_nothing_and_says_why() {
+    let mut t = T::new(true);
+    t.env.secure = true;
+    t.key(Input::TriggerDown);
+    assert!(!t.env.has(&Call::MicOpen));
+    t.wait(TAP);
+    assert_eq!(t.env.sounds(), vec![Sound::Fail]);
+    t.key(Input::TriggerUp);
+    assert_eq!(t.flow.phase(), Phase::Failed(Failure::SecureInput));
+    assert!(!t.env.calls.iter().any(|c| matches!(c, Call::Send(..))));
+}
+
+#[test]
+fn a_tap_in_a_password_field_is_silent() {
+    let mut t = T::new(true);
+    t.env.secure = true;
+    t.key(Input::TriggerDown);
+    t.key(Input::TriggerUp);
+    assert!(t.env.sounds().is_empty());
+}
+
+#[test]
+fn no_microphone_fails_when_the_hold_is_confirmed() {
+    let mut t = T::new(true);
+    t.env.mic = Err(MicError::NoDevice);
+    t.dictate();
+    assert_eq!(t.env.sounds(), vec![Sound::Fail]);
+    assert_eq!(
+        t.flow.phase(),
+        Phase::Failed(Failure::Mic(MicError::NoDevice))
+    );
+}
+
+#[test]
+fn the_microphone_lost_mid_hold_drops_the_dictation_and_the_next_works() {
+    let mut t = T::new(true);
+    t.key(Input::TriggerDown);
+    t.wait(TAP);
+    t.ev(Event::MicFailed);
+    assert!(t.env.has(&Call::MicDiscard));
+    t.key(Input::TriggerUp);
+    assert_eq!(t.flow.phase(), Phase::Failed(Failure::Mic(MicError::Lost)));
+    assert!(!t.env.calls.iter().any(|c| matches!(c, Call::Send(..))));
+    t.dictate();
+    assert!(t.env.has(&Call::Send(1, 44 + 32_000)));
+}
+
+#[test]
+fn locking_while_held_drops_it_with_a_fail_sound() {
+    let mut t = T::new(true);
+    t.key(Input::TriggerDown);
+    t.wait(TAP);
+    t.key(Input::SessionLost);
+    assert!(t.env.has(&Call::MicDiscard));
+    assert_eq!(t.flow.phase(), Phase::Failed(Failure::Interrupted));
+    t.key(Input::TriggerUp);
+    assert!(!t.env.calls.iter().any(|c| matches!(c, Call::Send(..))));
+}
+
+#[test]
+fn locking_while_transcribing_types_nothing() {
+    let mut t = T::new(true);
+    t.dictate();
+    t.key(Input::TriggerDown);
+    t.key(Input::SessionLost);
+    t.answer(1, "secret words");
+    assert!(
+        t.env.pasted().is_empty(),
+        "nothing typed after an interruption"
+    );
+    t.dictate();
+    t.answer(2, "later");
+    assert_eq!(t.env.pasted(), vec!["later"], "the next hold works");
+}
+
+#[test]
+fn a_locked_screen_at_typing_time_types_nothing() {
+    let mut t = T::new(true);
+    t.dictate();
+    t.env.session = false;
+    t.answer(1, "hello");
+    assert!(t.env.pasted().is_empty());
+    assert_eq!(t.flow.phase(), Phase::Failed(Failure::Interrupted));
+}
+
+#[test]
+fn a_second_hold_while_the_first_is_transcribing_keeps_their_order() {
+    let mut t = T::new(true);
+    t.dictate();
+    t.dictate();
+    assert!(t.env.has(&Call::Send(2, 44 + 32_000)));
+    t.answer(1, "one");
+    t.answer(2, "two");
+    assert_eq!(t.env.pasted(), vec!["one", "two"]);
+}
+
+#[test]
+fn a_full_queue_says_busy() {
+    let mut t = T::new(true);
+    t.env.queue_full = true;
+    t.dictate();
+    assert_eq!(
+        t.flow.phase(),
+        Phase::Failed(Failure::Daemon(DictationError::Busy))
+    );
+}
+
+#[test]
+fn nothing_heard_fails_with_a_sound() {
+    let mut t = T::new(true);
+    t.dictate();
+    t.ev(Event::Transcribed(1, Err(DictationError::Empty)));
+    assert_eq!(t.env.sounds().last(), Some(&Sound::Fail));
+    assert_eq!(
+        t.flow.phase(),
+        Phase::Failed(Failure::Daemon(DictationError::Empty))
+    );
+}
+
+#[test]
+fn sounds_off_plays_nothing() {
+    let mut t = T::new(true);
+    let mut s = status(true);
+    s.dictation.sounds = false;
+    t.ev(Event::Status(s));
+    t.dictate();
+    t.ev(Event::Transcribed(1, Err(DictationError::Empty)));
+    assert!(t.env.sounds().is_empty());
+    assert_eq!(
+        t.flow.phase(),
+        Phase::Failed(Failure::Daemon(DictationError::Empty)),
+        "the menu still says why"
+    );
+}
+
+#[test]
+fn dictation_off_ignores_the_key_and_drops_a_hold() {
+    let mut t = T::new(true);
+    t.key(Input::TriggerDown);
+    let mut off = status(true);
+    off.dictation.on = false;
+    t.ev(Event::Status(off.clone()));
+    assert!(t.env.has(&Call::MicDiscard));
+    assert_eq!(t.flow.phase(), Phase::Off);
+    let before = t.env.calls.len();
+    t.dictate();
+    assert_eq!(t.env.calls.len(), before, "no mic, no tap");
+}
+
+#[test]
+fn clipboard_output_only_copies() {
+    let mut t = T::new(true);
+    let mut s = status(true);
+    s.dictation.output = OutputKind::Clipboard;
+    t.ev(Event::Status(s));
+    t.dictate();
+    t.answer(1, "hello");
+    assert_eq!(t.env.clip, "hello");
+    assert!(!t.env.has(&Call::RestoreAfter));
+}
+
+#[test]
+fn no_accessibility_leaves_the_text_on_the_clipboard() {
+    let mut t = T::new(true);
+    t.env.may_post = false;
+    t.dictate();
+    t.answer(1, "hello");
+    assert_eq!(t.env.clip, "hello");
+    assert_eq!(t.flow.phase(), Phase::Idle);
+}
+
+#[test]
+fn quitting_puts_the_clipboard_back_and_types_nothing_more() {
+    let mut t = T::new(true);
+    t.dictate();
+    t.answer(1, "one");
+    t.dictate();
+    t.flow.shutdown(&mut t.env);
+    assert_eq!(t.env.clip, "user's");
+    t.answer(2, "two");
+    assert_eq!(t.env.pasted(), vec!["one"]);
+}
+
+#[test]
+fn a_recording_is_cut_at_five_minutes() {
+    let mut t = T::new(true);
+    t.env.samples = Ok(vec![1; MAX_SAMPLES + 10]);
+    t.dictate();
+    assert!(t.env.has(&Call::Send(1, 44 + MAX_SAMPLES * 2)));
+}
+
+#[test]
+fn another_key_in_the_first_second_cancels_quietly() {
+    let mut t = T::new(true);
+    t.key(Input::TriggerDown);
+    t.wait(TAP);
+    t.key(Input::OtherKey);
+    assert!(t.env.has(&Call::MicDiscard));
+    assert!(t.env.has(&Call::Tap(false)));
+    t.wait(GRACE);
+    t.key(Input::TriggerUp);
+    assert!(!t.env.calls.iter().any(|c| matches!(c, Call::Send(..))));
+}

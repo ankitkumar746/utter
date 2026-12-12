@@ -2,6 +2,7 @@
 //! the macOS calls live in `macos/`.
 
 pub mod crash_guard;
+pub mod dictation;
 pub mod handover;
 #[cfg(target_os = "macos")]
 mod icons;
