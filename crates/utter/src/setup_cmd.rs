@@ -183,7 +183,7 @@ pub enum Perm {
 /// utter.app, opened just to ask macOS or to look (a fresh process each time: macOS
 /// tells a running app about some grants only when it starts again).
 pub trait PermissionHelper {
-    /// Has utter.app ask macOS (its window). For the microphone, returns once answered.
+    /// Has utter.app ask macOS (its window); returns at once.
     fn request(&mut self, p: Perm);
     /// The three grants as a fresh utter.app sees them; `None` if it could not tell.
     fn check(&mut self) -> Option<utter_app::permissions::Permissions>;
@@ -309,17 +309,22 @@ pub fn permission_steps(
         let mut question = format!("Ask macOS for {name} now?");
         while ask(ctx, &question, false)? {
             helper.request(which);
-            if which != Perm::Microphone {
+            if which == Perm::Microphone {
+                write!(
+                    ctx.err,
+                    "macOS shows a window: click Allow, then press Enter here. "
+                )?;
+            } else {
                 // macOS shows its window only the first time it is asked for utter.
                 write!(
                     ctx.err,
                     "If macOS shows a window, open System Settings from it; if not, run `open \"{}\"`. Switch utter on, then press Enter here. ",
                     pane.url()
                 )?;
-                ctx.err.flush()?;
-                let mut line = String::new();
-                ctx.input.read_line(&mut line)?;
             }
+            ctx.err.flush()?;
+            let mut line = String::new();
+            ctx.input.read_line(&mut line)?;
             match helper.check() {
                 Some(p) => now = p,
                 None => break,
@@ -776,8 +781,8 @@ mod tests {
                 Some(perms(Allowed, Allowed, Denied)),
                 Some(perms(Allowed, Allowed, Allowed)),
             ];
-            // Ask IM? yes; Enter when done. Ask mic? yes. Ask Accessibility? yes; Enter.
-            let r = run(states, "\n\n\n\n\n", true, true);
+            // Ask IM? yes; Enter when done. Ask mic? yes; Enter. Ask Accessibility? yes; Enter.
+            let r = run(states, "\n\n\n\n\n\n", true, true);
             assert_eq!(
                 r.asked,
                 vec![Perm::InputMonitoring, Perm::Microphone, Perm::Accessibility]
@@ -787,7 +792,12 @@ mod tests {
                 "{}",
                 r.err
             );
-            assert!(r.err.contains("press Enter"), "{}", r.err);
+            assert_eq!(r.err.matches("press Enter").count(), 3, "{}", r.err);
+            assert!(
+                r.err.contains("click Allow"),
+                "the microphone's own window: {}",
+                r.err
+            );
             assert!(
                 r.out.contains("full control of the user interface"),
                 "L8: {}",

@@ -52,8 +52,8 @@ impl PermissionHelper for AppHelper {
         match p {
             Perm::InputMonitoring => self.open("input-monitoring", false),
             Perm::Accessibility => self.open("accessibility", false),
-            // Returns once the microphone window is answered.
-            Perm::Microphone => self.open("microphone", true),
+            // The helper keeps the microphone open only until macOS's window is answered.
+            Perm::Microphone => self.open("microphone", false),
         }
     }
 

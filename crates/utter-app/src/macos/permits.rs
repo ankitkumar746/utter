@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use crate::permissions::write_check;
 
-/// How long to wait for an answer to the microphone window.
-const MIC_ANSWER: Duration = Duration::from_secs(120);
+/// The longest the microphone stays open waiting for macOS's window to be answered.
+const MIC_ANSWER: Duration = Duration::from_secs(30);
 /// How long the asking process stays, so macOS's window is not tied to a process that
 /// has already gone (shorter than a person takes to reach System Settings).
 const LINGER: Duration = Duration::from_secs(3);
@@ -43,27 +43,39 @@ pub fn run(ask: Ask, state_dir: &Path, nonce: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Opens the microphone only to make macOS ask; it closes as soon as macOS has an answer
-/// (at most a moment of audio is held in memory, never read or kept).
+/// Notes whether real sound arrived (macOS sends silence until the microphone is
+/// allowed); keeps no samples.
+struct Heard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl handy_recorder::Sink for Heard {
+    fn process_chunk(&mut self, chunk: handy_recorder::AudioChunk<'_>) {
+        if !chunk.is_digital_silence() {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+/// Opens the microphone only to make macOS ask, and closes it as soon as sound arrives
+/// (allowed) or after [`MIC_ANSWER`]. No sample is kept or read.
 fn ask_microphone() {
     use handy_recorder::Permission;
+    use std::sync::atomic::{AtomicBool, Ordering};
     if handy_recorder::permission_status() != Permission::NotDetermined {
         return;
     }
+    let heard = std::sync::Arc::new(AtomicBool::new(false));
     let recorder = handy_recorder::Recorder::open_with_failure_handler(
         handy_recorder::RecorderConfig::speech(),
         |_| {},
     );
     let started = recorder.and_then(|r| {
-        r.start(handy_recorder::CollectingSink::new())
+        r.start(Heard(heard.clone()))
             .map(|()| r)
             .map_err(Into::into)
     });
     let deadline = Instant::now() + MIC_ANSWER;
-    while handy_recorder::permission_status() == Permission::NotDetermined
-        && Instant::now() < deadline
-    {
-        std::thread::sleep(Duration::from_millis(200));
+    while !heard.load(Ordering::SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
     }
     drop(started);
 }
