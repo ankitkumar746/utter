@@ -43,7 +43,8 @@ pub fn run(ask: Ask, state_dir: &Path, nonce: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Opens the microphone only to make macOS ask; the samples are dropped unread.
+/// Opens the microphone only to make macOS ask; it closes as soon as macOS has an answer
+/// (at most a moment of audio is held in memory, never read or kept).
 fn ask_microphone() {
     use handy_recorder::Permission;
     if handy_recorder::permission_status() != Permission::NotDetermined {
