@@ -8,6 +8,7 @@ mod icons;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod menu;
+pub mod output;
 pub mod permissions;
 pub mod ptt;
 

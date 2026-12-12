@@ -16,6 +16,7 @@ pub mod options;
 pub mod paths;
 pub mod proto;
 pub mod statefile;
+pub mod text;
 pub mod types;
 pub mod verified;
 pub mod wav;
