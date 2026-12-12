@@ -386,24 +386,49 @@ impl Supervisor {
     /// Dropping the returned future (a client hanging up) ends the job and the worker,
     /// unless the model is still loading, in which case the load is kept.
     pub async fn transcribe(&self, job: Job) -> Result<JobResult, JobError> {
-        let pcm = &job.pcm;
-        if pcm.start > pcm.end
-            || pcm.end > job.audio.len()
-            || !pcm.len().is_multiple_of(2)
-            || pcm.len() as u64 > MAX_PAYLOAD_BYTES
-        {
-            return Err(JobError::BadAudio);
-        }
-        let fits = encode_header(&ToWorker::Transcribe {
-            job_id: job.id.clone(),
-            opts: job.opts.clone(),
-            payload_len: pcm.len() as u64,
-        })
-        .is_ok();
-        if !fits {
-            return Err(JobError::BadOptions);
-        }
+        check_job(&job)?;
         let permit = self.admit_job().await?;
+        self.run_job(job, permit).await
+    }
+
+    /// Like [`Supervisor::transcribe`], but instead of `Busy` it waits for its turn, and
+    /// through a load, for up to `wait` (utter's own dictation: it waits behind another
+    /// app's job). An error state answers at once. Other callers still get `Busy` while
+    /// it waits.
+    pub async fn transcribe_waiting(
+        &self,
+        job: Job,
+        wait: Duration,
+    ) -> Result<JobResult, JobError> {
+        check_job(&job)?;
+        let deadline = Instant::now() + wait;
+        let permit = loop {
+            match refuse(&self.snapshot.load()) {
+                None | Some(JobError::NotReady(NotReadyWhy::Loading)) => {}
+                Some(e) => return Err(e),
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(JobError::Busy {
+                    retry_after_s: retry_after(&self.snapshot.load()),
+                });
+            }
+            // In short steps, so a state change (an error, a load) is seen while waiting.
+            let step = left.min(Duration::from_millis(200));
+            match timeout(step, self.gate.clone().acquire_owned()).await {
+                Ok(Ok(permit)) => match refuse(&self.snapshot.load()) {
+                    None => break permit,
+                    Some(JobError::NotReady(NotReadyWhy::Loading)) => drop(permit),
+                    Some(e) => return Err(e),
+                },
+                Ok(Err(_)) => return Err(JobError::Failed(FailCause::Aborted)),
+                Err(_) => {}
+            }
+        };
+        self.run_job(job, permit).await
+    }
+
+    async fn run_job(&self, job: Job, permit: OwnedSemaphorePermit) -> Result<JobResult, JobError> {
         let (reply, answer) = oneshot::channel();
         self.send(Request::Job { job, permit, reply })?;
         answer
@@ -602,6 +627,29 @@ impl Drop for ClearOnDrop<'_> {
 }
 
 /// Why a job cannot start in this state, if it cannot.
+/// A job the worker can take: its audio range and options fit the protocol.
+fn check_job(job: &Job) -> Result<(), JobError> {
+    let pcm = &job.pcm;
+    if pcm.start > pcm.end
+        || pcm.end > job.audio.len()
+        || !pcm.len().is_multiple_of(2)
+        || pcm.len() as u64 > MAX_PAYLOAD_BYTES
+    {
+        return Err(JobError::BadAudio);
+    }
+    let fits = encode_header(&ToWorker::Transcribe {
+        job_id: job.id.clone(),
+        opts: job.opts.clone(),
+        payload_len: pcm.len() as u64,
+    })
+    .is_ok();
+    if fits {
+        Ok(())
+    } else {
+        Err(JobError::BadOptions)
+    }
+}
+
 fn refuse(snap: &HealthSnapshot) -> Option<JobError> {
     match snap.state {
         State::Error(reason) => Some(JobError::NotReady(NotReadyWhy::Error(reason))),

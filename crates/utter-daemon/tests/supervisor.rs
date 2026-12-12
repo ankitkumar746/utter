@@ -1389,3 +1389,67 @@ async fn a_crashed_sandboxed_worker_leaves_nothing_in_its_cache() {
     assert!(cache.is_dir());
     assert!(!cache.join("planted").exists(), "wiped after the crash");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_job_runs_after_the_busy_one_instead_of_getting_busy() {
+    let (s, _) = start("ok.gguf");
+    let s = Arc::new(s);
+    let first = tokio::spawn({
+        let s = s.clone();
+        async move { s.transcribe(command(3, 50)).await }
+    });
+    wait_for("busy", || s.snapshot().busy).await;
+    let waited = s.transcribe_waiting(plain(), Duration::from_secs(10)).await;
+    assert!(waited.is_ok(), "{waited:?}");
+    first.await.expect("join").expect("first job");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_job_gives_up_as_busy_after_its_wait() {
+    let (s, _) = start("ok.gguf");
+    let s = Arc::new(s);
+    let first = tokio::spawn({
+        let s = s.clone();
+        async move { s.transcribe(command(3, 100)).await }
+    });
+    wait_for("busy", || s.snapshot().busy).await;
+    let started = Instant::now();
+    let waited = s
+        .transcribe_waiting(plain(), Duration::from_millis(300))
+        .await;
+    assert!(matches!(waited, Err(JobError::Busy { .. })), "{waited:?}");
+    assert!(started.elapsed() < Duration::from_millis(900));
+    first.await.expect("join").expect("first job");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_job_does_not_wait_out_an_error() {
+    let (s, _) = start("ok.gguf");
+    s.change_model(None).await;
+    let started = Instant::now();
+    let waited = s.transcribe_waiting(plain(), Duration::from_secs(10)).await;
+    assert!(matches!(waited, Err(JobError::NotReady(_))), "{waited:?}");
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_api_job_is_still_refused_while_a_waiting_job_holds_the_turn() {
+    let (s, _) = start("ok.gguf");
+    let s = Arc::new(s);
+    let first = tokio::spawn({
+        let s = s.clone();
+        async move { s.transcribe(command(3, 60)).await }
+    });
+    wait_for("busy", || s.snapshot().busy).await;
+    let waiting = tokio::spawn({
+        let s = s.clone();
+        async move { s.transcribe_waiting(plain(), Duration::from_secs(10)).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(matches!(
+        s.transcribe(plain()).await,
+        Err(JobError::Busy { .. })
+    ));
+    first.await.expect("join").expect("first");
+    waiting.await.expect("join").expect("the waiting job ran");
+}
