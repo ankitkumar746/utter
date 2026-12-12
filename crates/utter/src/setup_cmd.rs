@@ -138,6 +138,8 @@ pub struct Guide<'a> {
     pub open: Option<&'a mut dyn FnMut(utter_app::menu::Pane)>,
     /// The running utter's grants, when they can be trusted.
     pub read: &'a dyn Fn() -> Option<utter_app::permissions::Permissions>,
+    /// `utter restart` (offered after a permission was switched on).
+    pub restart: &'a mut dyn FnMut(&mut Out<'_>) -> Result<(), CmdError>,
 }
 
 /// Explains dictation's three permissions and helps with Input Monitoring, the one needed
@@ -177,10 +179,16 @@ pub fn permissions_guide(ctx: &mut Ctx<'_>, yes: bool, g: &mut Guide<'_>) -> Res
             open(Pane::InputMonitoring);
         }
         if opened {
-            writeln!(
-                ctx.out,
-                "    Switch utter on there, then run `utter restart`."
-            )?;
+            writeln!(ctx.out, "    Switch utter on there.")?;
+            // macOS hands the grant to utter only when it starts again (user, 2026-12-12).
+            if ask(ctx, "Restart utter now so it can use it?", false)? {
+                (g.restart)(&mut Out {
+                    out: &mut *ctx.out,
+                    err: &mut *ctx.err,
+                })?;
+            } else {
+                writeln!(ctx.out, "    Later: utter restart")?;
+            }
         } else {
             writeln!(
                 ctx.out,
@@ -542,6 +550,13 @@ mod tests {
             }
         }
 
+        thread_local! {
+            static RESTARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        fn restarts() -> usize {
+            RESTARTS.with(|r| r.get())
+        }
+
         /// Runs the guide; returns (stdout, stderr, panes opened).
         fn guide_run(
             p: Option<Permissions>,
@@ -554,6 +569,7 @@ mod tests {
             let (mut out, mut err) = (Vec::new(), Vec::new());
             let mut input = std::io::Cursor::new(answers.as_bytes().to_vec());
             let mut opened = Vec::new();
+            let mut restarts = 0;
             {
                 let mut ctx = Ctx {
                     home: &home,
@@ -567,12 +583,19 @@ mod tests {
                 };
                 let mut open = |pane: Pane| opened.push(pane);
                 let read = || p.clone();
+                let mut restart = |io: &mut Out<'_>| -> Result<(), CmdError> {
+                    restarts += 1;
+                    writeln!(io.out, "restarted")?;
+                    Ok(())
+                };
                 let mut g = Guide {
                     open: if gui { Some(&mut open) } else { None },
                     read: &read,
+                    restart: &mut restart,
                 };
                 permissions_guide(&mut ctx, yes, &mut g).expect("guide");
             }
+            RESTARTS.with(|r| r.set(restarts));
             (
                 String::from_utf8(out).expect("utf8"),
                 String::from_utf8(err).expect("utf8"),
@@ -610,6 +633,29 @@ mod tests {
                 out.contains("full control of the user interface"),
                 "L8: {out}"
             );
+        }
+
+        #[test]
+        fn after_opening_settings_it_offers_a_restart() {
+            use Grant::*;
+            // Open? yes. Restart? yes.
+            let (out, err, _) =
+                guide_run(Some(perms(Allowed, Denied, Allowed)), "\n\n", false, true);
+            assert!(
+                err.contains("Restart utter now so it can use it? [Y/n]"),
+                "{err}"
+            );
+            assert_eq!(restarts(), 1);
+            assert!(out.contains("restarted"), "{out}");
+            // Open? yes. Restart? no.
+            let (out, _, _) =
+                guide_run(Some(perms(Allowed, Denied, Allowed)), "\nn\n", false, true);
+            assert_eq!(restarts(), 0);
+            assert!(out.contains("utter restart"), "{out}");
+            // Not opened: no restart question.
+            let (_, err, _) = guide_run(Some(perms(Allowed, Denied, Allowed)), "n\n", false, true);
+            assert!(!err.contains("Restart utter"), "{err}");
+            assert_eq!(restarts(), 0);
         }
 
         #[test]

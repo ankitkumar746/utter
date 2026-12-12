@@ -626,9 +626,16 @@ fn run_setup(yes: bool) -> ExitCode {
         };
         // Over SSH the Settings window would open on the Mac's own screen.
         let at_screen = std::env::var_os("SSH_CONNECTION").is_none();
+        let mut restart = |io: &mut cmd::Out<'_>| -> Result<(), cmd::CmdError> {
+            let parts = parts
+                .as_ref()
+                .ok_or_else(|| cmd::CmdError("no service".into()))?;
+            parts.service(&home).restart(io)
+        };
         let mut guide = setup_cmd::Guide {
             open: if at_screen { Some(&mut open) } else { None },
             read: &read,
+            restart: &mut restart,
         };
         setup_cmd::setup(&mut ctx, yes, &mac, start, Some(&mut guide))
     });
