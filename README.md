@@ -80,7 +80,7 @@ While utter runs, its icon sits in the menu bar. Click it for:
   login (if login start is on), with `utter start`, or by opening utter.app.
 
 There is only ever one utter. Opening utter.app from Finder, or typing `utter daemon`,
-does what `utter start` does. Only `utter daemon --no-ui` (for debugging) runs inside the
+does what `utter start` does. Only `utter daemon --headless` (for debugging) runs inside the
 terminal, without the icon, and only when no other utter is running. The icon never
 appears over SSH, or for a development home (`UTTER_HOME`).
 
@@ -124,7 +124,7 @@ After allowing Input Monitoring or Accessibility, run `utter restart`: macOS tel
 running app about these two only when it starts again.
 
 Settings: `dictation` (on), `sounds` (on), `dictation_output` (`type`; `clipboard` to
-only copy the text; `type_and_copy` to type it and leave it on the clipboard). Dictation needs the menu bar icon: without it (`--no-ui`, after a
+only copy the text; `type_and_copy` to type it and leave it on the clipboard). Dictation needs the menu bar icon: without it (`--headless`, after a
 menu crash) it is off.
 
 ## Using utter

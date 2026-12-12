@@ -41,9 +41,9 @@ enum Cmd {
         /// Started by utter's login service (written into its launchd plist).
         #[arg(long)]
         launchd: bool,
-        /// Never show the menu bar or listen to keys or the microphone.
+        /// Headless: no menu bar icon, no key listener, no microphone (debugging).
         #[arg(long)]
-        no_ui: bool,
+        headless: bool,
     },
     /// Starts utter now (start at login stays as it is).
     Start,
@@ -263,7 +263,7 @@ fn main() -> ExitCode {
             ExitCode::from(sandbox_probe::run(&mut input, &mut out).unwrap_or(1))
         }
         Some(Cmd::Worker { .. }) => run_worker(),
-        Some(Cmd::Daemon { launchd, no_ui }) => run_daemon(launchd, no_ui),
+        Some(Cmd::Daemon { launchd, headless }) => run_daemon(launchd, headless),
         Some(Cmd::Models { cmd }) => run_models(cmd),
         Some(Cmd::Log { tail, follow, json }) => {
             run(|home, io| log_cmd::log(home, tail, follow, json, io, &|| false))
@@ -363,7 +363,7 @@ fn main() -> ExitCode {
             let facts = utter_app::handover::Facts {
                 daemon_cmd: false,
                 launchd_flag: false,
-                no_ui: false,
+                headless: false,
                 default_home: default_home(),
                 opened_as_app: opened_as_app(),
                 window_server: false,
@@ -687,10 +687,10 @@ fn opened_as_app() -> bool {
 }
 
 /// `utter daemon`: exactly one utter, however it is started (see utter_app::handover).
-fn run_daemon(launchd: bool, no_ui: bool) -> ExitCode {
+fn run_daemon(launchd: bool, headless: bool) -> ExitCode {
     use utter_app::handover::{Facts, Start, decide};
     let default = default_home();
-    let wants_menu = launchd && default && !no_ui;
+    let wants_menu = launchd && default && !headless;
     let has_window_server = wants_menu && window_server();
     if wants_menu && !has_window_server {
         eprintln!("utter: no window server in this session; running without the menu bar icon");
@@ -698,7 +698,7 @@ fn run_daemon(launchd: bool, no_ui: bool) -> ExitCode {
     let facts = Facts {
         daemon_cmd: true,
         launchd_flag: launchd,
-        no_ui,
+        headless,
         default_home: default,
         opened_as_app: false,
         window_server: has_window_server,
@@ -911,15 +911,15 @@ mod launchd_tests {
     }
 
     #[test]
-    fn the_daemon_takes_launchd_and_no_ui_flags() {
+    fn the_daemon_takes_launchd_and_headless_flags() {
         use clap::Parser;
-        let cli =
-            super::Cli::try_parse_from(["utter", "daemon", "--launchd", "--no-ui"]).expect("parse");
+        let cli = super::Cli::try_parse_from(["utter", "daemon", "--launchd", "--headless"])
+            .expect("parse");
         assert!(matches!(
             cli.command,
             Some(super::Cmd::Daemon {
                 launchd: true,
-                no_ui: true
+                headless: true
             })
         ));
         let cli = super::Cli::try_parse_from(["utter", "daemon"]).expect("parse");
@@ -927,7 +927,7 @@ mod launchd_tests {
             cli.command,
             Some(super::Cmd::Daemon {
                 launchd: false,
-                no_ui: false
+                headless: false
             })
         ));
     }
