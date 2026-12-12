@@ -52,8 +52,8 @@ pub fn show(phase: Option<Phase>, failed_recently: bool) -> Show {
     }
 }
 
-/// How long a message stays (user, 2026-12-12: about 3 s).
-pub const MESSAGE_FOR: Duration = Duration::from_secs(3);
+/// How long a message stays (user, 2026-12-12: 5 s).
+pub const MESSAGE_FOR: Duration = Duration::from_secs(5);
 
 /// The capsule's size in points: its usual width, height, and widest for a message.
 pub const WIDTH: f64 = 170.0;
@@ -184,7 +184,7 @@ mod tests {
                 failed: true
             }
         );
-        assert_eq!(show(Some(empty), false), Show::Hidden, "after 3 s");
+        assert_eq!(show(Some(empty), false), Show::Hidden, "after 5 s");
         for f in [
             Failure::SecureInput,
             Failure::Mic(MicError::Lost),
@@ -208,6 +208,11 @@ mod tests {
             panic!("shown");
         };
         assert!(!failed);
+    }
+
+    #[test]
+    fn a_message_stays_five_seconds() {
+        assert_eq!(MESSAGE_FOR, Duration::from_secs(5));
     }
 
     #[test]

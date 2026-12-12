@@ -113,7 +113,7 @@ Hold **Right Option** and speak; let go and utter types the text where your curs
 - A small capsule at the bottom of the screen (above the Dock, on the display with the
   mouse pointer) shows what is happening: grey moving bars while the model loads, bars
   that follow your voice while listening, pulsing dots while transcribing. When a
-  dictation gives no text, it shows why for 3 seconds with a red logo. It never takes
+  dictation gives no text, it shows why for 5 seconds with a red logo. It never takes
   the keyboard or clicks, does not move while shown, and is gone (nothing running)
   between dictations. With Reduce motion on (System Settings → Accessibility → Display)
   it stands still and says `loading…` in words. It is left out of screenshots,
