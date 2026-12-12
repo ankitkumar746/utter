@@ -42,7 +42,10 @@ impl AppHelper {
         cmd.arg("-a")
             .arg(&self.app)
             .args(["--args", "permissions-helper", "--ask", what, "--nonce"])
-            .arg(&self.nonce);
+            .arg(&self.nonce)
+            // `open -W` says "Unable to block on application" when the helper ends
+            // before it is seen; the check below waits for the result itself.
+            .stderr(std::process::Stdio::null());
         let _ = cmd.status();
     }
 }
@@ -59,6 +62,16 @@ impl PermissionHelper for AppHelper {
 
     fn check(&mut self) -> Option<Permissions> {
         self.open("check", true);
-        utter_app::permissions::read_check(&self.state_dir, &self.nonce)
+        // `open -W` may return before the helper has written (see `open`).
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(p) = utter_app::permissions::read_check(&self.state_dir, &self.nonce) {
+                return Some(p);
+            }
+            if std::time::Instant::now() >= until {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
 }
