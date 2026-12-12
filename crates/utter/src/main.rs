@@ -647,6 +647,7 @@ fn run_setup(yes: bool) -> ExitCode {
                 .map(|h| h as &mut dyn setup_cmd::PermissionHelper),
             dictation: utter_core::config::load_config(&home.config_file())
                 .map_or(true, |c| c.dictation),
+            running: doctor_cmd::trusted_permissions(&home, running_before),
             restart: running_before.then_some(
                 &mut restart as &mut dyn FnMut(&mut cmd::Out<'_>) -> Result<(), cmd::CmdError>,
             ),

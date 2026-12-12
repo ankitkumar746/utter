@@ -97,12 +97,22 @@ pub fn setup(
     model_steps(ctx, yes, chosen.as_deref(), &mut left)?;
 
     // Before starting utter, so the utter that starts has them all.
+    let mut ready = false;
     let mut restart_after = None;
     if start.is_some()
         && let Some(p) = permits
-        && permission_steps(ctx, p, &mut left)?
     {
-        restart_after = p.restart.take();
+        let steps = permission_steps(ctx, p, &mut left)?;
+        ready = steps.ready;
+        // A running utter sees grants as they were when it started.
+        let stale = match (&steps.grants, &p.running) {
+            (Some(fresh), Some(seen)) => allowed(fresh) != allowed(seen),
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if stale {
+            restart_after = p.restart.take();
+        }
     }
     match start {
         None => writeln!(
@@ -122,25 +132,36 @@ pub fn setup(
             } else {
                 writeln!(ctx.out, "Skipped. Later: utter enable")?;
                 left.push("utter enable".into());
+                ready = false;
             }
         }
     }
-    if let Some(restart) = restart_after
-        && ask(
+    if let Some(restart) = restart_after {
+        if ask(
             ctx,
             "utter was already running: restart it so it can use them?",
             yes,
-        )?
-    {
-        restart(&mut Out {
-            out: &mut *ctx.out,
-            err: &mut *ctx.err,
-        })?;
+        )? {
+            if let Err(CmdError(why)) = restart(&mut Out {
+                out: &mut *ctx.out,
+                err: &mut *ctx.err,
+            }) {
+                writeln!(ctx.err, "utter: could not restart utter ({why})")?;
+                left.push("utter restart".into());
+            }
+        } else {
+            left.push("utter restart".into());
+        }
     }
     if left.is_empty() {
+        let try_it = if ready {
+            " Try it: hold Right Option in any text field and speak."
+        } else {
+            ""
+        };
         writeln!(
             ctx.out,
-            "Setup done. Try it: hold Right Option in any text field and speak. `utter status` shows utter's state; `utter doctor` checks everything."
+            "Setup done.{try_it} `utter status` shows utter's state; `utter doctor` checks everything."
         )?;
     } else {
         writeln!(ctx.out, "Still to do: {}", left.join("; "))?;
@@ -177,17 +198,36 @@ pub struct Permits<'a> {
     /// `utter restart`, when utter was already running before setup (it sees new
     /// grants only after a restart); `None` otherwise.
     pub restart: Start<'a>,
+    /// The running utter's grants (its `permissions.json`, trusted), when it runs.
+    pub running: Option<utter_app::permissions::Permissions>,
+}
+
+/// What the permission step found.
+pub struct Steps {
+    /// All three allowed: dictation works once utter starts with them.
+    pub ready: bool,
+    /// The last fresh check.
+    pub grants: Option<utter_app::permissions::Permissions>,
+}
+
+/// The three grants as allowed or not (pid and build left out).
+fn allowed(p: &utter_app::permissions::Permissions) -> [bool; 3] {
+    use utter_app::permissions::Grant::Allowed;
+    [
+        p.microphone == Allowed,
+        p.input_monitoring == Allowed,
+        p.post_events == Allowed,
+    ]
 }
 
 /// Gets dictation's three permissions before utter starts, so the utter that starts
 /// has them all (user, 2026-12-12: one-time setup, no restart afterwards). What is not
-/// allowed goes to `left`. Returns whether something was newly allowed (a utter that is
-/// already running sees it only after a restart).
+/// allowed goes to `left`.
 pub fn permission_steps(
     ctx: &mut Ctx<'_>,
     g: &mut Permits<'_>,
     left: &mut Vec<String>,
-) -> Result<bool, CmdError> {
+) -> Result<Steps, CmdError> {
     use utter_app::menu::Pane;
     use utter_app::permissions::{Grant, Permissions};
     if !g.dictation {
@@ -195,7 +235,10 @@ pub fn permission_steps(
             ctx.out,
             "Dictation is off (`utter config set dictation true` turns it on)."
         )?;
-        return Ok(false);
+        return Ok(Steps {
+            ready: false,
+            grants: None,
+        });
     }
     writeln!(
         ctx.out,
@@ -207,7 +250,10 @@ pub fn permission_steps(
             "macOS asks for them on the Mac's own screen: run `utter setup` there (not over SSH or with --yes)."
         )?;
         left.push("utter setup at the Mac, for dictation's permissions".into());
-        return Ok(false);
+        return Ok(Steps {
+            ready: false,
+            grants: None,
+        });
     };
     let grant = |p: &Permissions, which: Perm| match which {
         Perm::InputMonitoring => p.input_monitoring,
@@ -219,9 +265,12 @@ pub fn permission_steps(
             ctx.out,
             "utter could not check its permissions; after setup, `utter doctor` shows them."
         )?;
-        return Ok(false);
+        left.push("check dictation's permissions with `utter doctor`".into());
+        return Ok(Steps {
+            ready: false,
+            grants: None,
+        });
     };
-    let mut changed = false;
     for which in [Perm::InputMonitoring, Perm::Microphone, Perm::Accessibility] {
         let (name, what, pane) = match which {
             Perm::InputMonitoring => (
@@ -261,9 +310,11 @@ pub fn permission_steps(
         while ask(ctx, &question, false)? {
             helper.request(which);
             if which != Perm::Microphone {
+                // macOS shows its window only the first time it is asked for utter.
                 write!(
                     ctx.err,
-                    "macOS shows a window: open System Settings from it, switch utter on, then press Enter here. "
+                    "If macOS shows a window, open System Settings from it; if not, run `open \"{}\"`. Switch utter on, then press Enter here. ",
+                    pane.url()
                 )?;
                 ctx.err.flush()?;
                 let mut line = String::new();
@@ -276,7 +327,6 @@ pub fn permission_steps(
             if grant(&now, which) == Grant::Allowed {
                 writeln!(ctx.out, "  ✓ {name}: allowed.")?;
                 allowed = true;
-                changed = true;
                 break;
             }
             question = "Still off. Try again?".into();
@@ -290,7 +340,11 @@ pub fn permission_steps(
             left.push(format!("allow {name} for utter"));
         }
     }
-    Ok(changed)
+    let ready = allowed(&now) == [true; 3];
+    Ok(Steps {
+        ready,
+        grants: Some(now),
+    })
 }
 
 /// The model steps: download (or adopt) the chosen model, or the default one, then make
@@ -689,8 +743,11 @@ mod tests {
                     helper: if screen { Some(&mut fake) } else { None },
                     dictation,
                     restart: None,
+                    running: None,
                 };
-                changed = permission_steps(&mut ctx, &mut g, &mut left).expect("steps");
+                changed = permission_steps(&mut ctx, &mut g, &mut left)
+                    .expect("steps")
+                    .ready;
             }
             Ran {
                 out: String::from_utf8(out).expect("utf8"),
@@ -707,7 +764,7 @@ mod tests {
             assert!(r.asked.is_empty() && !r.err.contains("[Y/n]"), "{}", r.err);
             assert_eq!(r.out.matches("already allowed").count(), 3, "{}", r.out);
             assert!(r.left.is_empty());
-            assert!(!r.changed);
+            assert!(r.changed, "ready");
         }
 
         #[test]
@@ -738,7 +795,26 @@ mod tests {
             );
             assert_eq!(r.out.matches("✓").count(), 3, "{}", r.out);
             assert!(r.left.is_empty(), "{:?}", r.left);
-            assert!(r.changed, "a running utter needs a restart to see them");
+            assert!(r.changed, "all three allowed: ready");
+        }
+
+        #[test]
+        fn the_way_to_settings_is_always_shown_when_asking() {
+            let states = vec![
+                Some(perms(Allowed, Denied, Allowed)),
+                Some(perms(Allowed, Denied, Allowed)),
+            ];
+            // Ask? yes; Enter; still off: try again? yes; Enter; again? no.
+            let r = run(states, "\n\n\n\nn\n", true, true);
+            // macOS shows its window only once per app: the address is given each time.
+            assert_eq!(
+                r.err
+                    .matches(utter_app::menu::Pane::InputMonitoring.url())
+                    .count(),
+                2,
+                "{}",
+                r.err
+            );
         }
 
         #[test]
@@ -792,6 +868,148 @@ mod tests {
             assert!(r.asked.is_empty());
             assert!(r.out.contains("could not check"), "{}", r.out);
             assert!(r.out.contains("utter doctor"), "{}", r.out);
+            assert!(!r.changed, "not ready");
+            assert_eq!(r.left.len(), 1, "{:?}", r.left);
+        }
+    }
+
+    mod setup_with_permits {
+        use super::*;
+        use utter_app::permissions::{Grant::*, Permissions};
+
+        fn all(g: utter_app::permissions::Grant) -> Permissions {
+            Permissions {
+                pid: 1,
+                build: "b".into(),
+                microphone: g,
+                input_monitoring: g,
+                post_events: g,
+            }
+        }
+
+        thread_local! {
+            static OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+
+        struct Fixed(Option<Permissions>);
+        impl PermissionHelper for Fixed {
+            fn request(&mut self, _: Perm) {}
+            fn check(&mut self) -> Option<Permissions> {
+                self.0.clone()
+            }
+        }
+
+        /// setup with a helper whose checks say `fresh`; `running`: the grants of a utter
+        /// already running (`None`: not running); `restart_fails`.
+        fn go(
+            fresh: Option<Permissions>,
+            running: Option<Option<Permissions>>,
+            answers: &str,
+            restart_fails: bool,
+        ) -> (String, String, usize) {
+            let (_d, home) = home();
+            let list = test_list();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut input = std::io::Cursor::new(answers.as_bytes().to_vec());
+            let mut restarts = 0;
+            {
+                let mut ctx = Ctx {
+                    home: &home,
+                    list: &list,
+                    out: &mut out,
+                    err: &mut err,
+                    input: &mut input,
+                    interactive: true,
+                    base: Some(server()),
+                    engine: "e",
+                };
+                let mut start = |_: &mut Out<'_>| -> Result<(), CmdError> { Ok(()) };
+                let mut restart = |_: &mut Out<'_>| -> Result<(), CmdError> {
+                    restarts += 1;
+                    if restart_fails {
+                        Err(CmdError("launchd said no".into()))
+                    } else {
+                        Ok(())
+                    }
+                };
+                let mut helper = Fixed(fresh);
+                let was_running = running.is_some();
+                let mut p = Permits {
+                    helper: Some(&mut helper),
+                    dictation: !OFF.with(|o| o.get()),
+                    restart: if was_running {
+                        Some(&mut restart)
+                    } else {
+                        None
+                    },
+                    running: running.flatten(),
+                };
+                let r = setup(&mut ctx, false, &MAC, Some(&mut start), Some(&mut p));
+                drop(ctx);
+                err.extend(format!("result: {r:?}").bytes());
+            }
+            (
+                String::from_utf8(out).expect("utf8"),
+                String::from_utf8(err).expect("utf8"),
+                restarts,
+            )
+        }
+
+        // Answers: download? yes. Licence? y. Use it? yes. Start? yes.
+        const SETUP: &str = "\ny\n\n\n";
+
+        #[test]
+        fn try_it_only_when_dictation_can_work() {
+            let (out, _, _) = go(Some(all(Allowed)), None, SETUP, false);
+            assert!(out.contains("hold Right Option in any text field"), "{out}");
+            let (out, _, _) = go(None, None, SETUP, false);
+            assert!(!out.contains("Try it"), "check failed: {out}");
+            OFF.with(|o| o.set(true));
+            let (out, _, _) = go(Some(all(Allowed)), None, SETUP, false);
+            OFF.with(|o| o.set(false));
+            assert!(
+                out.contains("Setup done.") && !out.contains("Try it"),
+                "dictation off: {out}"
+            );
+        }
+
+        #[test]
+        fn a_stale_running_utter_is_offered_a_restart() {
+            // Allowed in Settings, but the running utter still has the old view.
+            let (_, err, restarts) = go(
+                Some(all(Allowed)),
+                Some(Some(all(Denied))),
+                &format!("{SETUP}\n"),
+                false,
+            );
+            assert!(err.contains("restart it so it can use them"), "{err}");
+            assert_eq!(restarts, 1);
+            // Same view: nothing to do.
+            let (_, err, restarts) = go(Some(all(Allowed)), Some(Some(all(Allowed))), SETUP, false);
+            assert!(!err.contains("restart it"), "{err}");
+            assert_eq!(restarts, 0);
+        }
+
+        #[test]
+        fn a_failed_or_declined_restart_is_left_to_do() {
+            let (out, err, _) = go(Some(all(Allowed)), Some(None), &format!("{SETUP}\n"), true);
+            assert!(err.contains("could not restart utter"), "{err}");
+            assert!(
+                out.contains("Still to do") && out.contains("utter restart"),
+                "{out}"
+            );
+            assert!(!out.contains("Try it"), "{out}");
+            let (out, _, restarts) = go(
+                Some(all(Allowed)),
+                Some(None),
+                &format!("{SETUP}n\n"),
+                false,
+            );
+            assert_eq!(restarts, 0);
+            assert!(
+                out.contains("utter restart") && !out.contains("Try it"),
+                "{out}"
+            );
         }
     }
 }

@@ -55,10 +55,11 @@ its licence there; a correct file already in `~/.utter/models` is used without
 downloading), makes it the active model, and starts utter as a login service. macOS then
 shows a one-time "Background Activity" notice for utter: that is the login service.
 Before starting utter it gets dictation's three permissions, one at a time: it has
-utter.app ask macOS (Input Monitoring, Microphone, Accessibility), you switch utter on in
-the window macOS shows, and setup checks it worked. The utter it then starts has them
-all, so dictation works right away, with no restart. Over SSH or with `--yes` it asks
-nothing and tells you to run `utter setup` at the Mac.
+utter.app ask macOS (Input Monitoring, Microphone, Accessibility); you allow the
+microphone in macOS's window, switch utter on in System Settings for the other two, and
+setup checks each worked. The utter it then starts has them all, so dictation works right
+away (a utter that was already running is offered one restart). Over SSH or with
+`--yes` it asks nothing and tells you to run `utter setup` at the Mac.
 `utter setup --yes` answers every step except the licence: setup asks for that at a
 terminal, and without one tells you to run `utter models download <model>`.
 
@@ -110,7 +111,8 @@ Hold **Right Option** and speak; let go and utter types the text where your curs
   silently; nothing is typed afterwards.
 - If utter cannot type the text, it says `Not pasted: use Copy last transcript`.
 
-The first time, macOS asks for three permissions:
+Dictation needs three permissions (`utter setup` gets them; skipped ones are asked by
+macOS at first use, or switched on in System Settings):
 
 | Permission | Why | Without it |
 |---|---|---|

@@ -276,11 +276,28 @@ impl Service<'_> {
     /// (from the session-only entry) until it is stopped or the user logs out (user,
     /// 2026-12-12).
     pub fn disable(&self, io: &mut Out<'_>) -> Result<(), CmdError> {
-        let running = self.loaded()?.is_some();
-        if running {
-            self.write_plist_at(&self.session_plist)?;
-        } else {
-            self.refuse_hand_started()?;
+        let running = match self.loaded()? {
+            Some(Some(_)) => true,
+            // Loaded with no process (Quit, or retries of a failing start): unload it.
+            Some(None) => {
+                self.bootout()?;
+                false
+            }
+            None => {
+                self.refuse_hand_started()?;
+                false
+            }
+        };
+        if running && self.login_on() {
+            // The same entry, moved: no new plist (and no signature check) is needed to
+            // turn something off.
+            std::fs::rename(&self.plist, &self.session_plist).map_err(|e| {
+                CmdError(format!(
+                    "could not turn off login start ({}): {e}",
+                    self.plist.display()
+                ))
+            })?;
+        } else if !running {
             remove_if_there(&self.session_plist)?;
         }
         remove_if_there(&self.plist)?;
@@ -1133,6 +1150,36 @@ mod tests {
             session_plist(&s).exists(),
             "runs on from the session-only entry"
         );
+    }
+
+    #[test]
+    fn disable_works_even_when_the_build_fails_its_signature_check() {
+        let s = setup();
+        let fake = Fake::new(Some(Some(42)));
+        service(&s, &fake).write_plist_at(&s.plist).expect("plist");
+        let before = std::fs::read(&s.plist).expect("read");
+        let mut svc = service(&s, &fake);
+        svc.signature = &SignedBad;
+        let (_, r) = run(|io| svc.disable(io));
+        r.expect("disable never needs a valid signature");
+        assert!(!s.plist.exists());
+        assert_eq!(std::fs::read(session_plist(&s)).expect("moved"), before);
+    }
+
+    #[test]
+    fn disable_after_quit_unloads_the_stopped_job() {
+        // Loaded with no process (Quit, or retries of a failing start).
+        let s = setup();
+        let fake = Fake::new(Some(None));
+        service(&s, &fake).write_plist_at(&s.plist).expect("plist");
+        let (out, r) = run(|io| service(&s, &fake).disable(io));
+        r.expect("disable");
+        assert!(!out.contains("keeps running"), "{out}");
+        assert!(
+            fake.calls()
+                .contains(&"bootout gui/501/local.utter".to_owned())
+        );
+        assert!(!s.plist.exists() && !session_plist(&s).exists());
     }
 
     #[test]
