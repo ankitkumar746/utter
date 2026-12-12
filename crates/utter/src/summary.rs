@@ -82,6 +82,29 @@ pub fn lines(run: &Run, login: Option<bool>, colour: bool) -> String {
     text
 }
 
+/// `dictation  on — Microphone ✓ · …`: dictation's setting and the running utter's
+/// grants (`None` when they cannot be trusted).
+pub fn dictation_line(on: bool, p: Option<&utter_app::permissions::Permissions>) -> String {
+    use utter_app::permissions::Grant;
+    if !on {
+        return "dictation  off\n".into();
+    }
+    let Some(p) = p else {
+        return "dictation  on — permissions unknown (utter doctor)\n".into();
+    };
+    let mark = |g: Grant| match g {
+        Grant::Allowed => "✓",
+        Grant::Denied | Grant::Restricted => "✗",
+        Grant::NotAsked | Grant::Unknown => "?",
+    };
+    format!(
+        "dictation  on — Microphone {} · Input Monitoring {} · Accessibility {}\n",
+        mark(p.microphone),
+        mark(p.input_monitoring),
+        mark(p.post_events)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,5 +205,26 @@ mod tests {
             text,
             "utter      ● not running\n           start: utter daemon\n"
         );
+    }
+
+    #[test]
+    fn the_dictation_line_shows_each_permission() {
+        use utter_app::permissions::{Grant::*, Permissions};
+        let p = Permissions {
+            pid: 1,
+            build: "b".into(),
+            microphone: Allowed,
+            input_monitoring: NotAsked,
+            post_events: Denied,
+        };
+        assert_eq!(
+            dictation_line(true, Some(&p)),
+            "dictation  on — Microphone ✓ · Input Monitoring ? · Accessibility ✗\n"
+        );
+        assert_eq!(
+            dictation_line(true, None),
+            "dictation  on — permissions unknown (utter doctor)\n"
+        );
+        assert_eq!(dictation_line(false, Some(&p)), "dictation  off\n");
     }
 }

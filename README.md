@@ -54,6 +54,12 @@ token for the `utter` command itself, offers the default model's download (you a
 its licence there; a correct file already in `~/.utter/models` is used without
 downloading), makes it the active model, and starts utter as a login service. macOS then
 shows a one-time "Background Activity" notice for utter: that is the login service.
+Before starting utter it gets dictation's three permissions, one at a time: it has
+utter.app ask macOS (Input Monitoring, Microphone, Accessibility); you allow the
+microphone in macOS's window, switch utter on in System Settings for the other two, and
+setup checks each worked. The utter it then starts has them all, so dictation works right
+away (a utter that was already running is offered one restart). Over SSH or with
+`--yes` it asks nothing and tells you to run `utter setup` at the Mac.
 `utter setup --yes` answers every step except the licence: setup asks for that at a
 terminal, and without one tells you to run `utter models download <model>`.
 
@@ -76,7 +82,7 @@ While utter runs, its icon sits in the menu bar. Click it for:
   login (if login start is on), with `utter start`, or by opening utter.app.
 
 There is only ever one utter. Opening utter.app from Finder, or typing `utter daemon`,
-does what `utter start` does. Only `utter daemon --no-ui` (for debugging) runs inside the
+does what `utter start` does. Only `utter daemon --headless` (for debugging) runs inside the
 terminal, without the icon, and only when no other utter is running. The icon never
 appears over SSH, or for a development home (`UTTER_HOME`).
 
@@ -105,7 +111,8 @@ Hold **Right Option** and speak; let go and utter types the text where your curs
   silently; nothing is typed afterwards.
 - If utter cannot type the text, it says `Not pasted: use Copy last transcript`.
 
-The first time, macOS asks for three permissions:
+Dictation needs three permissions (`utter setup` gets them; skipped ones are asked by
+macOS at first use, or switched on in System Settings):
 
 | Permission | Why | Without it |
 |---|---|---|
@@ -113,11 +120,14 @@ The first time, macOS asks for three permissions:
 | Microphone | to record while you hold the key | no dictation |
 | Accessibility | to press ⌘V | the text is left on the clipboard for you to paste |
 
+Accessibility lets an app press keys and click for you: it is full control of the user
+interface. utter uses it only to press ⌘V once per dictation.
+
 After allowing Input Monitoring or Accessibility, run `utter restart`: macOS tells a
 running app about these two only when it starts again.
 
 Settings: `dictation` (on), `sounds` (on), `dictation_output` (`type`; `clipboard` to
-only copy the text; `type_and_copy` to type it and leave it on the clipboard). Dictation needs the menu bar icon: without it (`--no-ui`, after a
+only copy the text; `type_and_copy` to type it and leave it on the clipboard). Dictation needs the menu bar icon: without it (`--headless`, after a
 menu crash) it is off.
 
 ## Using utter
@@ -129,9 +139,10 @@ that print data take `--json`.
 
 ```sh
 utter start                # start utter now (does not change start at login)
-utter stop                 # stop it now; it starts again at login if login start is on
+utter stop                 # stop it now (a job in progress gets up to 15 s); it starts again at login if login start is on
+utter stop --force         # stop it at once, dropping a dictation or job in progress
 utter enable               # start utter at every login from now on, and now
-utter disable              # stop utter and stop it starting at login
+utter disable              # stop it starting at login (a running utter keeps running)
 utter restart              # a new utter process: how a newly installed utter is put to use
 utter cancel               # stop the transcription running now, and unload the model
 utter status               # running or not, start at login, then state, model, memory, speed
@@ -221,12 +232,25 @@ The log has no audio and no text from recordings.
 ### When something is wrong
 
 ```sh
-utter doctor            # checks folders, settings, the model file's checksum, the service and memory
+utter doctor            # checks folders, settings, the model file's checksum, the service, dictation's permissions and memory
 utter doctor --fix      # also removes leftover temporary token files
 utter doctor --engine   # also loads the model here and transcribes a built-in clip
 ```
 
-Each problem comes with the command that fixes it. `--engine` shows the speech engine's
+Each problem comes with the command that fixes it. Dictation in particular:
+
+- **Right Option does nothing:** Input Monitoring is off, or was switched on after utter
+  started. Switch utter on under System Settings > Privacy & Security > Input
+  Monitoring, then `utter restart`.
+- **The text only lands on the clipboard:** the same for Accessibility (also under
+  Privacy & Security, not the Accessibility item in the sidebar), then `utter restart`.
+- **"Not dictating into a password field" everywhere:** another app has turned on
+  secure keyboard input, for example Terminal's Secure Keyboard Entry (Terminal menu);
+  turn it off there.
+- `utter status` shows `dictation  on — Microphone ✓ · Input Monitoring ✓ ·
+  Accessibility ✓` when all three are allowed.
+
+`--engine` shows the speech engine's
 own messages; it refuses while utter has its model loaded (two at once may not fit in 8
 GB): `utter cancel` unloads it first.
 

@@ -95,7 +95,17 @@ pub fn check(d: &Doctor<'_>, progress: &mut dyn Write) -> Vec<Finding> {
     // Nothing is removed from a folder others may be able to change.
     token(home, d.fix && safe.is_ok(), &mut f);
     model(d, config.as_ref(), progress, &mut f);
-    running(d, &mut f);
+    let answering = running(d, &mut f);
+    if let Some(c) = config.as_ref() {
+        use utter_core::config::Output;
+        let needs = Needs {
+            dictation: c.dictation,
+            typing: c.dictation_output != Output::Clipboard,
+        };
+        // A folder others may change could hold someone else's file.
+        let trusted = trusted_permissions(home, answering && safe.is_ok());
+        permission_findings(trusted.as_ref(), needs, &mut f);
+    }
     sandbox(d, config.as_ref(), safe.is_ok(), &mut f);
     load_times(d, &mut f);
     service(d, &mut f);
@@ -111,6 +121,116 @@ pub fn check(d: &Doctor<'_>, progress: &mut dyn Write) -> Vec<Finding> {
         ),
     }
     f.0
+}
+
+/// What dictation needs from macOS, from the settings.
+#[derive(Debug, Clone, Copy)]
+pub struct Needs {
+    /// `dictation` is on.
+    pub dictation: bool,
+    /// The output types text (`type`, `type_and_copy`), so ⌘V needs Accessibility.
+    pub typing: bool,
+}
+
+/// The three permissions dictation uses. `None`: no trusted `permissions.json` (utter not
+/// running, another build, no menu bar app). macOS cannot tell utter "allowed but not
+/// restarted" from "not allowed", so the text says both.
+fn permission_findings(
+    p: Option<&utter_app::permissions::Permissions>,
+    needs: Needs,
+    f: &mut Findings,
+) {
+    use utter_app::menu::Pane;
+    use utter_app::permissions::Grant;
+    let Some(p) = p else {
+        f.note(
+            "dictation",
+            "permissions unknown: utter is not running, or its menu bar app has not reported them"
+                .into(),
+            None,
+        );
+        return;
+    };
+    let fix = |pane: Pane, restart: bool| {
+        let open = format!("open \"{}\"", pane.url());
+        if pane == Pane::Accessibility {
+            // utter is listed there only after macOS asked, at its first typed dictation.
+            format!(
+                "dictate once so macOS asks (or {open} and add utter with +), switch utter on, then `utter restart`"
+            )
+        } else if restart {
+            format!("{open}, switch utter on, then `utter restart`")
+        } else {
+            format!("{open} and switch utter on")
+        }
+    };
+    let rows = [
+        (
+            "microphone",
+            p.microphone,
+            Pane::Microphone,
+            needs.dictation,
+            false,
+            "the microphone (to record while you hold Right Option)",
+        ),
+        (
+            "keys",
+            p.input_monitoring,
+            Pane::InputMonitoring,
+            needs.dictation,
+            true,
+            "Input Monitoring (to notice Right Option)",
+        ),
+        (
+            "typing",
+            p.post_events,
+            Pane::Accessibility,
+            needs.dictation && needs.typing,
+            true,
+            "Accessibility (to press ⌘V; it is full control of the user interface)",
+        ),
+    ];
+    for (check, grant, pane, needed, restart, what) in rows {
+        match grant {
+            Grant::Allowed => f.ok(check, format!("{what}: allowed")),
+            Grant::NotAsked => f.note(
+                check,
+                format!("{what}: not asked yet; macOS asks the first time you dictate"),
+                None,
+            ),
+            Grant::Unknown => f.note(check, format!("{what}: unknown"), None),
+            Grant::Denied | Grant::Restricted => {
+                let detail = if restart {
+                    format!("{what}: not allowed (or allowed but utter not restarted)")
+                } else {
+                    format!("{what}: not allowed")
+                };
+                if needed {
+                    f.problem(check, detail, fix(pane, restart));
+                } else {
+                    f.note(check, detail, Some(fix(pane, restart)));
+                }
+            }
+        }
+    }
+}
+
+/// The running utter's grants, when they can be trusted (L6): the file was written by the
+/// process named in the lock file, that daemon answers, and it is this very build.
+pub fn trusted_permissions(
+    home: &UtterHome,
+    answering: bool,
+) -> Option<utter_app::permissions::Permissions> {
+    use utter_app::permissions::{Grant, read};
+    if !answering {
+        return None;
+    }
+    let pid = utter_core::lock::read_lock_pid(home)?;
+    let p = read(&home.state_dir(), pid, utter_core::FULL_VERSION);
+    let all_unknown = [p.microphone, p.input_monitoring, p.post_events]
+        .iter()
+        .all(|g| *g == Grant::Unknown);
+    (!all_unknown).then_some(p)
 }
 
 struct Findings(Vec<Finding>);
@@ -504,7 +624,8 @@ fn sandbox(
     }
 }
 
-fn running(d: &Doctor<'_>, f: &mut Findings) {
+/// Whether utter answers its health check.
+fn running(d: &Doctor<'_>, f: &mut Findings) -> bool {
     let client = crate::client::Client::with_token(d.home.socket(), None);
     let start = match d.service {
         ServiceView::Installed {
@@ -525,11 +646,11 @@ fn running(d: &Doctor<'_>, f: &mut Findings) {
                 format!("utter answered its health check with {}", r.status),
                 start,
             );
-            return;
+            return false;
         }
         Err(crate::client::ClientError::NotRunning) => {
             f.problem("running", "utter is not running".into(), start);
-            return;
+            return false;
         }
         Err(crate::client::ClientError::NotOurs(_)) => {
             f.problem(
@@ -543,11 +664,11 @@ fn running(d: &Doctor<'_>, f: &mut Findings) {
                     shell_path(&d.home.socket())
                 ),
             );
-            return;
+            return false;
         }
         Err(e) => {
             f.problem("running", format!("utter does not answer: {e}"), start);
-            return;
+            return false;
         }
     };
     let state = printable(health["state"].as_str().unwrap_or("unknown"));
@@ -576,6 +697,7 @@ fn running(d: &Doctor<'_>, f: &mut Findings) {
             Some(fix.into()),
         );
     }
+    true
 }
 
 fn service(d: &Doctor<'_>, f: &mut Findings) {
@@ -1602,5 +1724,130 @@ mod tests {
         std::fs::write(home.logs_dir().join("utter.log"), log + "\n").expect("log");
         let f = check(&doctor_for(&home, &list), &mut std::io::sink());
         assert_eq!(level(&f, "model load"), Level::Ok);
+    }
+
+    mod permissions {
+        use super::super::*;
+        use utter_app::permissions::{Grant, Permissions};
+
+        fn granted(mic: Grant, keys: Grant, post: Grant) -> Permissions {
+            Permissions {
+                pid: 1,
+                build: utter_core::FULL_VERSION.into(),
+                microphone: mic,
+                input_monitoring: keys,
+                post_events: post,
+            }
+        }
+        const ON: Needs = Needs {
+            dictation: true,
+            typing: true,
+        };
+        fn run(p: Option<&Permissions>, needs: Needs) -> Vec<Finding> {
+            let mut f = Findings(Vec::new());
+            permission_findings(p, needs, &mut f);
+            f.0
+        }
+        fn level(f: &[Finding], check: &str) -> Level {
+            f.iter().find(|x| x.check == check).expect(check).level
+        }
+
+        #[test]
+        fn all_allowed_is_ok() {
+            use Grant::Allowed;
+            let f = run(Some(&granted(Allowed, Allowed, Allowed)), ON);
+            assert_eq!(f.len(), 3);
+            assert!(f.iter().all(|x| x.level == Level::Ok), "{f:?}");
+        }
+
+        #[test]
+        fn missing_keys_or_typing_is_a_problem_that_mentions_restart() {
+            use Grant::*;
+            let f = run(Some(&granted(Allowed, Denied, Denied)), ON);
+            assert_eq!(level(&f, "keys"), Level::Problem);
+            assert_eq!(level(&f, "typing"), Level::Problem);
+            for check in ["keys", "typing"] {
+                let x = f.iter().find(|x| x.check == check).expect(check);
+                assert!(
+                    x.detail.contains("or allowed but utter not restarted"),
+                    "{x:?}"
+                );
+                let fix = x.fix.as_deref().expect("fix");
+                assert!(
+                    fix.contains("x-apple.systempreferences:") && fix.contains("utter restart"),
+                    "{fix}"
+                );
+            }
+            let typing = f.iter().find(|x| x.check == "typing").expect("typing");
+            assert!(typing.detail.contains("full control"), "L8: {typing:?}");
+            let fix = typing.fix.as_deref().expect("fix");
+            assert!(
+                fix.contains("dictate once"),
+                "not listed before macOS asks: {fix}"
+            );
+        }
+
+        #[test]
+        fn a_microphone_not_asked_yet_is_a_note() {
+            use Grant::*;
+            let f = run(Some(&granted(NotAsked, Allowed, Allowed)), ON);
+            assert_eq!(level(&f, "microphone"), Level::Note);
+            let f = run(Some(&granted(Denied, Allowed, Allowed)), ON);
+            assert_eq!(level(&f, "microphone"), Level::Problem);
+        }
+
+        #[test]
+        fn clipboard_output_does_not_need_typing() {
+            use Grant::*;
+            let f = run(
+                Some(&granted(Allowed, Allowed, Denied)),
+                Needs {
+                    dictation: true,
+                    typing: false,
+                },
+            );
+            assert_eq!(level(&f, "typing"), Level::Note);
+        }
+
+        #[test]
+        fn dictation_off_makes_everything_a_note() {
+            use Grant::*;
+            let f = run(
+                Some(&granted(Denied, Denied, Denied)),
+                Needs {
+                    dictation: false,
+                    typing: true,
+                },
+            );
+            assert!(f.iter().all(|x| x.level != Level::Problem), "{f:?}");
+        }
+
+        #[test]
+        fn only_the_answering_daemon_holding_the_lock_is_trusted() {
+            use Grant::Allowed;
+            let dir = tempfile::tempdir().expect("dir");
+            let home = UtterHome::at(dir.path().join("h"));
+            home.ensure().expect("home");
+            std::fs::write(home.lock_file(), "4242\n").expect("lock");
+            let mut p = granted(Allowed, Allowed, Allowed);
+            p.pid = 4242;
+            utter_app::permissions::write(&home.state_dir(), &p).expect("write");
+            assert_eq!(trusted_permissions(&home, true), Some(p.clone()));
+            assert_eq!(trusted_permissions(&home, false), None, "not answering");
+            std::fs::write(home.lock_file(), "4243\n").expect("lock");
+            assert_eq!(trusted_permissions(&home, true), None, "another daemon");
+            std::fs::write(home.lock_file(), "4242\n").expect("lock");
+            p.build = "0.0.0+other".into();
+            utter_app::permissions::write(&home.state_dir(), &p).expect("write");
+            assert_eq!(trusted_permissions(&home, true), None, "another build");
+        }
+
+        #[test]
+        fn unknown_is_one_note() {
+            let f = run(None, ON);
+            assert_eq!(f.len(), 1);
+            assert_eq!(f[0].level, Level::Note);
+            assert_eq!(f[0].check, "dictation");
+        }
     }
 }

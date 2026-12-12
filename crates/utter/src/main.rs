@@ -13,6 +13,7 @@ mod history_cmd;
 mod log_cmd;
 mod models_cmd;
 mod peer;
+mod permits;
 mod running;
 mod sandbox_probe;
 mod service;
@@ -35,23 +36,38 @@ enum Cmd {
         #[arg(long, hide = true)]
         sandbox_probe: bool,
     },
+    /// utter.app opened by `utter setup` to ask macOS for a permission (not for people).
+    #[command(hide = true)]
+    PermissionsHelper {
+        /// input-monitoring, accessibility, microphone or check.
+        #[arg(long)]
+        ask: String,
+        /// Tags the check result for the setup that asked.
+        #[arg(long)]
+        nonce: String,
+    },
     /// Runs the daemon in the foreground (the login service starts it this way).
     #[command(hide = true)]
     Daemon {
         /// Started by utter's login service (written into its launchd plist).
         #[arg(long)]
         launchd: bool,
-        /// Never show the menu bar or listen to keys or the microphone.
+        /// Headless: no menu bar icon, no key listener, no microphone (debugging).
         #[arg(long)]
-        no_ui: bool,
+        headless: bool,
     },
     /// Starts utter now (start at login stays as it is).
     Start,
-    /// Stops utter now; it starts again at login if login start is on.
-    Stop,
+    /// Stops utter now (a job in progress gets up to 15 s); it starts again at login if
+    /// login start is on.
+    Stop {
+        /// Stop at once, dropping a dictation or job in progress.
+        #[arg(long)]
+        force: bool,
+    },
     /// Makes utter start at login from now on, and starts it now.
     Enable,
-    /// Stops utter and stops it starting at login.
+    /// Stops utter starting at login (a running utter keeps running).
     Disable,
     /// Restarts utter (puts a newly installed utter to use).
     Restart,
@@ -263,13 +279,15 @@ fn main() -> ExitCode {
             ExitCode::from(sandbox_probe::run(&mut input, &mut out).unwrap_or(1))
         }
         Some(Cmd::Worker { .. }) => run_worker(),
-        Some(Cmd::Daemon { launchd, no_ui }) => run_daemon(launchd, no_ui),
+        Some(Cmd::PermissionsHelper { ask, nonce }) => permissions_helper(&ask, &nonce),
+        Some(Cmd::Daemon { launchd, headless }) => run_daemon(launchd, headless),
         Some(Cmd::Models { cmd }) => run_models(cmd),
         Some(Cmd::Log { tail, follow, json }) => {
             run(|home, io| log_cmd::log(home, tail, follow, json, io, &|| false))
         }
         Some(Cmd::Start) => with_service(|svc, io| svc.start(io)),
-        Some(Cmd::Stop) => with_service(|svc, io| svc.stop(io)),
+        Some(Cmd::Stop { force: false }) => with_service(|svc, io| svc.stop(io)),
+        Some(Cmd::Stop { force: true }) => with_service(|svc, io| svc.stop_force(io)),
         Some(Cmd::Enable) => with_service(|svc, io| svc.enable(io)),
         Some(Cmd::Disable) => with_service(|svc, io| svc.disable(io)),
         Some(Cmd::Restart) => with_service(|svc, io| svc.restart(io)),
@@ -363,7 +381,7 @@ fn main() -> ExitCode {
             let facts = utter_app::handover::Facts {
                 daemon_cmd: false,
                 launchd_flag: false,
-                no_ui: false,
+                headless: false,
                 default_home: default_home(),
                 opened_as_app: opened_as_app(),
                 window_server: false,
@@ -507,8 +525,18 @@ fn status(json: bool) -> ExitCode {
         } else {
             None
         };
+        // Shown only when utter answers (the line is printed with its summary); a folder
+        // others may change is not trusted.
+        let dictation = (service.is_some() && home.check().is_ok())
+            .then(|| utter_core::config::load_config(&home.config_file()).ok())
+            .flatten()
+            .map(|c| {
+                let p = doctor_cmd::trusted_permissions(home, true);
+                summary::dictation_line(c.dictation, p.as_ref())
+            });
         let view = running::View {
             service,
+            dictation,
             colour: summary::colour_wanted(
                 std::io::stdout().is_terminal(),
                 std::env::var_os("NO_COLOR").as_deref(),
@@ -598,7 +626,33 @@ fn run_setup(yes: bool) -> ExitCode {
         } else {
             None
         };
-        setup_cmd::setup(&mut ctx, yes, &mac, start)
+        // macOS shows permission windows on the Mac's own screen only.
+        let at_screen = !yes && std::env::var_os("SSH_CONNECTION").is_none();
+        let mut helper = at_screen
+            .then(|| permits::AppHelper::for_this_build(home.state_dir()))
+            .flatten();
+        // An already running utter sees new grants only after a restart.
+        let running_before = client::Client::with_token(home.socket(), None)
+            .get("/v1/health", client::QUICK)
+            .is_ok_and(|r| r.status == 200);
+        let mut restart = |io: &mut cmd::Out<'_>| -> Result<(), cmd::CmdError> {
+            let parts = parts
+                .as_ref()
+                .ok_or_else(|| cmd::CmdError("no service".into()))?;
+            parts.service(&home).restart(io)
+        };
+        let mut permits = setup_cmd::Permits {
+            helper: helper
+                .as_mut()
+                .map(|h| h as &mut dyn setup_cmd::PermissionHelper),
+            dictation: utter_core::config::load_config(&home.config_file())
+                .map_or(true, |c| c.dictation),
+            running: doctor_cmd::trusted_permissions(&home, running_before),
+            restart: running_before.then_some(
+                &mut restart as &mut dyn FnMut(&mut cmd::Out<'_>) -> Result<(), cmd::CmdError>,
+            ),
+        };
+        setup_cmd::setup(&mut ctx, yes, &mac, start, Some(&mut permits))
     });
     finish(result)
 }
@@ -628,6 +682,30 @@ fn this_mac(home: &utter_core::paths::UtterHome) -> setup_cmd::Mac {
     }
 }
 
+/// `utter permissions-helper`: see utter_app::macos::permits. Only fixed words are
+/// accepted; anything else does nothing.
+fn permissions_helper(ask: &str, nonce: &str) -> ExitCode {
+    use utter_app::macos::permits::{Ask, run};
+    let ask = match ask {
+        "input-monitoring" => Ask::InputMonitoring,
+        "accessibility" => Ask::Accessibility,
+        "microphone" => Ask::Microphone,
+        "check" => Ask::Check,
+        _ => return ExitCode::from(2),
+    };
+    let nonce_ok = nonce.len() == 16 && nonce.bytes().all(|b| b.is_ascii_hexdigit());
+    let Ok(home) = utter_core::paths::UtterHome::resolve() else {
+        return ExitCode::from(1);
+    };
+    if !nonce_ok || home.check().is_err() {
+        return ExitCode::from(2);
+    }
+    match run(ask, &home.state_dir(), nonce) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::from(1),
+    }
+}
+
 /// The speech worker: the real engine behind the daemon's pipe.
 fn run_worker() -> ExitCode {
     utter_daemon::worker::worker_main(utter_engine::transcribe_cpp::TranscribeCpp::new)
@@ -648,10 +726,10 @@ fn opened_as_app() -> bool {
 }
 
 /// `utter daemon`: exactly one utter, however it is started (see utter_app::handover).
-fn run_daemon(launchd: bool, no_ui: bool) -> ExitCode {
+fn run_daemon(launchd: bool, headless: bool) -> ExitCode {
     use utter_app::handover::{Facts, Start, decide};
     let default = default_home();
-    let wants_menu = launchd && default && !no_ui;
+    let wants_menu = launchd && default && !headless;
     let has_window_server = wants_menu && window_server();
     if wants_menu && !has_window_server {
         eprintln!("utter: no window server in this session; running without the menu bar icon");
@@ -659,7 +737,7 @@ fn run_daemon(launchd: bool, no_ui: bool) -> ExitCode {
     let facts = Facts {
         daemon_cmd: true,
         launchd_flag: launchd,
-        no_ui,
+        headless,
         default_home: default,
         opened_as_app: false,
         window_server: has_window_server,
@@ -858,6 +936,21 @@ fn notifications_on(config_file: &std::path::Path) -> bool {
 #[cfg(test)]
 mod launchd_tests {
     #[test]
+    fn stop_takes_force() {
+        use clap::Parser;
+        let cli = super::Cli::try_parse_from(["utter", "stop", "--force"]).expect("parse");
+        assert!(matches!(
+            cli.command,
+            Some(super::Cmd::Stop { force: true })
+        ));
+        let cli = super::Cli::try_parse_from(["utter", "stop"]).expect("parse");
+        assert!(matches!(
+            cli.command,
+            Some(super::Cmd::Stop { force: false })
+        ));
+    }
+
+    #[test]
     fn enable_and_disable_are_commands() {
         use clap::Parser;
         for (word, want) in [("enable", true), ("disable", false)] {
@@ -872,15 +965,15 @@ mod launchd_tests {
     }
 
     #[test]
-    fn the_daemon_takes_launchd_and_no_ui_flags() {
+    fn the_daemon_takes_launchd_and_headless_flags() {
         use clap::Parser;
-        let cli =
-            super::Cli::try_parse_from(["utter", "daemon", "--launchd", "--no-ui"]).expect("parse");
+        let cli = super::Cli::try_parse_from(["utter", "daemon", "--launchd", "--headless"])
+            .expect("parse");
         assert!(matches!(
             cli.command,
             Some(super::Cmd::Daemon {
                 launchd: true,
-                no_ui: true
+                headless: true
             })
         ));
         let cli = super::Cli::try_parse_from(["utter", "daemon"]).expect("parse");
@@ -888,7 +981,7 @@ mod launchd_tests {
             cli.command,
             Some(super::Cmd::Daemon {
                 launchd: false,
-                no_ui: false
+                headless: false
             })
         ));
     }
@@ -962,5 +1055,65 @@ mod tests {
             "the long run is about 5 minutes: {long_s}"
         );
         assert!(clips.short.text.split_whitespace().count() > 10);
+    }
+}
+
+#[cfg(test)]
+mod docs_tests {
+    /// Every `utter …` command quoted in the user docs, split into words. Placeholders
+    /// (`<name>`, `…`) and commands chained with `;`, `|` or `&&` are cut at that point.
+    fn quoted_commands(text: &str) -> Vec<Vec<String>> {
+        let mut out = Vec::new();
+        for (i, span) in text.split('`').enumerate() {
+            // Odd pieces are inside backticks; code blocks are lines inside ``` pieces.
+            let lines: Vec<&str> = if i % 2 == 1 {
+                span.lines().collect()
+            } else {
+                continue;
+            };
+            for line in lines {
+                for part in line.split([';', '|']).flat_map(|p| p.split("&&")) {
+                    let words: Vec<String> = part.split_whitespace().map(str::to_owned).collect();
+                    if words.first().map(String::as_str) != Some("utter") {
+                        continue;
+                    }
+                    // Example output (`utter      ● running`), not a command.
+                    if words.get(1).is_some_and(|w| {
+                        !w.starts_with(|c: char| c.is_ascii_lowercase() || c == '-')
+                    }) {
+                        continue;
+                    }
+                    let words: Vec<String> = words
+                        .into_iter()
+                        .take_while(|w| !w.contains(['<', '…', '#', '[']) && !w.starts_with('"'))
+                        .collect();
+                    out.push(words);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_command_in_the_docs_exists() {
+        use clap::Parser;
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let mut bad = Vec::new();
+        for doc in ["README.md", "docs/integration.md", "docs/development.md"] {
+            let text = std::fs::read_to_string(format!("{root}/{doc}")).expect(doc);
+            let commands = quoted_commands(&text);
+            assert!(!commands.is_empty(), "{doc}");
+            for words in commands {
+                if let Err(e) = super::Cli::try_parse_from(&words) {
+                    // Only wrong words count: a command cut at a placeholder may lack
+                    // a value, and a bare group (`utter clients`) prints its help.
+                    use clap::error::ErrorKind::*;
+                    if matches!(e.kind(), InvalidSubcommand | UnknownArgument | InvalidValue) {
+                        bad.push(format!("{doc}: {} ({:?})", words.join(" "), e.kind()));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 }

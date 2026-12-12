@@ -26,6 +26,9 @@ pub struct View {
     pub service: Option<crate::service::ServiceFacts>,
     /// Colour the summary lines (a terminal without `NO_COLOR`).
     pub colour: bool,
+    /// The default home's dictation line (see [`crate::summary::dictation_line`]);
+    /// `None` elsewhere (no menu bar app, no dictation).
+    pub dictation: Option<String>,
 }
 
 impl View {
@@ -44,7 +47,11 @@ impl View {
             body["detail"].as_str(),
             self.pid(),
         );
-        crate::summary::lines(&run, self.login(), self.colour)
+        let mut text = crate::summary::lines(&run, self.login(), self.colour);
+        if let Some(line) = &self.dictation {
+            text.push_str(line);
+        }
+        text
     }
 
     /// `body` with what `--json` adds: running, and start at login. A body that is not
@@ -535,6 +542,7 @@ mod tests {
 
     fn launchd(login: bool, pid: Option<u32>) -> View {
         View {
+            dictation: None,
             service: Some(crate::service::ServiceFacts {
                 login,
                 pid,
@@ -597,6 +605,7 @@ mod tests {
         let home = UtterHome::at(f.socket.parent().expect("dir"));
         let c = Client::with_token(f.socket.clone(), Some("t".into()));
         let view = View {
+            dictation: None,
             colour: true,
             ..launchd(true, Some(5))
         };

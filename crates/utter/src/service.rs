@@ -272,9 +272,52 @@ impl Service<'_> {
         Ok(())
     }
 
-    /// `utter disable` (and `utter service uninstall`): utter stops now and no longer
-    /// starts at login.
+    /// `utter disable`: utter no longer starts at login. A running utter keeps running
+    /// (from the session-only entry) until it is stopped or the user logs out (user,
+    /// 2026-12-12).
     pub fn disable(&self, io: &mut Out<'_>) -> Result<(), CmdError> {
+        let running = match self.loaded()? {
+            Some(Some(_)) => true,
+            // Loaded with no process (Quit, or retries of a failing start): unload it.
+            Some(None) => {
+                self.bootout()?;
+                false
+            }
+            None => {
+                self.refuse_hand_started()?;
+                false
+            }
+        };
+        if running && self.login_on() {
+            // The same entry, moved: no new plist (and no signature check) is needed to
+            // turn something off.
+            std::fs::rename(&self.plist, &self.session_plist).map_err(|e| {
+                CmdError(format!(
+                    "could not turn off login start ({}): {e}",
+                    self.plist.display()
+                ))
+            })?;
+        } else if !running {
+            remove_if_there(&self.session_plist)?;
+        }
+        remove_if_there(&self.plist)?;
+        if running {
+            writeln!(
+                io.out,
+                "utter will not start at login; it keeps running until `utter stop` or you log out. `utter enable` turns login start back on."
+            )?;
+        } else {
+            writeln!(
+                io.out,
+                "utter will not start at login; `utter start` runs it until you log out, `utter enable` turns login start back on."
+            )?;
+        }
+        Ok(())
+    }
+
+    /// `utter service uninstall` (used by `just uninstall`): utter stops now and no
+    /// longer starts at login.
+    pub fn uninstall(&self, io: &mut Out<'_>) -> Result<(), CmdError> {
         if self.loaded()?.is_some() {
             self.bootout()?;
         } else {
@@ -284,14 +327,9 @@ impl Service<'_> {
         remove_if_there(&self.session_plist)?;
         writeln!(
             io.out,
-            "utter is stopped and will not start at login; `utter start` runs it until you log out, `utter enable` turns login start back on."
+            "utter is stopped and will not start at login; `utter enable` turns login start back on."
         )?;
         Ok(())
-    }
-
-    /// The same as [`Service::disable`].
-    pub fn uninstall(&self, io: &mut Out<'_>) -> Result<(), CmdError> {
-        self.disable(io)
     }
 
     /// What `utter status` shows from launchd: start at login, utter's process, and
@@ -395,6 +433,25 @@ impl Service<'_> {
             )));
         }
         writeln!(io.out, "utter stopped; {}.", self.again())?;
+        Ok(())
+    }
+
+    /// `utter stop --force`: ends utter at once (SIGKILL), dropping a job in progress,
+    /// then unloads it so launchd does not start it again; `utter start` loads it again.
+    pub fn stop_force(&self, io: &mut Out<'_>) -> Result<(), CmdError> {
+        match self.loaded()? {
+            None => {
+                self.refuse_hand_started()?;
+                writeln!(io.out, "utter is not running.")?;
+                return Ok(());
+            }
+            Some(Some(_)) => {
+                self.launchctl(&["kill", "SIGKILL", &self.target()])?;
+            }
+            Some(None) => {}
+        }
+        self.bootout()?;
+        writeln!(io.out, "utter stopped at once; {}.", self.again())?;
         Ok(())
     }
 
@@ -603,7 +660,7 @@ fn has_runtime(details: &str) -> bool {
 
 /// The `utter.app` folder that holds `program`, when `program` is
 /// `<name>.app/Contents/MacOS/utter`.
-fn bundle_of(program: &Path) -> Option<&Path> {
+pub(crate) fn bundle_of(program: &Path) -> Option<&Path> {
     if program.file_name()? != "utter" {
         return None;
     }
@@ -1073,15 +1130,89 @@ mod tests {
     }
 
     #[test]
-    fn disable_stops_utter_and_turns_off_login_start() {
+    fn disable_only_turns_off_login_start() {
+        let s = setup();
+        let fake = Fake::new(Some(Some(42)));
+        service(&s, &fake).write_plist_at(&s.plist).expect("plist");
+        let (out, r) = run(|io| service(&s, &fake).disable(io));
+        r.expect("disable");
+        assert!(out.contains("will not start at login"), "{out}");
+        assert!(out.contains("keeps running"), "{out}");
+        let calls = fake.calls();
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with("bootout") || c.starts_with("kill")),
+            "{calls:?}"
+        );
+        assert!(!s.plist.exists(), "no login entry");
+        assert!(
+            session_plist(&s).exists(),
+            "runs on from the session-only entry"
+        );
+    }
+
+    #[test]
+    fn disable_works_even_when_the_build_fails_its_signature_check() {
+        let s = setup();
+        let fake = Fake::new(Some(Some(42)));
+        service(&s, &fake).write_plist_at(&s.plist).expect("plist");
+        let before = std::fs::read(&s.plist).expect("read");
+        let mut svc = service(&s, &fake);
+        svc.signature = &SignedBad;
+        let (_, r) = run(|io| svc.disable(io));
+        r.expect("disable never needs a valid signature");
+        assert!(!s.plist.exists());
+        assert_eq!(std::fs::read(session_plist(&s)).expect("moved"), before);
+    }
+
+    #[test]
+    fn disable_after_quit_unloads_the_stopped_job() {
+        // Loaded with no process (Quit, or retries of a failing start).
+        let s = setup();
+        let fake = Fake::new(Some(None));
+        service(&s, &fake).write_plist_at(&s.plist).expect("plist");
+        let (out, r) = run(|io| service(&s, &fake).disable(io));
+        r.expect("disable");
+        assert!(!out.contains("keeps running"), "{out}");
+        assert!(
+            fake.calls()
+                .contains(&"bootout gui/501/local.utter".to_owned())
+        );
+        assert!(!s.plist.exists() && !session_plist(&s).exists());
+    }
+
+    #[test]
+    fn stop_force_ends_utter_at_once() {
+        let s = setup();
+        let fake = Fake::new(Some(Some(42)));
+        service(&s, &fake).write_plist_at(&s.plist).expect("plist");
+        let (out, r) = run(|io| service(&s, &fake).stop_force(io));
+        r.expect("stop --force");
+        let calls = fake.calls();
+        let kill = calls
+            .iter()
+            .position(|c| c == "kill SIGKILL gui/501/local.utter")
+            .expect("SIGKILL");
+        let out_at = calls
+            .iter()
+            .position(|c| c == "bootout gui/501/local.utter")
+            .expect("unloaded, so launchd does not start it again");
+        assert!(kill < out_at, "{calls:?}");
+        assert!(s.plist.exists(), "login start unchanged");
+        assert!(out.contains("utter stopped"), "{out}");
+    }
+
+    #[test]
+    fn uninstall_stops_utter_and_turns_off_login_start() {
         let s = setup();
         let fake = Fake::new(Some(Some(42)));
         service(&s, &fake).write_plist_at(&s.plist).expect("plist");
         service(&s, &fake)
             .write_plist_at(&session_plist(&s))
             .expect("session plist");
-        let (out, r) = run(|io| service(&s, &fake).disable(io));
-        r.expect("disable");
+        let (out, r) = run(|io| service(&s, &fake).uninstall(io));
+        r.expect("uninstall");
         assert!(out.contains("will not start at login"), "{out}");
         assert!(
             fake.calls()

@@ -49,6 +49,23 @@ pub enum Pane {
     Accessibility,
 }
 
+impl Pane {
+    /// Its System Settings address (fixed text, opened with `/usr/bin/open`).
+    pub fn url(self) -> &'static str {
+        match self {
+            Pane::InputMonitoring => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+            }
+            Pane::Microphone => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+            }
+            Pane::Accessibility => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+            }
+        }
+    }
+}
+
 /// The menu bar icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {

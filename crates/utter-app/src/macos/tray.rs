@@ -37,13 +37,9 @@ const FIX_POSITION: usize = 2;
 
 /// Opens a System Settings privacy pane.
 fn open_pane(pane: Pane) {
-    let anchor = match pane {
-        Pane::InputMonitoring => "Privacy_ListenEvent",
-        Pane::Microphone => "Privacy_Microphone",
-        Pane::Accessibility => "Privacy_Accessibility",
-    };
-    let url = format!("x-apple.systempreferences:com.apple.preference.security?{anchor}");
-    let _ = std::process::Command::new("/usr/bin/open").arg(url).spawn();
+    let _ = std::process::Command::new("/usr/bin/open")
+        .arg(pane.url())
+        .spawn();
 }
 
 thread_local! {

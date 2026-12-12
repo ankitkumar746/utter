@@ -1,6 +1,6 @@
 //! How a start of the utter program turns into exactly one running utter. launchd's
 //! copy runs; every other normal start asks launchd to start that copy (`utter start`)
-//! and ends. Only `utter daemon --no-ui`, or a development home, runs in the foreground,
+//! and ends. Only `utter daemon --headless`, or a development home, runs in the foreground,
 //! still behind the one-copy lock.
 
 /// What is known about this start of the program.
@@ -10,8 +10,8 @@ pub struct Facts {
     pub daemon_cmd: bool,
     /// `--launchd`: written only into utter's launchd entry.
     pub launchd_flag: bool,
-    /// `--no-ui`.
-    pub no_ui: bool,
+    /// `--headless`.
+    pub headless: bool,
     /// The home is `~/.utter` (no `UTTER_HOME` elsewhere).
     pub default_home: bool,
     /// Opened by Finder or System Settings (Launch Services): no command, parent
@@ -44,13 +44,13 @@ pub fn decide(f: Facts) -> Start {
         };
     }
     if f.launchd_flag {
-        return if f.default_home && !f.no_ui && f.window_server {
+        return if f.default_home && !f.headless && f.window_server {
             Start::RunWithMenu
         } else {
             Start::RunHeadless
         };
     }
-    if f.no_ui || !f.default_home {
+    if f.headless || !f.default_home {
         Start::RunHeadless
     } else {
         Start::AskLaunchd
@@ -64,7 +64,7 @@ mod tests {
     const LAUNCHD: Facts = Facts {
         daemon_cmd: true,
         launchd_flag: true,
-        no_ui: false,
+        headless: false,
         default_home: true,
         opened_as_app: false,
         window_server: true,
@@ -75,7 +75,7 @@ mod tests {
         assert_eq!(decide(LAUNCHD), Start::RunWithMenu);
         for no_menu in [
             Facts {
-                no_ui: true,
+                headless: true,
                 ..LAUNCHD
             },
             Facts {
@@ -108,14 +108,14 @@ mod tests {
     }
 
     #[test]
-    fn only_no_ui_or_a_development_home_runs_in_the_foreground() {
+    fn only_headless_or_a_development_home_runs_in_the_foreground() {
         let typed = Facts {
             launchd_flag: false,
             ..LAUNCHD
         };
         assert_eq!(
             decide(Facts {
-                no_ui: true,
+                headless: true,
                 ..typed
             }),
             Start::RunHeadless

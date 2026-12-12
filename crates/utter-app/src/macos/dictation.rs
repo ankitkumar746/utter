@@ -138,9 +138,9 @@ fn handle(event: Event) {
         {
             w.unpark();
         }
-        if was_active && !active {
-            r.refresh_permissions();
-        }
+        // Every event: the first microphone prompt is often answered after the hold
+        // ended (three cheap reads; the file is rewritten only on a change).
+        r.refresh_permissions();
         Some(!was_recent && r.flow.recent_failure(now))
     });
     super::tray::refresh();
@@ -186,7 +186,7 @@ pub fn menu_state() -> MenuDictation {
 }
 
 /// What macOS grants utter now. Never prompts.
-fn granted() -> Permissions {
+pub(crate) fn granted() -> Permissions {
     use handy_recorder::Permission;
     let yes_no = |on: bool| if on { Grant::Allowed } else { Grant::Denied };
     Permissions {
@@ -224,11 +224,8 @@ pub fn start(
     state_dir: PathBuf,
 ) -> Result<(), TapError> {
     let _ = permissions::write(&state_dir, &granted());
-    // No prompt while dictation is turned off.
-    if first.dictation.on && !objc2_core_graphics::CGPreflightListenEventAccess() {
-        // Shows macOS's Input Monitoring prompt once; the tap works after a restart.
-        objc2_core_graphics::CGRequestListenEventAccess();
-    }
+    // No prompt here: `utter setup` asks for every permission before utter starts, and
+    // the menu's fix line opens Settings (user, 2026-12-12).
     let tap = keytap::start(Arc::new(|input| send(Event::Key(input))), |_why| {
         // Holds no longer start; the menu says dictation needs access or a restart.
         TAP_STOPPED.store(true, Ordering::SeqCst);

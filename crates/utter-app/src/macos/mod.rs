@@ -5,6 +5,7 @@ pub mod keyboard_layout;
 pub mod keytap;
 pub mod mic;
 pub mod pasteboard;
+pub mod permits;
 pub mod post;
 pub mod session;
 pub mod sounds;
