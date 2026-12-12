@@ -628,20 +628,6 @@ impl Drop for Claim<'_> {
     }
 }
 
-#[cfg(test)]
-mod claim_tests {
-    use super::*;
-
-    #[test]
-    fn one_claim_at_a_time_and_dropping_frees_it() {
-        let flag = std::sync::atomic::AtomicBool::new(false);
-        let first = Claim::take(&flag).expect("free");
-        assert!(Claim::take(&flag).is_none(), "one at a time");
-        drop(first);
-        assert!(Claim::take(&flag).is_some(), "freed when dropped");
-    }
-}
-
 const LOADING: &str = "utter is loading the model; try again shortly";
 const TOO_LARGE: &str = "the request is over the limit of 10 MB or 5 minutes of audio";
 const NOT_MULTIPART: &str = "the body must be multipart/form-data with an audio part";
@@ -891,4 +877,18 @@ fn method_not_allowed(app: &App, allow: &'static str) -> Resp {
         hyper::header::HeaderValue::from_static(allow),
     );
     r
+}
+
+#[cfg(test)]
+mod claim_tests {
+    use super::*;
+
+    #[test]
+    fn one_claim_at_a_time_and_dropping_frees_it() {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let first = Claim::take(&flag).expect("free");
+        assert!(Claim::take(&flag).is_none(), "one at a time");
+        drop(first);
+        assert!(Claim::take(&flag).is_some(), "freed when dropped");
+    }
 }
