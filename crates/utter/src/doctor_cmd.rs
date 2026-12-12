@@ -144,8 +144,8 @@ fn permission_findings(
     use utter_app::permissions::Grant;
     let Some(p) = p else {
         f.note(
-            "permissions",
-            "unknown: utter is not running, or its menu bar app has not reported them".into(),
+            "dictation",
+            "permissions unknown: utter is not running, or its menu bar app has not reported them".into(),
             None,
         );
         return;
@@ -1846,7 +1846,7 @@ mod tests {
             let f = run(None, ON);
             assert_eq!(f.len(), 1);
             assert_eq!(f[0].level, Level::Note);
-            assert_eq!(f[0].check, "permissions");
+            assert_eq!(f[0].check, "dictation");
         }
     }
 }
