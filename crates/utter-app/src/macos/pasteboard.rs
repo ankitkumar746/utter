@@ -56,6 +56,10 @@ fn writing(item: Retained<NSPasteboardItem>) -> Retained<ProtocolObject<dyn NSPa
 }
 
 impl Pasteboard for General {
+    fn clear(&mut self) {
+        NSPasteboard::generalPasteboard().clearContents();
+    }
+
     fn change_count(&self) -> i64 {
         change_count()
     }
@@ -105,7 +109,8 @@ impl Pasteboard for General {
                 writing(item)
             })
             .collect();
-        pb.clearContents();
+        // This Mac only: what is put back never goes to other devices.
+        pb.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
         if !objects.is_empty() {
             pb.writeObjects(&NSArray::from_retained_slice(&objects));
         }

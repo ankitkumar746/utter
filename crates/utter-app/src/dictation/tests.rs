@@ -95,6 +95,10 @@ impl Pasteboard for Fake {
         self.calls.push(Call::Restore);
         self.count.set(self.count.get() + 1);
     }
+    fn clear(&mut self) {
+        self.clip.clear();
+        self.count.set(self.count.get() + 1);
+    }
 }
 
 impl Poster for Fake {

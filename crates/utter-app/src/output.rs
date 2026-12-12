@@ -50,7 +50,13 @@ pub enum Snapshot {
     TooBig,
     /// Could not be read in time.
     Unreadable,
+    /// A password manager's concealed content: not kept; the clipboard is cleared
+    /// instead of restored (as its manager would have done).
+    Concealed,
 }
+
+/// The marker password managers put on concealed content (nspasteboard.org).
+pub const CONCEALED_TYPE: &str = "org.nspasteboard.ConcealedType";
 
 /// The clipboard.
 pub trait Pasteboard {
@@ -61,8 +67,10 @@ pub trait Pasteboard {
     /// Replaces it with `text`; `transient` marks it for clipboard managers to skip and
     /// keeps it off other devices. Returns the change count after the write.
     fn write_text(&mut self, text: &str, transient: bool) -> i64;
-    /// Puts saved items back.
+    /// Puts saved items back, kept on this Mac only.
     fn restore(&mut self, items: &[Item]);
+    /// Empties it.
+    fn clear(&mut self);
 }
 
 /// Presses keys for utter.
@@ -107,6 +115,8 @@ pub enum Restored {
     ChangedSince,
     /// Not restored: it was over the size cap or unreadable; utter's text stays on it.
     NotSaved,
+    /// It held a password manager's concealed content: emptied, not restored.
+    Cleared,
 }
 
 /// The output queue's state: at most one restore pending. A new paste first restores the
@@ -129,7 +139,16 @@ impl Output {
             pb.write_text(text, false);
             return Pasted::OnClipboard(Reason::NoPostAccess);
         }
-        let saved = pb.snapshot(SNAPSHOT_CAP);
+        let saved = match pb.snapshot(SNAPSHOT_CAP) {
+            Snapshot::Items { items, .. }
+                if items
+                    .iter()
+                    .any(|i| i.0.iter().any(|(t, _)| t == CONCEALED_TYPE)) =>
+            {
+                Snapshot::Concealed
+            }
+            other => other,
+        };
         let written = pb.write_text(text, true);
         if pb.change_count() != written {
             return Pasted::NotDelivered(Reason::ClipboardChanged);
@@ -166,6 +185,10 @@ impl Output {
                 }
             }
             Snapshot::TooBig | Snapshot::Unreadable => Restored::NotSaved,
+            Snapshot::Concealed => {
+                pb.clear();
+                Restored::Cleared
+            }
         })
     }
 }
@@ -183,6 +206,7 @@ mod tests {
         transient: bool,
         interloper: bool,
         unreadable: bool,
+        cleared: bool,
     }
 
     impl Fake {
@@ -243,6 +267,11 @@ mod tests {
             self.items = items.to_vec();
             self.count += 1;
             self.transient = false;
+        }
+        fn clear(&mut self) {
+            self.items.clear();
+            self.count += 1;
+            self.cleared = true;
         }
     }
 
@@ -422,5 +451,35 @@ mod tests {
             clean(&"a".repeat(MAX_CHARS + 50)).chars().count(),
             MAX_CHARS
         );
+    }
+
+    #[test]
+    fn a_password_managers_concealed_clipboard_is_cleared_not_put_back() {
+        let secret = Item(vec![
+            ("public.utf8-plain-text".into(), b"hunter2".to_vec()),
+            ("org.nspasteboard.ConcealedType".into(), vec![]),
+        ]);
+        let mut pb = Fake::holding(vec![secret]);
+        let mut out = Output::default();
+        assert_eq!(out.paste(&mut pb, &keys(), "hello"), Pasted::Typed);
+        assert_eq!(out.restore(&mut pb), Some(Restored::Cleared));
+        assert!(pb.cleared, "utter's text does not stay either");
+        assert!(pb.items.is_empty(), "the password is not written back");
+        assert!(
+            !format!("{out:?}").contains("hunter2"),
+            "and not kept in memory"
+        );
+    }
+
+    #[test]
+    fn a_concealed_clipboard_is_not_held_while_waiting() {
+        let secret = Item(vec![
+            ("public.utf8-plain-text".into(), b"hunter2".to_vec()),
+            ("org.nspasteboard.ConcealedType".into(), vec![]),
+        ]);
+        let mut pb = Fake::holding(vec![secret]);
+        let mut out = Output::default();
+        out.paste(&mut pb, &keys(), "hello");
+        assert_eq!(out.pending, Some((pb.count, Snapshot::Concealed)));
     }
 }
