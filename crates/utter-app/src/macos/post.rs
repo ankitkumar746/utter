@@ -36,7 +36,9 @@ impl Poster for Keys {
         let Ok(source) = CGEventSource::new(CGEventSourceStateID::Private) else {
             return false;
         };
-        let key = super::keyboard_layout::command_v().unwrap_or(KEY_V);
+        let key = objc2::MainThreadMarker::new()
+            .and_then(super::keyboard_layout::command_v)
+            .unwrap_or(KEY_V);
         let (Ok(down), Ok(up)) = (
             CGEvent::new_keyboard_event(source.clone(), key, true),
             CGEvent::new_keyboard_event(source, key, false),

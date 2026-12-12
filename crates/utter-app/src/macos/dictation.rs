@@ -77,9 +77,9 @@ impl Env for MacEnv {
     fn output(&mut self) -> (&mut dyn Pasteboard, &dyn Poster) {
         (&mut self.pasteboard, &self.keys)
     }
-    fn restore_after(&mut self, delay: Duration) {
+    fn restore_after(&mut self, delay: Duration, timer: u64) {
         if let Ok(when) = DispatchTime::try_from(delay) {
-            let _ = DispatchQueue::main().after(when, || send(Event::RestoreDue));
+            let _ = DispatchQueue::main().after(when, move || send(Event::RestoreDue(timer)));
         }
     }
 }
@@ -92,10 +92,29 @@ struct Running {
     granted: Option<Permissions>,
     /// The watch runs fast while a hold is on.
     active: Arc<AtomicBool>,
+    /// The watch thread, woken when a hold starts.
+    watch: Option<std::thread::Thread>,
 }
 
 thread_local! {
     static RUNNING: RefCell<Option<Running>> = const { RefCell::new(None) };
+}
+
+/// The key tap gave up (macOS switched it off too often, or access was taken away).
+static TAP_STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// A microphone failure for hold `id`, ignored when that hold is already over.
+fn mic_failed(id: u64, e: MicError) {
+    DispatchQueue::main().exec_async(move || {
+        let current = RUNNING.with(|r| {
+            r.borrow()
+                .as_ref()
+                .is_some_and(|r| r.env.mic.is_current(id))
+        });
+        if current {
+            handle(Event::MicFailed(e));
+        }
+    });
 }
 
 /// Hands `event` to the flow on the main thread (from any thread).
@@ -113,6 +132,12 @@ fn handle(event: Event) {
         r.flow.handle(&mut r.env, event, now);
         let active = r.flow.key_active();
         r.active.store(active, Ordering::SeqCst);
+        if active
+            && !was_active
+            && let Some(w) = &r.watch
+        {
+            w.unpark();
+        }
         if was_active && !active {
             r.refresh_permissions();
         }
@@ -130,6 +155,13 @@ fn handle(event: Event) {
 /// The menu's dictation side now (main thread). Before dictation starts, or when it
 /// could not: no phase.
 pub fn menu_state() -> MenuDictation {
+    if TAP_STOPPED.load(Ordering::SeqCst) {
+        return MenuDictation {
+            phase: None,
+            keys: objc2_core_graphics::CGPreflightListenEventAccess(),
+            ..MenuDictation::default()
+        };
+    }
     RUNNING.with(|r| match r.borrow().as_ref() {
         Some(r) => MenuDictation {
             phase: Some(r.flow.phase()),
@@ -192,16 +224,22 @@ pub fn start(
     state_dir: PathBuf,
 ) -> Result<(), TapError> {
     let _ = permissions::write(&state_dir, &granted());
-    if !objc2_core_graphics::CGPreflightListenEventAccess() {
+    // No prompt while dictation is turned off.
+    if first.dictation.on && !objc2_core_graphics::CGPreflightListenEventAccess() {
         // Shows macOS's Input Monitoring prompt once; the tap works after a restart.
         objc2_core_graphics::CGRequestListenEventAccess();
     }
     let tap = keytap::start(Arc::new(|input| send(Event::Key(input))), |_why| {
-        // The tap gave up: the menu will say so (step 7); holds no longer start.
+        // Holds no longer start; the menu says dictation needs access or a restart.
+        TAP_STOPPED.store(true, Ordering::SeqCst);
+        DispatchQueue::main().exec_async(|| {
+            shutdown();
+            super::tray::refresh();
+        });
     })?;
-    let mic = Mic::start(Arc::new(|e| send(Event::MicFailed(e))));
+    let mic = Mic::start(Arc::new(mic_failed));
     let active = Arc::new(AtomicBool::new(false));
-    session::watch(active.clone(), |input| send(Event::Key(input)));
+    let watch = session::watch(active.clone(), |input| send(Event::Key(input)));
     let mut running = Running {
         flow: Flow::default(),
         env: MacEnv {
@@ -213,6 +251,7 @@ pub fn start(
             keys: Keys,
         },
         active,
+        watch,
         state_dir,
         granted: None,
     };

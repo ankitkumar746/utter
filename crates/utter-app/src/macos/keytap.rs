@@ -20,6 +20,8 @@ use crate::ptt::Input;
 
 /// Re-creations of a disabled tap before giving up.
 const MAX_RESTARTS: u32 = 20;
+/// A tap that ran this long is healthy: its re-creation count starts again.
+const HEALTHY: Duration = Duration::from_secs(60);
 /// How often the KeyDown tap's thread checks whether its window closed.
 const GRACE_POLL: Duration = Duration::from_millis(50);
 
@@ -105,6 +107,7 @@ pub fn start(
 fn flags_thread(sink: Sink, started: mpsc::Sender<bool>, on_stop: impl FnOnce(TapError)) {
     let mut restarts = 0;
     loop {
+        let began = std::time::Instant::now();
         let result = CGEventTap::with_enabled(
             CGEventTapLocation::Session,
             CGEventTapPlacement::HeadInsertEventTap,
@@ -131,6 +134,9 @@ fn flags_thread(sink: Sink, started: mpsc::Sender<bool>, on_stop: impl FnOnce(Ta
                 on_stop(TapError::Refused);
             }
             return;
+        }
+        if began.elapsed() >= HEALTHY {
+            restarts = 0;
         }
         restarts += 1;
         if restarts > MAX_RESTARTS {

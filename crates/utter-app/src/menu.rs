@@ -88,6 +88,13 @@ pub fn view(status: &AppStatus, dictation: &Dictation) -> MenuView {
         DaemonPhase::Loading => ("utter: loading model…", Icon::Idle),
         DaemonPhase::Ready if off => ("utter: ready — sandbox OFF", Icon::Idle),
         DaemonPhase::Ready => ("utter: ready", Icon::Idle),
+        // utter's own dictation is not "another app".
+        DaemonPhase::Busy if dictation.phase == Some(Phase::Transcribing) && off => {
+            ("utter: ready — sandbox OFF", Icon::Transcribing)
+        }
+        DaemonPhase::Busy if dictation.phase == Some(Phase::Transcribing) => {
+            ("utter: ready", Icon::Transcribing)
+        }
         DaemonPhase::Busy if off => (
             "utter: busy with another app — sandbox OFF",
             Icon::Transcribing,
@@ -141,6 +148,7 @@ fn failure_text(f: Failure) -> &'static str {
         ) => "Dictation failed: see utter status",
         Failure::NotDelivered(_) => "Not pasted: use Copy last transcript",
         Failure::Interrupted => "Dictation discarded (screen locked)",
+        Failure::ClipboardNotRestored => "Typed; your clipboard was too large to put back",
     }
 }
 
@@ -332,6 +340,10 @@ mod tests {
                 "Not pasted: use Copy last transcript",
             ),
             (Failure::Interrupted, "Dictation discarded (screen locked)"),
+            (
+                Failure::ClipboardNotRestored,
+                "Typed; your clipboard was too large to put back",
+            ),
         ];
         for (failure, text) in rows {
             let fresh = view(
@@ -544,5 +556,22 @@ mod tests {
         let stopping = at(DaemonPhase::Stopping, true);
         assert!(!stopping.copy_enabled && !stopping.quit_enabled);
         assert!(at(DaemonPhase::Starting, false).quit_enabled);
+    }
+
+    #[test]
+    fn utters_own_dictation_is_not_another_apps_job() {
+        let busy = AppStatus {
+            phase: DaemonPhase::Busy,
+            ..ready()
+        };
+        let v = view(
+            &busy,
+            &Dictation {
+                phase: Some(Phase::Transcribing),
+                ..Dictation::default()
+            },
+        );
+        assert_eq!(v.status, "utter: ready");
+        assert_eq!(v.icon, Icon::Transcribing);
     }
 }

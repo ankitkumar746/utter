@@ -21,7 +21,7 @@ enum Cmd {
 }
 
 /// Where failures go: the hold's number and why.
-pub type OnFail = Arc<dyn Fn(MicError) + Send + Sync>;
+pub type OnFail = Arc<dyn Fn(u64, MicError) + Send + Sync>;
 
 /// The microphone thread.
 pub struct Mic {
@@ -78,6 +78,11 @@ impl Mic {
         result
     }
 
+    /// Whether `hold` is the current hold (a failure for an older one is stale).
+    pub fn is_current(&self, hold: u64) -> bool {
+        self.hold.load(Ordering::SeqCst) == hold
+    }
+
     /// Closes the device and drops the audio.
     pub fn discard(&self) {
         self.hold.fetch_add(1, Ordering::SeqCst);
@@ -99,7 +104,7 @@ fn run(rx: mpsc::Receiver<Cmd>, hold: Arc<AtomicU64>, on_fail: OnFail) {
                 let opened =
                     Recorder::open_with_failure_handler(RecorderConfig::speech(), move |e| {
                         if current.load(Ordering::SeqCst) == id {
-                            fail(mic_error(e.kind()));
+                            fail(id, mic_error(e.kind()));
                         }
                     });
                 match opened.and_then(|r| {
@@ -107,10 +112,12 @@ fn run(rx: mpsc::Receiver<Cmd>, hold: Arc<AtomicU64>, on_fail: OnFail) {
                         .map(|()| r)
                         .map_err(Into::into)
                 }) {
-                    Ok(r) => open = Some(r),
+                    // Discarded while it opened: close it again at once.
+                    Ok(r) if hold.load(Ordering::SeqCst) == id => open = Some(r),
+                    Ok(_) => {}
                     Err(e) => {
                         if hold.load(Ordering::SeqCst) == id {
-                            on_fail(mic_error(e.kind()));
+                            on_fail(id, mic_error(e.kind()));
                         }
                     }
                 }

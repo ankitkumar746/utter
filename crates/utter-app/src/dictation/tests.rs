@@ -17,7 +17,7 @@ enum Call {
     Send(u64, usize),
     Paste(String),
     Restore,
-    RestoreAfter,
+    RestoreAfter(u64),
 }
 
 struct Fake {
@@ -29,6 +29,7 @@ struct Fake {
     queue_full: bool,
     may_post: bool,
     post_fails: bool,
+    big: bool,
     clip: String,
     count: Cell<i64>,
 }
@@ -44,6 +45,7 @@ impl Default for Fake {
             queue_full: false,
             may_post: true,
             post_fails: false,
+            big: false,
             clip: "user's".into(),
             count: Cell::new(1),
         }
@@ -79,6 +81,9 @@ impl Pasteboard for Fake {
         self.count.get()
     }
     fn snapshot(&self, _cap: usize) -> Snapshot {
+        if self.big {
+            return Snapshot::TooBig;
+        }
         Snapshot::Items {
             items: vec![Item(vec![("text".into(), self.clip.clone().into_bytes())])],
             skipped: 0,
@@ -150,8 +155,8 @@ impl Env for Fake {
         };
         (self, post)
     }
-    fn restore_after(&mut self, _delay: Duration) {
-        self.calls.push(Call::RestoreAfter);
+    fn restore_after(&mut self, _delay: Duration, timer: u64) {
+        self.calls.push(Call::RestoreAfter(timer));
     }
 }
 
@@ -261,8 +266,8 @@ fn a_hold_records_from_key_down_and_types_the_text() {
     assert!(t.env.has(&Call::Send(1, 44 + 32_000)));
     t.answer(1, "hello\nworld");
     assert_eq!(t.env.pasted(), vec!["hello world"]);
-    assert!(t.env.has(&Call::RestoreAfter));
-    t.ev(Event::RestoreDue);
+    assert!(t.env.has(&Call::RestoreAfter(1)));
+    t.ev(Event::RestoreDue(1));
     assert_eq!(t.env.clip, "user's", "clipboard put back");
     assert_eq!(t.flow.phase(), Phase::Idle);
 }
@@ -396,6 +401,7 @@ fn a_second_hold_while_the_first_is_transcribing_keeps_their_order() {
     assert!(t.env.has(&Call::Send(2, 44 + 32_000)));
     t.answer(1, "one");
     t.answer(2, "two");
+    t.ev(Event::RestoreDue(1));
     assert_eq!(t.env.pasted(), vec!["one", "two"]);
 }
 
@@ -461,7 +467,12 @@ fn clipboard_output_only_copies() {
     t.dictate();
     t.answer(1, "hello");
     assert_eq!(t.env.clip, "hello");
-    assert!(!t.env.has(&Call::RestoreAfter));
+    assert!(
+        !t.env
+            .calls
+            .iter()
+            .any(|c| matches!(c, Call::RestoreAfter(_)))
+    );
 }
 
 #[test]
@@ -581,4 +592,98 @@ fn a_failure_is_recent_for_a_few_seconds() {
     assert!(!t.flow.recent_failure(t.now + FAIL_ICON));
     t.key(Input::TriggerDown);
     assert!(!t.flow.recent_failure(t.now), "a new hold clears it");
+}
+
+#[test]
+fn a_second_text_waits_for_the_first_restore_and_old_timers_are_ignored() {
+    let mut t = T::new(true);
+    t.dictate();
+    t.dictate();
+    t.answer(1, "one");
+    t.answer(2, "two");
+    assert_eq!(t.env.pasted(), vec!["one"], "two waits for one's restore");
+    t.ev(Event::RestoreDue(1));
+    assert_eq!(t.env.pasted(), vec!["one", "two"]);
+    assert!(t.env.has(&Call::RestoreAfter(2)));
+    assert_eq!(t.env.clip, "two");
+    t.ev(Event::RestoreDue(1));
+    assert_eq!(t.env.clip, "two", "a stale timer restores nothing");
+    t.ev(Event::RestoreDue(2));
+    assert_eq!(t.env.clip, "user's");
+}
+
+#[test]
+fn a_password_field_focused_while_transcribing_gets_nothing() {
+    let mut t = T::new(true);
+    t.dictate();
+    t.env.secure = true;
+    t.answer(1, "hello");
+    assert!(t.env.pasted().is_empty());
+    assert_eq!(t.flow.phase(), Phase::Failed(Failure::SecureInput));
+    assert_eq!(
+        t.flow.unsent(),
+        Some("hello"),
+        "still copyable from the menu"
+    );
+}
+
+#[test]
+fn debug_output_never_shows_text() {
+    let mut t = T::new(true);
+    t.env.post_fails = true;
+    t.dictate();
+    t.answer(1, "secret words");
+    assert!(!format!("{:?}", t.flow).contains("secret"));
+}
+
+#[test]
+fn a_second_hold_during_a_cold_load_does_not_take_the_queue_slot_with_a_warm() {
+    let mut t = T::new(false);
+    t.dictate();
+    let warms = t.env.calls.iter().filter(|c| **c == Call::Warm).count();
+    t.dictate();
+    assert_eq!(
+        t.env.calls.iter().filter(|c| **c == Call::Warm).count(),
+        warms,
+        "the first dictation already loads the model"
+    );
+    assert!(t.env.has(&Call::Send(2, 44 + 32_000)));
+}
+
+#[test]
+fn a_release_soon_after_the_tap_limit_is_still_sent() {
+    let mut t = T::new(true);
+    t.key(Input::TriggerDown);
+    t.now += TAP + Duration::from_millis(100);
+    t.key(Input::TriggerUp);
+    assert!(t.env.has(&Call::Send(1, 44 + 32_000)));
+}
+
+#[test]
+fn a_clipboard_too_large_to_keep_is_said_after_typing() {
+    let mut t = T::new(true);
+    t.env.big = true;
+    t.dictate();
+    t.answer(1, "hello");
+    assert_eq!(t.env.pasted(), vec!["hello"]);
+    t.ev(Event::RestoreDue(1));
+    assert_eq!(t.flow.phase(), Phase::Failed(Failure::ClipboardNotRestored));
+    assert!(
+        !t.env.sounds().contains(&Sound::Fail),
+        "the dictation itself worked"
+    );
+}
+
+#[test]
+fn stopping_utter_drops_a_hold_and_ignores_the_key() {
+    let mut t = T::new(true);
+    t.key(Input::TriggerDown);
+    t.wait(TAP);
+    let mut stopping = status(true);
+    stopping.phase = DaemonPhase::Stopping;
+    t.ev(Event::Status(stopping));
+    assert!(t.env.has(&Call::MicDiscard), "the mic closes at once");
+    let before = t.env.calls.len();
+    t.dictate();
+    assert_eq!(t.env.calls.len(), before, "no new hold while stopping");
 }

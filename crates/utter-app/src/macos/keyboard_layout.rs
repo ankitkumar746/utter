@@ -57,8 +57,8 @@ impl Drop for Source {
 }
 
 /// The key code that types `v` with ⌘ in the current layout, if macOS can tell.
-/// Main thread (Carbon's text input functions expect it).
-pub fn command_v() -> Option<u16> {
+/// Main thread only (Carbon's text input functions expect it).
+pub fn command_v(_main: objc2::MainThreadMarker) -> Option<u16> {
     // SAFETY: no arguments; returns a new reference (Copy rule) or null.
     let source = unsafe { TISCopyCurrentKeyboardLayoutInputSource() };
     if source.is_null() {
@@ -140,8 +140,12 @@ mod tests {
 
     #[test]
     fn the_current_layout_answers_with_a_real_key_code() {
-        // Reads the layout only: no prompt, no key pressed.
-        let key = command_v();
+        // Reads the layout only: no prompt, no key pressed. Test threads are not the
+        // main thread, so this runs only when the harness happens to use it.
+        let Some(main) = objc2::MainThreadMarker::new() else {
+            return;
+        };
+        let key = command_v(main);
         eprintln!("this Mac's ⌘V key: {key:?}");
         assert!(key.is_none_or(|k| k < KEYCODES));
     }

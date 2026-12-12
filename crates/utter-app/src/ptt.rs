@@ -103,6 +103,13 @@ impl Ptt {
                 State::Pending { down: now },
                 vec![OpenMic, KeyDownTap(true)],
             ),
+            // Released past the tap limit before a Tick confirmed it: still a dictation
+            // (Ticks may lag; a short "yes" must not be lost).
+            (State::Pending { down }, Input::TriggerUp | Input::KeyNotHeld)
+                if now.duration_since(down) >= TAP =>
+            {
+                (State::Idle, vec![Confirm, Stop, KeyDownTap(false)])
+            }
             (State::Pending { .. }, Input::TriggerUp | Input::OtherKey | Input::KeyNotHeld) => {
                 (State::Idle, vec![CancelQuiet, KeyDownTap(false)])
             }
@@ -318,5 +325,18 @@ mod tests {
         assert_eq!(out[3], []);
         assert_eq!(out[4], [OpenMic, KeyDownTap(true)]);
         assert!(p.recording());
+    }
+
+    #[test]
+    fn a_release_past_the_tap_limit_is_a_dictation_even_without_a_tick() {
+        let (p, out) = run(&[(TriggerDown, 0), (TriggerUp, 600)]);
+        assert_eq!(out[1], [Confirm, Stop, KeyDownTap(false)]);
+        assert!(!p.active());
+    }
+
+    #[test]
+    fn the_watchdog_past_the_tap_limit_is_a_dictation_too() {
+        let (_, out) = run(&[(TriggerDown, 0), (KeyNotHeld, 600)]);
+        assert_eq!(out[1], [Confirm, Stop, KeyDownTap(false)]);
     }
 }

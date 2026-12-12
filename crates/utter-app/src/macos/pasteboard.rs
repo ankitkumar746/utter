@@ -11,7 +11,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSArray, NSData, NSString};
 
-use crate::output::{Item, Pasteboard, Snapshot};
+use crate::output::{CONCEALED_TYPE, Item, Pasteboard, Snapshot};
 
 /// NSPasteboardTypeString's value (reading the constant is unsafe).
 const TYPE_STRING: &str = "public.utf8-plain-text";
@@ -32,7 +32,13 @@ fn read_items(cap: usize) -> Snapshot {
     let pb = NSPasteboard::generalPasteboard();
     let mut items = Vec::new();
     let (mut bytes, mut skipped) = (0usize, 0usize);
-    for item in pb.pasteboardItems().iter().flat_map(|a| a.iter()) {
+    let items_now = pb.pasteboardItems();
+    let all = || items_now.iter().flat_map(|a| a.iter());
+    // A password manager's concealed content is not read at all (types only).
+    if all().any(|item| item.types().iter().any(|t| t.to_string() == CONCEALED_TYPE)) {
+        return Snapshot::Concealed;
+    }
+    for item in all() {
         let mut saved = Vec::new();
         for ty in item.types().iter() {
             match item.dataForType(&ty) {
@@ -106,6 +112,9 @@ impl Pasteboard for General {
                 for (ty, data) in &i.0 {
                     item.setData_forType(&NSData::with_bytes(data), &NSString::from_str(ty));
                 }
+                // Already in clipboard managers' history if they wanted it: written
+                // again while another app is in front, it must not be recorded twice.
+                item.setData_forType(&NSData::new(), &NSString::from_str(TYPE_TRANSIENT));
                 writing(item)
             })
             .collect();

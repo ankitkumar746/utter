@@ -24,8 +24,7 @@ use crate::supervisor::{FailCause, Job, JobError, NotReadyWhy};
 /// How long a dictation waits behind another app's job before giving up.
 pub const DICTATION_WAIT: Duration = Duration::from_secs(60);
 
-/// What the menu bar app asks.
-#[derive(Debug)]
+/// What the menu bar app asks. Its `Debug` shows the recording's size only.
 pub enum DictationMsg {
     /// A hold was confirmed: load the model now, so it is ready at release.
     Warm,
@@ -36,6 +35,17 @@ pub enum DictationMsg {
         /// The answer.
         reply: oneshot::Sender<Result<Dictated, DictationError>>,
     },
+}
+
+impl std::fmt::Debug for DictationMsg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DictationMsg::Warm => f.write_str("Warm"),
+            DictationMsg::Transcribe { audio, .. } => {
+                write!(f, "Transcribe([{} bytes])", audio.len())
+            }
+        }
+    }
 }
 
 /// A finished dictation.
@@ -263,5 +273,22 @@ pub fn reason_name(e: DictationError) -> &'static str {
         DictationError::Failed(_) => "failed",
         DictationError::Timeout => "timeout",
         DictationError::ShuttingDown => "shutting_down",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_output_never_shows_the_recording() {
+        let (reply, _answer) = oneshot::channel();
+        let msg = DictationMsg::Transcribe {
+            audio: Arc::from(&b"RIFFsecretaudio"[..]),
+            reply,
+        };
+        let shown = format!("{msg:?}");
+        assert!(!shown.contains("115"), "{shown}");
+        assert!(shown.contains("15 bytes"), "{shown}");
     }
 }

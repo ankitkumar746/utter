@@ -77,14 +77,19 @@ fn key_held() -> bool {
 /// Starts the watch. While `active` (a hold is on) it sends `Tick` every 50 ms, and
 /// `SessionLost` or `KeyNotHeld` when the hold was cut off (session first, so a lock that
 /// also let the key go discards rather than transcribes).
-pub fn watch(active: Arc<AtomicBool>, sink: impl Fn(Input) + Send + 'static) {
-    let _ = std::thread::Builder::new()
+/// Returns the thread, to `unpark` when a hold starts (so the idle 1 s sleep does not
+/// delay the first Tick).
+pub fn watch(
+    active: Arc<AtomicBool>,
+    sink: impl Fn(Input) + Send + 'static,
+) -> Option<std::thread::Thread> {
+    std::thread::Builder::new()
         .name("utter-watch".into())
         .spawn(move || {
             let mut last = (Instant::now(), SystemTime::now());
             loop {
                 let held = active.load(Ordering::SeqCst);
-                std::thread::sleep(if held { HELD_PERIOD } else { IDLE_PERIOD });
+                std::thread::park_timeout(if held { HELD_PERIOD } else { IDLE_PERIOD });
                 let now = (Instant::now(), SystemTime::now());
                 let mono = now.0 - last.0;
                 let wall = now.1.duration_since(last.1).unwrap_or_default();
@@ -101,5 +106,7 @@ pub fn watch(active: Arc<AtomicBool>, sink: impl Fn(Input) + Send + 'static) {
                 }
                 sink(Input::Tick);
             }
-        });
+        })
+        .ok()
+        .map(|h| h.thread().clone())
 }

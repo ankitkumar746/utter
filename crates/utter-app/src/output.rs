@@ -37,9 +37,21 @@ pub fn clean(text: &str) -> String {
         .collect()
 }
 
-/// One clipboard item: its types and their data.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One clipboard item: its types and their data. Its `Debug` shows types and sizes only.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Item(pub Vec<(String, Vec<u8>)>);
+
+impl std::fmt::Debug for Item {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(
+                self.0
+                    .iter()
+                    .map(|(t, d)| format!("{t} [{} bytes]", d.len())),
+            )
+            .finish()
+    }
+}
 
 /// A saved clipboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -481,5 +493,20 @@ mod tests {
         let mut out = Output::default();
         out.paste(&mut pb, &keys(), "hello");
         assert_eq!(out.pending, Some((pb.count, Snapshot::Concealed)));
+    }
+
+    #[test]
+    fn debug_output_never_shows_clipboard_data() {
+        let item = Item(vec![("public.utf8-plain-text".into(), b"secret".to_vec())]);
+        let snap = Snapshot::Items {
+            items: vec![item.clone()],
+            skipped: 0,
+        };
+        // Bytes print as numbers: "sec" is 115, 101, 99.
+        assert!(!format!("{item:?} {snap:?}").contains("115, 101, 99"));
+        let mut pb = Fake::holding(vec![item]);
+        let mut out = Output::default();
+        out.paste(&mut pb, &keys(), "hello");
+        assert!(!format!("{out:?}").contains("115, 101, 99"));
     }
 }

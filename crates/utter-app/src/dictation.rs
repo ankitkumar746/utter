@@ -14,7 +14,7 @@ use utter_core::config::Output as OutputKind;
 use utter_daemon::app_status::AppStatus;
 use utter_daemon::dictation::{Dictated, DictationError};
 
-use crate::output::{Output, Pasteboard, Pasted, Poster, RESTORE_DELAY, Reason, clean};
+use crate::output::{Output, Pasteboard, Pasted, Poster, RESTORE_DELAY, Reason, Restored, clean};
 use crate::ptt::{Action, Input, Ptt};
 
 /// How long the menu bar icon shows a failure (the reason stays in the menu until the
@@ -59,6 +59,8 @@ pub enum Failure {
     NotDelivered(Reason),
     /// Interrupted: locked, asleep, another user, or the key tap was lost.
     Interrupted,
+    /// Typed, but the clipboard was too large or slow to save, so it was not put back.
+    ClipboardNotRestored,
 }
 
 /// What the menu shows about dictation.
@@ -89,8 +91,8 @@ pub enum Event {
     Transcribed(u64, Result<Dictated, DictationError>),
     /// The microphone could not open, or failed during a recording.
     MicFailed(MicError),
-    /// [`Env::restore_after`]'s time has come.
-    RestoreDue,
+    /// The time of [`Env::restore_after`]'s timer `n` has come.
+    RestoreDue(u64),
 }
 
 /// Everything the flow acts on.
@@ -116,8 +118,8 @@ pub trait Env {
     fn transcribe(&mut self, seq: u64, wav: Vec<u8>) -> bool;
     /// The clipboard and the key poster.
     fn output(&mut self) -> (&mut dyn Pasteboard, &dyn Poster);
-    /// Sends [`Event::RestoreDue`] after `delay`.
-    fn restore_after(&mut self, delay: Duration);
+    /// Sends [`Event::RestoreDue`]`(timer)` after `delay`.
+    fn restore_after(&mut self, delay: Duration, timer: u64);
 }
 
 /// This hold's microphone.
@@ -131,8 +133,7 @@ enum Hold {
     Recording { confirmed: bool, started: bool },
 }
 
-/// The flow's state.
-#[derive(Debug)]
+/// The flow's state. Its `Debug` shows no text.
 pub struct Flow {
     ptt: Ptt,
     hold: Hold,
@@ -152,6 +153,25 @@ pub struct Flow {
     /// Text that could not be typed, for "Copy last transcript" when history keeps
     /// nothing; dropped at the next confirmed dictation.
     unsent: Option<String>,
+    /// The restore timer that counts (older ones are ignored).
+    timer: u64,
+    /// Texts waiting for the pending restore before they are typed (so a restore never
+    /// lands right after another paste's ⌘V).
+    queued: std::collections::VecDeque<String>,
+}
+
+impl std::fmt::Debug for Flow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Flow")
+            .field("ptt", &self.ptt)
+            .field("hold", &self.hold)
+            .field("seq", &self.seq)
+            .field("waiting", &self.waiting)
+            .field("failed", &self.failed)
+            .field("unsent", &self.unsent.as_ref().map(|t| t.chars().count()))
+            .field("queued", &self.queued.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for Flow {
@@ -168,6 +188,8 @@ impl Default for Flow {
             failed_at: None,
             now: None,
             unsent: None,
+            timer: 0,
+            queued: std::collections::VecDeque::new(),
         }
     }
 }
@@ -222,6 +244,12 @@ impl Flow {
         self.status.as_ref().is_none_or(|s| s.dictation.on)
     }
 
+    fn stopping(&self) -> bool {
+        self.status
+            .as_ref()
+            .is_some_and(|s| s.phase == utter_daemon::app_status::DaemonPhase::Stopping)
+    }
+
     fn sounds(&self) -> bool {
         self.status.as_ref().is_none_or(|s| s.dictation.sounds)
     }
@@ -239,8 +267,12 @@ impl Flow {
     fn fail(&mut self, env: &mut dyn Env, failure: Failure) {
         self.failed = Some(failure);
         self.failed_at = self.now;
-        // Interrupted: the user is away (locked, asleep); the menu says why, silently.
-        if failure != Failure::Interrupted {
+        // Interrupted: the user is away (locked, asleep); ClipboardNotRestored: the
+        // dictation worked. The menu says why, silently.
+        if !matches!(
+            failure,
+            Failure::Interrupted | Failure::ClipboardNotRestored
+        ) {
             self.play(env, Sound::Fail);
         }
     }
@@ -250,7 +282,7 @@ impl Flow {
         self.now = Some(now);
         match event {
             Event::Key(input) => {
-                if !self.on() && self.hold == Hold::None {
+                if (!self.on() || self.stopping()) && self.hold == Hold::None {
                     return;
                 }
                 for action in self.ptt.on(input, now) {
@@ -258,9 +290,9 @@ impl Flow {
                 }
             }
             Event::Status(status) => {
-                let was_on = self.on();
+                let was_on = self.on() && !self.stopping();
                 self.status = Some(status);
-                if was_on && !self.on() {
+                if was_on && (!self.on() || self.stopping()) {
                     self.drop_hold(env);
                 }
                 self.maybe_start(env);
@@ -281,9 +313,17 @@ impl Flow {
                     }
                 }
             }
-            Event::RestoreDue => {
+            Event::RestoreDue(timer) => {
+                if timer != self.timer {
+                    return;
+                }
                 let (pb, _) = env.output();
-                self.output.restore(pb);
+                if self.output.restore(pb) == Some(Restored::NotSaved) {
+                    self.fail(env, Failure::ClipboardNotRestored);
+                }
+                if let Some(text) = self.queued.pop_front() {
+                    self.type_text(env, text);
+                }
             }
         }
     }
@@ -291,6 +331,7 @@ impl Flow {
     /// Before utter exits: put the user's clipboard back now.
     pub fn shutdown(&mut self, env: &mut dyn Env) {
         self.drop_hold(env);
+        self.queued.clear();
         self.drop_upto = self.seq;
         let (pb, _) = env.output();
         self.output.restore(pb);
@@ -330,7 +371,9 @@ impl Flow {
                         confirmed: true,
                         started: false,
                     };
-                    if !self.loaded() {
+                    // A dictation in flight already loads the model, and a Warm would
+                    // take the daemon's one queue slot from the next recording.
+                    if !self.loaded() && self.waiting == 0 {
                         env.warm();
                     }
                     self.maybe_start(env);
@@ -414,24 +457,41 @@ impl Flow {
         if text.is_empty() {
             return self.fail(env, Failure::Daemon(DictationError::Empty));
         }
-        if !env.session_ok() {
-            return self.fail(env, Failure::Interrupted);
-        }
         let kind = self
             .status
             .as_ref()
             .map_or(OutputKind::Type, |s| s.dictation.output);
-        let (pb, post) = env.output();
         match kind {
-            OutputKind::Clipboard => self.output.copy(pb, &text),
-            OutputKind::Type => match self.output.paste(pb, post, &text) {
-                Pasted::Typed => env.restore_after(RESTORE_DELAY),
-                Pasted::OnClipboard(_) => {}
-                Pasted::NotDelivered(reason) => {
-                    self.unsent = Some(text);
-                    self.fail(env, Failure::NotDelivered(reason));
-                }
-            },
+            OutputKind::Clipboard => {
+                let (pb, _) = env.output();
+                self.output.copy(pb, &text);
+            }
+            OutputKind::Type if self.output.restore_pending() => self.queued.push_back(text),
+            OutputKind::Type => self.type_text(env, text),
+        }
+    }
+
+    /// Types `text` now, unless the user is away or a password field has focus (read
+    /// just before ⌘V: focus may have moved while it was transcribed).
+    fn type_text(&mut self, env: &mut dyn Env, text: String) {
+        if !env.session_ok() {
+            return self.fail(env, Failure::Interrupted);
+        }
+        if env.secure_input() {
+            self.unsent = Some(text);
+            return self.fail(env, Failure::SecureInput);
+        }
+        let (pb, post) = env.output();
+        match self.output.paste(pb, post, &text) {
+            Pasted::Typed => {
+                self.timer += 1;
+                env.restore_after(RESTORE_DELAY, self.timer);
+            }
+            Pasted::OnClipboard(_) => {}
+            Pasted::NotDelivered(reason) => {
+                self.unsent = Some(text);
+                self.fail(env, Failure::NotDelivered(reason));
+            }
         }
     }
 }
