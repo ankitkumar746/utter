@@ -137,9 +137,10 @@ that print data take `--json`.
 
 ```sh
 utter start                # start utter now (does not change start at login)
-utter stop                 # stop it now; it starts again at login if login start is on
+utter stop                 # stop it now (a job in progress gets up to 15 s); it starts again at login if login start is on
+utter stop --force         # stop it at once, dropping a dictation or job in progress
 utter enable               # start utter at every login from now on, and now
-utter disable              # stop utter and stop it starting at login
+utter disable              # stop it starting at login (a running utter keeps running)
 utter restart              # a new utter process: how a newly installed utter is put to use
 utter cancel               # stop the transcription running now, and unload the model
 utter status               # running or not, start at login, then state, model, memory, speed

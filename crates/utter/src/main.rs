@@ -58,11 +58,16 @@ enum Cmd {
     },
     /// Starts utter now (start at login stays as it is).
     Start,
-    /// Stops utter now; it starts again at login if login start is on.
-    Stop,
+    /// Stops utter now (a job in progress gets up to 15 s); it starts again at login if
+    /// login start is on.
+    Stop {
+        /// Stop at once, dropping a dictation or job in progress.
+        #[arg(long)]
+        force: bool,
+    },
     /// Makes utter start at login from now on, and starts it now.
     Enable,
-    /// Stops utter and stops it starting at login.
+    /// Stops utter starting at login (a running utter keeps running).
     Disable,
     /// Restarts utter (puts a newly installed utter to use).
     Restart,
@@ -281,7 +286,8 @@ fn main() -> ExitCode {
             run(|home, io| log_cmd::log(home, tail, follow, json, io, &|| false))
         }
         Some(Cmd::Start) => with_service(|svc, io| svc.start(io)),
-        Some(Cmd::Stop) => with_service(|svc, io| svc.stop(io)),
+        Some(Cmd::Stop { force: false }) => with_service(|svc, io| svc.stop(io)),
+        Some(Cmd::Stop { force: true }) => with_service(|svc, io| svc.stop_force(io)),
         Some(Cmd::Enable) => with_service(|svc, io| svc.enable(io)),
         Some(Cmd::Disable) => with_service(|svc, io| svc.disable(io)),
         Some(Cmd::Restart) => with_service(|svc, io| svc.restart(io)),
@@ -928,6 +934,21 @@ fn notifications_on(config_file: &std::path::Path) -> bool {
 
 #[cfg(test)]
 mod launchd_tests {
+    #[test]
+    fn stop_takes_force() {
+        use clap::Parser;
+        let cli = super::Cli::try_parse_from(["utter", "stop", "--force"]).expect("parse");
+        assert!(matches!(
+            cli.command,
+            Some(super::Cmd::Stop { force: true })
+        ));
+        let cli = super::Cli::try_parse_from(["utter", "stop"]).expect("parse");
+        assert!(matches!(
+            cli.command,
+            Some(super::Cmd::Stop { force: false })
+        ));
+    }
+
     #[test]
     fn enable_and_disable_are_commands() {
         use clap::Parser;
