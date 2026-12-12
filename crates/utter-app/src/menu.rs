@@ -158,11 +158,18 @@ fn fix(d: &Dictation) -> Option<(&'static str, Pane)> {
         return None;
     }
     if d.phase.is_none() && !d.keys {
-        Some(("Allow Input Monitoring…", Pane::InputMonitoring))
+        // macOS hands these two to a running app only after it restarts.
+        Some((
+            "Allow Input Monitoring, then restart utter…",
+            Pane::InputMonitoring,
+        ))
     } else if !d.microphone {
         Some(("Allow the microphone…", Pane::Microphone))
     } else if !d.post {
-        Some(("Allow typing (Accessibility)…", Pane::Accessibility))
+        Some((
+            "Allow typing (Accessibility), then restart utter…",
+            Pane::Accessibility,
+        ))
     } else {
         None
     }
@@ -379,7 +386,10 @@ mod tests {
                 keys: false,
                 ..Dictation::default()
             }),
-            Some(("Allow Input Monitoring…", Pane::InputMonitoring))
+            Some((
+                "Allow Input Monitoring, then restart utter…",
+                Pane::InputMonitoring
+            ))
         );
         assert_eq!(
             with(Dictation {
@@ -393,7 +403,10 @@ mod tests {
                 post: false,
                 ..Dictation::default()
             }),
-            Some(("Allow typing (Accessibility)…", Pane::Accessibility))
+            Some((
+                "Allow typing (Accessibility), then restart utter…",
+                Pane::Accessibility
+            ))
         );
         assert_eq!(
             with(Dictation {
@@ -403,7 +416,10 @@ mod tests {
                 post: false,
                 ..Dictation::default()
             }),
-            Some(("Allow Input Monitoring…", Pane::InputMonitoring)),
+            Some((
+                "Allow Input Monitoring, then restart utter…",
+                Pane::InputMonitoring
+            )),
             "the one that stops everything first"
         );
         assert_eq!(

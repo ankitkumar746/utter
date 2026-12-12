@@ -113,6 +113,9 @@ The first time, macOS asks for three permissions:
 | Microphone | to record while you hold the key | no dictation |
 | Accessibility | to press ⌘V | the text is left on the clipboard for you to paste |
 
+After allowing Input Monitoring or Accessibility, run `utter restart`: macOS tells a
+running app about these two only when it starts again.
+
 Settings: `dictation` (on), `sounds` (on), `dictation_output` (`type`, or `clipboard` to
 only copy the text). Dictation needs the menu bar icon: without it (`--no-ui`, after a
 menu crash) it is off.
