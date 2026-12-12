@@ -110,6 +110,14 @@ Hold **Right Option** and speak; let go and utter types the text where your curs
 - Locking the screen, sleep or switching user during a hold throws that dictation away
   silently; nothing is typed afterwards.
 - If utter cannot type the text, it says `Not pasted: use Copy last transcript`.
+- A small capsule at the bottom of the screen (above the Dock, on the display with the
+  mouse pointer) shows what is happening: grey moving bars while the model loads, bars
+  that follow your voice while listening, pulsing dots while transcribing. When a
+  dictation gives no text, it shows why for 3 seconds with a red logo. It never takes
+  the keyboard or clicks, does not move while shown, and is gone (nothing running)
+  between dictations. With Reduce motion on (System Settings → Accessibility → Display)
+  it stands still and says `loading…` in words. It is left out of screenshots,
+  recordings and screen sharing unless `indicator_in_screen_capture` is on.
 
 Dictation needs three permissions (`utter setup` gets them; skipped ones are asked by
 macOS at first use, or switched on in System Settings):
@@ -127,7 +135,8 @@ After allowing Input Monitoring or Accessibility, run `utter restart`: macOS tel
 running app about these two only when it starts again.
 
 Settings: `dictation` (on), `sounds` (on), `dictation_output` (`type`; `clipboard` to
-only copy the text; `type_and_copy` to type it and leave it on the clipboard). Dictation needs the menu bar icon: without it (`--headless`, after a
+only copy the text; `type_and_copy` to type it and leave it on the clipboard),
+`dictation_indicator` (on: the capsule), `indicator_in_screen_capture` (off). Dictation needs the menu bar icon: without it (`--headless`, after a
 menu crash) it is off.
 
 ## Using utter
@@ -196,6 +205,8 @@ transcriptions and `utter status` says what is wrong.
 | `dictation` | true | Push-to-talk dictation with Right Option |
 | `sounds` | true | Sounds when dictation starts, stops and fails |
 | `dictation_output` | type | `type` types the text (your clipboard is put back); `clipboard` only copies it; `type_and_copy` types it and leaves it on the clipboard as a normal copy (replacing what was there; it can sync to your other devices) |
+| `dictation_indicator` | true | The capsule at the bottom of the screen while you dictate |
+| `indicator_in_screen_capture` | false | Let screenshots, recordings and screen sharing show the capsule |
 | `notifications` | true | A macOS notification when utter has a problem |
 | `log_level` | info | Lowest level written to the log |
 | `log_max_files`, `log_max_size_mb` | 5, 5 | Log files kept, and the size of each |
