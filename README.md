@@ -113,6 +113,9 @@ The first time, macOS asks for three permissions:
 | Microphone | to record while you hold the key | no dictation |
 | Accessibility | to press ⌘V | the text is left on the clipboard for you to paste |
 
+Accessibility lets an app press keys and click for you: it is full control of the user
+interface. utter uses it only to press ⌘V once per dictation.
+
 After allowing Input Monitoring or Accessibility, run `utter restart`: macOS tells a
 running app about these two only when it starts again.
 
@@ -221,12 +224,25 @@ The log has no audio and no text from recordings.
 ### When something is wrong
 
 ```sh
-utter doctor            # checks folders, settings, the model file's checksum, the service and memory
+utter doctor            # checks folders, settings, the model file's checksum, the service, dictation's permissions and memory
 utter doctor --fix      # also removes leftover temporary token files
 utter doctor --engine   # also loads the model here and transcribes a built-in clip
 ```
 
-Each problem comes with the command that fixes it. `--engine` shows the speech engine's
+Each problem comes with the command that fixes it. Dictation in particular:
+
+- **Right Option does nothing:** Input Monitoring is off, or was switched on after utter
+  started. Switch utter on under System Settings > Privacy & Security > Input
+  Monitoring, then `utter restart`.
+- **The text only lands on the clipboard:** the same for Accessibility (also under
+  Privacy & Security, not the Accessibility item in the sidebar), then `utter restart`.
+- **"Not dictating into a password field" everywhere:** another app has turned on
+  secure keyboard input, for example Terminal's Secure Keyboard Entry (Terminal menu);
+  turn it off there.
+- `utter status` shows `dictation  on — Microphone ✓ · Input Monitoring ✓ ·
+  Accessibility ✓` when all three are allowed.
+
+`--engine` shows the speech engine's
 own messages; it refuses while utter has its model loaded (two at once may not fit in 8
 GB): `utter cancel` unloads it first.
 
