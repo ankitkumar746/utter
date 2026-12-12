@@ -120,6 +120,8 @@ mod tests {
             phase,
             has_last,
             loaded: false,
+            warming: false,
+            sandbox_on: true,
             dictation: Default::default(),
         })
     }

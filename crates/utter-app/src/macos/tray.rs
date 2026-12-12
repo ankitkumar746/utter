@@ -75,6 +75,8 @@ pub fn build(first: &AppStatus, handle: ControlHandle, history: PathBuf) -> Resu
                     phase: DaemonPhase::Stopping,
                     has_last: false,
                     loaded: false,
+                    warming: false,
+                    sandbox_on: true,
                     dictation: Default::default(),
                 });
             });

@@ -192,7 +192,7 @@ pub struct AppLink {
     /// on its socket; then the daemon's state on every change, ending with `Stopping`.
     /// A daemon that does not get that far drops the sender without sending.
     pub status: watch::Receiver<Option<AppStatus>>,
-    /// Dictations for the daemon (answered one at a time; at most two wait).
+    /// Dictations for the daemon (answered one at a time; one more may wait).
     pub dictation: mpsc::Sender<crate::dictation::DictationMsg>,
 }
 
@@ -249,7 +249,7 @@ pub fn control_with_app() -> (ControlHandle, Control, AppLink) {
     let (handle, mut control) = control();
     let (tx, status) = watch::channel(None);
     control.status = Some(tx);
-    let (dictation, requests) = mpsc::channel(2);
+    let (dictation, requests) = mpsc::channel(1);
     control.dictation = Some(requests);
     (handle, control, AppLink { status, dictation })
 }
@@ -527,6 +527,8 @@ async fn feed_status(
             phase,
             has_last,
             loaded: snap.loaded,
+            warming: snap.warming,
+            sandbox_on: snap.sandbox_on,
             dictation: app.settings.load().dictation,
         };
         status.send_if_modified(|now| {

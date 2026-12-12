@@ -1586,3 +1586,62 @@ async fn the_app_follows_the_dictation_settings() {
     d.handle.shutdown();
     d.task.await.expect("join").expect("clean exit");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dictation_just_before_quit_is_still_kept() {
+    let h = new_home(GOOD, true);
+    let (d, link) = launch_with_app(options(&h.home)).await;
+    app_ready(&link).await;
+    dictate(&link, &[0; 16_000]).await.expect("dictated");
+    d.handle.shutdown();
+    d.task.await.expect("join").expect("clean exit");
+    assert_eq!(
+        kept_entries(&h.home).len(),
+        1,
+        "queued save flushed before exit"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dictation_whose_worker_crashes_fails() {
+    let h = new_home(GOOD, true);
+    let (d, link) = launch_with_app(options(&h.home)).await;
+    app_ready(&link).await;
+    let mut crash = vec![0i16; 1600];
+    crash[0] = 0x7FAE;
+    crash[1] = 1;
+    let result = dictate(&link, &crash).await;
+    assert!(
+        matches!(
+            result,
+            Err(utter_daemon::dictation::DictationError::Failed(_))
+        ),
+        "{result:?}"
+    );
+    d.handle.shutdown();
+    d.task.await.expect("join").expect("clean exit");
+    assert_eq!(log_count(&h.home, r#""event":"dictation_failed""#), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_app_sees_warming_and_the_sandbox() {
+    let h = new_home(GOOD, true);
+    let (d, link) = launch_with_app(options(&h.home)).await;
+    app_ready(&link).await;
+    let s = link.status.borrow().clone().expect("status");
+    assert!(!s.warming);
+    assert!(!s.sandbox_on, "the tests run the worker without a sandbox");
+    d.handle.shutdown();
+    d.task.await.expect("join").expect("clean exit");
+}
+
+#[test]
+fn only_one_dictation_waits_behind_the_running_one() {
+    let (_h, _c, link) = utter_daemon::daemon::control_with_app();
+    let warm = || utter_daemon::dictation::DictationMsg::Warm;
+    assert!(link.dictation.try_send(warm()).is_ok());
+    assert!(
+        link.dictation.try_send(warm()).is_err(),
+        "the queue holds one"
+    );
+}

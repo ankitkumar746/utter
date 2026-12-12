@@ -45,6 +45,10 @@ pub struct AppStatus {
     pub has_last: bool,
     /// Whether the model is in memory (the start sound waits for it).
     pub loaded: bool,
+    /// The model is being loaded ahead of a dictation.
+    pub warming: bool,
+    /// The worker runs in its sandbox (the menu warns when it does not).
+    pub sandbox_on: bool,
     /// The dictation settings, as applied.
     pub dictation: DictationSettings,
 }
