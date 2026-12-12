@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use handy_recorder::{CollectingSink, ErrorKind, Recorder, RecorderConfig};
+use handy_recorder::{AudioChunk, CollectingSink, ErrorKind, Recorder, RecorderConfig, Sink};
 
 use crate::dictation::MicError;
+use crate::indicator::{self, Level};
 
 /// The longest the main thread waits for the samples at the end of a hold.
 const STOP_WAIT: Duration = Duration::from_secs(2);
@@ -27,6 +28,7 @@ pub type OnFail = Arc<dyn Fn(u64, MicError) + Send + Sync>;
 pub struct Mic {
     cmds: mpsc::Sender<Cmd>,
     hold: Arc<AtomicU64>,
+    level: Level,
 }
 
 impl std::fmt::Debug for Mic {
@@ -51,16 +53,41 @@ fn to_i16(samples: &[f32]) -> Vec<i16> {
         .collect()
 }
 
+/// Records like [`CollectingSink`] and publishes how loud each chunk is (one number;
+/// for the indicator). Nothing else leaves the recording.
+struct LevelSink {
+    inner: CollectingSink,
+    level: Level,
+}
+
+impl Sink for LevelSink {
+    fn process_chunk(&mut self, chunk: AudioChunk<'_>) {
+        let real = chunk
+            .valid_frames
+            .saturating_mul(usize::from(chunk.channels));
+        let samples = chunk.samples.get(..real).unwrap_or(chunk.samples);
+        self.level.set(indicator::level(samples));
+        self.inner.process_chunk(chunk);
+    }
+}
+
 impl Mic {
     /// Starts the thread; `on_fail` hears failures of the current hold only.
     pub fn start(on_fail: OnFail) -> Mic {
         let (cmds, rx) = mpsc::channel();
         let hold = Arc::new(AtomicU64::new(0));
         let thread_hold = hold.clone();
+        let level = Level::default();
+        let thread_level = level.clone();
         let _ = std::thread::Builder::new()
             .name("utter-mic".into())
-            .spawn(move || run(rx, thread_hold, on_fail));
-        Mic { cmds, hold }
+            .spawn(move || run(rx, thread_hold, on_fail, thread_level));
+        Mic { cmds, hold, level }
+    }
+
+    /// The voice level of the current recording, 0..1 (0 when not recording).
+    pub fn level(&self) -> Level {
+        self.level.clone()
     }
 
     /// Opens the device and starts recording (returns at once).
@@ -90,8 +117,8 @@ impl Mic {
     }
 }
 
-fn run(rx: mpsc::Receiver<Cmd>, hold: Arc<AtomicU64>, on_fail: OnFail) {
-    let mut open: Option<Recorder<CollectingSink>> = None;
+fn run(rx: mpsc::Receiver<Cmd>, hold: Arc<AtomicU64>, on_fail: OnFail, level: Level) {
+    let mut open: Option<Recorder<LevelSink>> = None;
     for cmd in rx {
         match cmd {
             Cmd::Open(id) => {
@@ -108,9 +135,12 @@ fn run(rx: mpsc::Receiver<Cmd>, hold: Arc<AtomicU64>, on_fail: OnFail) {
                         }
                     });
                 match opened.and_then(|r| {
-                    r.start(CollectingSink::new())
-                        .map(|()| r)
-                        .map_err(Into::into)
+                    r.start(LevelSink {
+                        inner: CollectingSink::new(),
+                        level: level.clone(),
+                    })
+                    .map(|()| r)
+                    .map_err(Into::into)
                 }) {
                     // Discarded while it opened: close it again at once.
                     Ok(r) if hold.load(Ordering::SeqCst) == id => open = Some(r),
@@ -126,7 +156,7 @@ fn run(rx: mpsc::Receiver<Cmd>, hold: Arc<AtomicU64>, on_fail: OnFail) {
                 let result = match open.take() {
                     Some(r) => r
                         .stop()
-                        .map(|s| to_i16(&s.sink.into_samples()))
+                        .map(|s| to_i16(&s.sink.inner.into_samples()))
                         .map_err(|e| mic_error(e.kind())),
                     None => Err(MicError::Lost),
                 };
@@ -134,6 +164,8 @@ fn run(rx: mpsc::Receiver<Cmd>, hold: Arc<AtomicU64>, on_fail: OnFail) {
             }
             Cmd::Discard => open = None,
         }
+        // After any old recorder is gone, so no old chunk sets it again.
+        level.set(0.0);
     }
 }
 
@@ -147,6 +179,34 @@ mod tests {
             to_i16(&[0.0, 1.0, -1.0, 2.0, -2.0]),
             vec![0, 32767, -32767, 32767, -32767]
         );
+    }
+
+    #[test]
+    fn the_level_sink_keeps_every_sample_and_publishes_only_a_level() {
+        let level = Level::default();
+        let mut sink = LevelSink {
+            inner: CollectingSink::new(),
+            level: level.clone(),
+        };
+        let loud = [0.5f32; 480];
+        sink.process_chunk(AudioChunk {
+            samples: &loud,
+            sample_rate: 16_000,
+            channels: 1,
+            valid_frames: 480,
+        });
+        assert!(level.get() > 0.9, "{}", level.get());
+        // The last chunk is padded with zeros: only real frames count.
+        let mut tail = [0.0f32; 480];
+        tail[..10].fill(0.031_623);
+        sink.process_chunk(AudioChunk {
+            samples: &tail,
+            sample_rate: 16_000,
+            channels: 1,
+            valid_frames: 10,
+        });
+        assert!((level.get() - 0.5).abs() < 0.02, "{}", level.get());
+        assert_eq!(sink.inner.into_samples().len(), 490);
     }
 
     #[test]
