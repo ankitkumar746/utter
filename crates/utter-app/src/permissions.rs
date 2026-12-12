@@ -141,4 +141,13 @@ mod tests {
         assert_eq!(json["input_monitoring"], "denied");
         assert_eq!(json["post_events"], "not_asked");
     }
+
+    #[test]
+    fn an_oversized_file_is_unknown() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut json = serde_json::to_vec(&sample()).expect("json");
+        json.extend(std::iter::repeat_n(b' ', MAX_BYTES as usize));
+        std::fs::write(path(dir.path()), json).expect("big");
+        assert_eq!(read(dir.path(), 42, "b1"), Permissions::unknown(42, "b1"));
+    }
 }
