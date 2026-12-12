@@ -145,14 +145,19 @@ fn permission_findings(
     let Some(p) = p else {
         f.note(
             "permissions",
-            "unknown: the running utter's menu bar app has not reported them".into(),
+            "unknown: utter is not running, or its menu bar app has not reported them".into(),
             None,
         );
         return;
     };
     let fix = |pane: Pane, restart: bool| {
         let open = format!("open \"{}\"", pane.url());
-        if restart {
+        if pane == Pane::Accessibility {
+            // utter is listed there only after macOS asked, at its first typed dictation.
+            format!(
+                "dictate once so macOS asks (or {open} and add utter with +), switch utter on, then `utter restart`"
+            )
+        } else if restart {
             format!("{open}, switch utter on, then `utter restart`")
         } else {
             format!("{open} and switch utter on")
@@ -1774,6 +1779,11 @@ mod tests {
             }
             let typing = f.iter().find(|x| x.check == "typing").expect("typing");
             assert!(typing.detail.contains("full control"), "L8: {typing:?}");
+            let fix = typing.fix.as_deref().expect("fix");
+            assert!(
+                fix.contains("dictate once"),
+                "not listed before macOS asks: {fix}"
+            );
         }
 
         #[test]

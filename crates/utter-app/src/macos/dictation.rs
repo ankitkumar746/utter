@@ -138,9 +138,9 @@ fn handle(event: Event) {
         {
             w.unpark();
         }
-        if was_active && !active {
-            r.refresh_permissions();
-        }
+        // Every event: the first microphone prompt is often answered after the hold
+        // ended (three cheap reads; the file is rewritten only on a change).
+        r.refresh_permissions();
         Some(!was_recent && r.flow.recent_failure(now))
     });
     super::tray::refresh();

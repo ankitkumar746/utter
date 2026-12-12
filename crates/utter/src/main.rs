@@ -636,6 +636,8 @@ fn run_setup(yes: bool) -> ExitCode {
             open: if at_screen { Some(&mut open) } else { None },
             read: &read,
             restart: &mut restart,
+            dictation: utter_core::config::load_config(&home.config_file())
+                .map_or(true, |c| c.dictation),
         };
         setup_cmd::setup(&mut ctx, yes, &mac, start, Some(&mut guide))
     });
