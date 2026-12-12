@@ -141,6 +141,9 @@ pub struct Flow {
     /// Sent and not answered.
     waiting: u32,
     failed: Option<Failure>,
+    /// Text that could not be typed, for "Copy last transcript" when history keeps
+    /// nothing; dropped at the next confirmed dictation.
+    unsent: Option<String>,
 }
 
 impl Default for Flow {
@@ -154,6 +157,7 @@ impl Default for Flow {
             drop_upto: 0,
             waiting: 0,
             failed: None,
+            unsent: None,
         }
     }
 }
@@ -186,6 +190,11 @@ impl Flow {
         }
     }
 
+    /// Text that could not be typed (until the next dictation).
+    pub fn unsent(&self) -> Option<&str> {
+        self.unsent.as_deref()
+    }
+
     /// Whether a hold is in progress (the key watch runs fast only then).
     pub fn key_active(&self) -> bool {
         self.ptt.active()
@@ -211,7 +220,10 @@ impl Flow {
 
     fn fail(&mut self, env: &mut dyn Env, failure: Failure) {
         self.failed = Some(failure);
-        self.play(env, Sound::Fail);
+        // Interrupted: the user is away (locked, asleep); the menu says why, silently.
+        if failure != Failure::Interrupted {
+            self.play(env, Sound::Fail);
+        }
     }
 
     /// Handles one event.
@@ -293,6 +305,7 @@ impl Flow {
             Action::Confirm => match self.hold {
                 Hold::Refused(f) => self.fail(env, f),
                 Hold::Recording { .. } => {
+                    self.unsent = None;
                     self.hold = Hold::Recording {
                         confirmed: true,
                         started: false,
@@ -394,7 +407,10 @@ impl Flow {
             OutputKind::Type => match self.output.paste(pb, post, &text) {
                 Pasted::Typed => env.restore_after(RESTORE_DELAY),
                 Pasted::OnClipboard(_) => {}
-                Pasted::NotDelivered(reason) => self.fail(env, Failure::NotDelivered(reason)),
+                Pasted::NotDelivered(reason) => {
+                    self.unsent = Some(text);
+                    self.fail(env, Failure::NotDelivered(reason));
+                }
             },
         }
     }

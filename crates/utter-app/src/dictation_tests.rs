@@ -28,6 +28,7 @@ struct Fake {
     session: bool,
     queue_full: bool,
     may_post: bool,
+    post_fails: bool,
     clip: String,
     count: Cell<i64>,
 }
@@ -42,6 +43,7 @@ impl Default for Fake {
             session: true,
             queue_full: false,
             may_post: true,
+            post_fails: false,
             clip: "user's".into(),
             count: Cell::new(1),
         }
@@ -137,7 +139,11 @@ impl Env for Fake {
     }
     fn output(&mut self) -> (&mut dyn Pasteboard, &dyn Poster) {
         // A fake that is both: hand out the poster as a copy of its one flag.
-        let post: &dyn Poster = if self.may_post { &Allowed } else { &NotAllowed };
+        let post: &dyn Poster = match (self.may_post, self.post_fails) {
+            (false, _) => &NotAllowed,
+            (true, false) => &Allowed,
+            (true, true) => &Fails,
+        };
         (self, post)
     }
     fn restore_after(&mut self, _delay: Duration) {
@@ -152,6 +158,15 @@ impl Poster for Allowed {
     }
     fn command_v(&self) -> bool {
         true
+    }
+}
+struct Fails;
+impl Poster for Fails {
+    fn may_post(&self) -> bool {
+        true
+    }
+    fn command_v(&self) -> bool {
+        false
     }
 }
 struct NotAllowed;
@@ -323,13 +338,18 @@ fn the_microphone_lost_mid_hold_drops_the_dictation_and_the_next_works() {
 }
 
 #[test]
-fn locking_while_held_drops_it_with_a_fail_sound() {
+fn locking_while_held_drops_it_silently_and_says_why() {
     let mut t = T::new(true);
     t.key(Input::TriggerDown);
     t.wait(TAP);
     t.key(Input::SessionLost);
     assert!(t.env.has(&Call::MicDiscard));
     assert_eq!(t.flow.phase(), Phase::Failed(Failure::Interrupted));
+    assert_eq!(
+        t.env.sounds(),
+        vec![Sound::Start],
+        "no fail sound: the user is away"
+    );
     t.key(Input::TriggerUp);
     assert!(!t.env.calls.iter().any(|c| matches!(c, Call::Send(..))));
 }
@@ -358,6 +378,10 @@ fn a_locked_screen_at_typing_time_types_nothing() {
     t.answer(1, "hello");
     assert!(t.env.pasted().is_empty());
     assert_eq!(t.flow.phase(), Phase::Failed(Failure::Interrupted));
+    assert!(
+        !t.env.sounds().contains(&Sound::Fail),
+        "silent: the user is away"
+    );
 }
 
 #[test]
@@ -512,4 +536,33 @@ fn the_key_watch_is_fast_only_during_a_hold() {
     t.wait(TAP);
     t.key(Input::TriggerUp);
     assert!(!t.flow.key_active());
+}
+
+#[test]
+fn text_that_could_not_be_typed_is_kept_until_the_next_dictation() {
+    let mut t = T::new(true);
+    t.env.post_fails = true;
+    t.dictate();
+    t.answer(1, "hello there");
+    assert_eq!(
+        t.flow.phase(),
+        Phase::Failed(Failure::NotDelivered(Reason::PostFailed))
+    );
+    assert_eq!(t.flow.unsent(), Some("hello there"));
+    assert_eq!(t.env.clip, "user's", "the clipboard was put back");
+    t.env.post_fails = false;
+    t.dictate();
+    assert_eq!(
+        t.flow.unsent(),
+        None,
+        "dropped once the next dictation is confirmed"
+    );
+}
+
+#[test]
+fn typed_text_is_not_kept_in_memory() {
+    let mut t = T::new(true);
+    t.dictate();
+    t.answer(1, "hello");
+    assert_eq!(t.flow.unsent(), None);
 }

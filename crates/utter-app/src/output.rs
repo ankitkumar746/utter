@@ -11,7 +11,7 @@ use std::time::Duration;
 /// The largest clipboard utter saves and restores.
 pub const SNAPSHOT_CAP: usize = 10 * 1024 * 1024;
 /// Time for the app to read the clipboard after ⌘V before it is restored.
-pub const RESTORE_DELAY: Duration = Duration::from_millis(250);
+pub const RESTORE_DELAY: Duration = Duration::from_millis(500);
 /// The longest text typed (5 minutes of speech is about 6,000 characters).
 pub const MAX_CHARS: usize = 20_000;
 
