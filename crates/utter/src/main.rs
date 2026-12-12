@@ -974,3 +974,63 @@ mod tests {
         assert!(clips.short.text.split_whitespace().count() > 10);
     }
 }
+
+#[cfg(test)]
+mod docs_tests {
+    /// Every `utter …` command quoted in the user docs, split into words. Placeholders
+    /// (`<name>`, `…`) and commands chained with `;`, `|` or `&&` are cut at that point.
+    fn quoted_commands(text: &str) -> Vec<Vec<String>> {
+        let mut out = Vec::new();
+        for (i, span) in text.split('`').enumerate() {
+            // Odd pieces are inside backticks; code blocks are lines inside ``` pieces.
+            let lines: Vec<&str> = if i % 2 == 1 {
+                span.lines().collect()
+            } else {
+                continue;
+            };
+            for line in lines {
+                for part in line.split([';', '|']).flat_map(|p| p.split("&&")) {
+                    let words: Vec<String> = part.split_whitespace().map(str::to_owned).collect();
+                    if words.first().map(String::as_str) != Some("utter") {
+                        continue;
+                    }
+                    // Example output (`utter      ● running`), not a command.
+                    if words.get(1).is_some_and(|w| {
+                        !w.starts_with(|c: char| c.is_ascii_lowercase() || c == '-')
+                    }) {
+                        continue;
+                    }
+                    let words: Vec<String> = words
+                        .into_iter()
+                        .take_while(|w| !w.contains(['<', '…', '#', '[']) && !w.starts_with('"'))
+                        .collect();
+                    out.push(words);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_command_in_the_docs_exists() {
+        use clap::Parser;
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let mut bad = Vec::new();
+        for doc in ["README.md", "docs/integration.md", "docs/development.md"] {
+            let text = std::fs::read_to_string(format!("{root}/{doc}")).expect(doc);
+            let commands = quoted_commands(&text);
+            assert!(!commands.is_empty(), "{doc}");
+            for words in commands {
+                if let Err(e) = super::Cli::try_parse_from(&words) {
+                    // Only wrong words count: a command cut at a placeholder may lack
+                    // a value, and a bare group (`utter clients`) prints its help.
+                    use clap::error::ErrorKind::*;
+                    if matches!(e.kind(), InvalidSubcommand | UnknownArgument | InvalidValue) {
+                        bad.push(format!("{doc}: {} ({:?})", words.join(" "), e.kind()));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+}
