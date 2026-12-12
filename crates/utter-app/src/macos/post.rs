@@ -1,12 +1,13 @@
 //! Pressing ⌘V for utter, from a private event source (so the user's own modifier keys
-//! do not mix in), and the Accessibility permission it needs.
+//! do not mix in), and the Accessibility permission it needs. The V key is the one that
+//! types "v" with ⌘ in the current layout, else the QWERTY V position.
 
 use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 
 use crate::output::Poster;
 
-/// The V key's position (kVK_ANSI_V).
+/// The V key's QWERTY position (kVK_ANSI_V), when the layout cannot tell.
 const KEY_V: u16 = 9;
 
 /// Posts keys.
@@ -22,9 +23,10 @@ impl Poster for Keys {
         let Ok(source) = CGEventSource::new(CGEventSourceStateID::Private) else {
             return false;
         };
+        let key = super::keyboard_layout::command_v().unwrap_or(KEY_V);
         let (Ok(down), Ok(up)) = (
-            CGEvent::new_keyboard_event(source.clone(), KEY_V, true),
-            CGEvent::new_keyboard_event(source, KEY_V, false),
+            CGEvent::new_keyboard_event(source.clone(), key, true),
+            CGEvent::new_keyboard_event(source, key, false),
         ) else {
             return false;
         };
