@@ -51,6 +51,29 @@ pub enum WavError {
     },
 }
 
+/// A 16 kHz mono 16-bit WAV file of `samples` (utter's own recordings), the format
+/// [`parse_wav_range`] accepts.
+pub fn wav_bytes(samples: &[i16]) -> Vec<u8> {
+    let data_len = u32::try_from(samples.len() * 2).unwrap_or(u32::MAX - 36);
+    let mut out = Vec::with_capacity(44 + samples.len() * 2);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&16_000u32.to_le_bytes());
+    out.extend_from_slice(&32_000u32.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for s in samples {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
 /// Checks a WAV file and returns its samples.
 pub fn parse_wav(bytes: &[u8]) -> Result<Audio, WavError> {
     let info = parse_wav_range(bytes)?;
@@ -178,6 +201,23 @@ fn u32_at(b: &[u8], at: usize) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utters_own_wav_reads_back_exactly() {
+        let samples: Vec<i16> = (0..16_000).map(|i| (i % 300) as i16 - 150).collect();
+        let bytes = wav_bytes(&samples);
+        let info = parse_wav_range(&bytes).expect("valid");
+        assert_eq!(info.duration_ms, 1000);
+        let back: Vec<i16> = bytes[info.pcm]
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        assert_eq!(back, samples);
+        assert!(
+            parse_wav_range(&wav_bytes(&[])).is_err(),
+            "no samples is refused"
+        );
+    }
     use proptest::prelude::*;
 
     proptest! {
