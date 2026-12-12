@@ -430,7 +430,22 @@ mod tests {
                 r#"(allow file-read-metadata (literal (param "APP")))"#,
                 r#"(allow file-read* (literal "/"))"#,
                 r#"(allow file-read* (subpath "/System/Library"))"#,
-                r#"(allow sysctl-read)"#,
+                r#"(allow sysctl-read"#,
+                r#"(sysctl-name "hw.cpufamily")"#,
+                r#"(sysctl-name "hw.cpusubfamily")"#,
+                r#"(sysctl-name "hw.ephemeral_storage")"#,
+                r#"(sysctl-name "hw.memsize")"#,
+                r#"(sysctl-name "hw.ncpu")"#,
+                r#"(sysctl-name "hw.nperflevels")"#,
+                r#"(sysctl-name "hw.pagesize")"#,
+                r#"(sysctl-name "hw.pagesize_compat")"#,
+                r#"(sysctl-name "kern.bootargs")"#,
+                r#"(sysctl-name "kern.iossupportversion")"#,
+                r#"(sysctl-name "kern.osproductversion")"#,
+                r#"(sysctl-name "kern.osvariant_status")"#,
+                r#"(sysctl-name "machdep.cpu.brand_string")"#,
+                r#"(sysctl-name "security.mac.lockdown_mode_state")"#,
+                r#"(sysctl-name-prefix "hw.perflevel"))"#,
                 r#"(allow file-read* (subpath (param "MODELS")))"#,
                 r#"(allow iokit-open (iokit-user-client-class "AGXDeviceUserClient"))"#,
                 r#"(allow mach-lookup (xpc-service-name "com.apple.MTLCompilerService"))"#,
@@ -441,6 +456,17 @@ mod tests {
             "every allow is reviewed: no network, fork, other exec, other services or writes"
         );
         assert!(!PROFILE.contains("(import") && !PROFILE.contains("(allow default"));
+    }
+
+    #[test]
+    fn the_worker_cannot_read_identifying_system_values() {
+        for name in ["kern.hostname", "kern.uuid", "kern.boottime", "hw.serial"] {
+            assert!(!PROFILE.contains(name), "{name}");
+        }
+        assert!(
+            !PROFILE.contains("(allow sysctl-read)"),
+            "sysctl reads are named, not all allowed"
+        );
     }
 
     fn tree() -> (tempfile::TempDir, PathBuf) {

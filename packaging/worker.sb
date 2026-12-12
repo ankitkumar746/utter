@@ -23,8 +23,26 @@
 ;; [system-read] Framework resources and the GPU driver bundle; without it the engine
 ;; silently runs on the CPU. Read-only.
 (allow file-read* (subpath "/System/Library"))
-;; [sysctl] CPU count, memory size, page size (libSystem, ggml, Metal). Read-only.
-(allow sysctl-read)
+;; [sysctl] Only what libSystem, ggml and Metal read (found by denying all and
+;; collecting the denials, Stage B M4 T8): CPU, memory and page sizes, the core
+;; types (hw.perflevelN, any N), OS version. Not the host name, hardware UUID or
+;; boot time. Read-only.
+(allow sysctl-read
+    (sysctl-name "hw.cpufamily")
+    (sysctl-name "hw.cpusubfamily")
+    (sysctl-name "hw.ephemeral_storage")
+    (sysctl-name "hw.memsize")
+    (sysctl-name "hw.ncpu")
+    (sysctl-name "hw.nperflevels")
+    (sysctl-name "hw.pagesize")
+    (sysctl-name "hw.pagesize_compat")
+    (sysctl-name "kern.bootargs")
+    (sysctl-name "kern.iossupportversion")
+    (sysctl-name "kern.osproductversion")
+    (sysctl-name "kern.osvariant_status")
+    (sysctl-name "machdep.cpu.brand_string")
+    (sysctl-name "security.mac.lockdown_mode_state")
+    (sysctl-name-prefix "hw.perflevel"))
 ;; [models] The model and silence-detector files, read-only.
 (allow file-read* (subpath (param "MODELS")))
 ;; [gpu] The connection to the Apple GPU; CPU fallback without it.
