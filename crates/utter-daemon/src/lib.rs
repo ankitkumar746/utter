@@ -12,6 +12,7 @@ pub mod logger;
 pub mod memory;
 pub mod notify;
 pub mod pools;
+pub mod sandbox;
 pub mod selftest;
 pub mod server;
 pub mod speed;

@@ -2,7 +2,8 @@
 //! installs the `utter` binary alone, which contains no fake code.
 //!
 //! Behaviour is chosen by the test:
-//! - the model file name: `fail-load`, `crash-load`, `hang-load`, `slow-load-<ms>`;
+//! - the model file name: `fail-load`, `crash-load`, `hang-load`, `slow-load-<ms>`,
+//!   `cpu-backend` (reports the CPU; otherwise the GPU);
 //! - the audio: when the first sample is `0x7FAE`, the second picks a command
 //!   (1 exit, 2 hang, 3 sleep `arg * 10` ms, 4 bad audio, 5 print to stdout,
 //!   6 allocate and keep `arg` MB, 7 start a `sleep` helper process and answer its pid,
@@ -75,6 +76,13 @@ impl Engine for FakeEngine {
             languages: vec!["en".into()],
             supports_hints: true,
             supports_streaming: false,
+            backend: if name.contains("no-backend") {
+                None
+            } else if name.contains("cpu-backend") {
+                Some(utter_core::types::Backend::Cpu)
+            } else {
+                Some(utter_core::types::Backend::Gpu)
+            },
         })
     }
 

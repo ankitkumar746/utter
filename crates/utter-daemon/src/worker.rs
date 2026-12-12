@@ -202,6 +202,7 @@ mod tests {
                 languages: vec!["en".into()],
                 supports_hints: false,
                 supports_streaming: false,
+                backend: None,
             })
         }
         fn transcribe(

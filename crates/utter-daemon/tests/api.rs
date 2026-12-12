@@ -69,6 +69,7 @@ async fn start_with(model: Option<&str>, settings: ApiSettings) -> Env {
         events: None,
         spawn_lock: Some(lock.clone()),
         changed: None,
+        sandbox: None,
     }));
     let logger = Logger::start(
         LogWriter::open(&home.logs_dir(), 2, 5_000_000, LogLevel::Debug).expect("log"),
@@ -284,6 +285,31 @@ fn log_text(env: &Env) -> String {
 }
 
 // ---------- health ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_keys_stay_as_pinned_after_a_load() {
+    // The contract is pinned (v1): nothing new, such as the backend, appears in health.
+    let env = start("ok.gguf").await;
+    transcribe(&env, &plain_wav()).await;
+    let r = health(&env).await;
+    let keys = |v: &serde_json::Value| {
+        let mut k: Vec<String> = v.as_object().expect("object").keys().cloned().collect();
+        k.sort();
+        k
+    };
+    assert_eq!(
+        keys(&r.body),
+        [
+            "api", "build", "busy", "limits", "models", "state", "version"
+        ],
+        "{r:?}"
+    );
+    assert_eq!(
+        keys(&r.body["models"][0]),
+        ["hints", "id", "languages", "loaded"],
+        "{r:?}"
+    );
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn health_without_token() {
@@ -1223,6 +1249,27 @@ async fn warm_wrong_method_is_405() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_shows_a_model_on_the_cpu() {
+    let env = start("cpu-backend.gguf").await;
+    transcribe(&env, &plain_wav()).await;
+    let auth = format!("Authorization: Bearer {}\r\n", env.token);
+    let r = get(&env, "/v1/status", &auth).await;
+    assert_eq!(r.body["model"]["backend"], "cpu", "{r:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_shows_whether_the_worker_is_sandboxed() {
+    let env = start("ok.gguf").await;
+    let auth = format!("Authorization: Bearer {}\r\n", env.token);
+    let r = get(&env, "/v1/status", &auth).await;
+    assert_eq!(
+        r.body["sandbox"],
+        serde_json::json!({"on": false, "check": "not_run"}),
+        "no sandbox in these tests: {r:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn status_needs_a_token() {
     let env = start("ok.gguf").await;
     assert_error(&get(&env, "/v1/status", "").await, 401, "unauthorized");
@@ -1241,6 +1288,7 @@ async fn status_shows_memory_speed_and_model() {
     assert_eq!(b["build"], utter_core::BUILD_ID);
     assert_eq!(b["model"]["id"], "m-1", "{b}");
     assert_eq!(b["model"]["loaded"], true, "{b}");
+    assert_eq!(b["model"]["backend"], "gpu", "{b}");
     assert!(
         b["memory"]["daemon_mb"].as_u64().is_some_and(|m| m > 0),
         "{b}"

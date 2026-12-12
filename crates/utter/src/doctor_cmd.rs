@@ -49,6 +49,9 @@ pub struct Doctor<'a> {
     pub pressure: &'a str,
     /// Remove what can be removed safely (leftover temporary token files).
     pub fix: bool,
+    /// How the daemon would start the worker in its sandbox; `None` skips the live
+    /// check (tests without a real utter binary).
+    pub sandbox: Option<utter_daemon::sandbox::Setup>,
 }
 
 /// Runs every check. Progress (the checksum) goes to `progress`.
@@ -93,6 +96,7 @@ pub fn check(d: &Doctor<'_>, progress: &mut dyn Write) -> Vec<Finding> {
     token(home, d.fix && safe.is_ok(), &mut f);
     model(d, config.as_ref(), progress, &mut f);
     running(d, &mut f);
+    sandbox(d, config.as_ref(), safe.is_ok(), &mut f);
     service(d, &mut f);
     match d.pressure {
         "normal" => f.ok("memory", "macOS memory pressure is normal".into()),
@@ -392,6 +396,48 @@ fn model(
                 Some(format!("utter models download {id}")),
             );
         }
+    }
+}
+
+/// The worker sandbox: on (the setting), and working (the probe, run through the real
+/// profile).
+fn sandbox(
+    d: &Doctor<'_>,
+    config: Option<&utter_core::config::Config>,
+    home_safe: bool,
+    f: &mut Findings,
+) {
+    use utter_daemon::sandbox::CheckError;
+    if config.is_some_and(|c| !c.worker_sandbox) {
+        f.problem(
+            "sandbox",
+            "the worker sandbox is off: the speech worker can reach the network and your files"
+                .into(),
+            "utter config set worker_sandbox true",
+        );
+        return;
+    }
+    // The check writes a file in `models` and a socket in `state`: not in a home others
+    // may change (reported above).
+    let (Some(setup), true) = (&d.sandbox, home_safe) else {
+        return;
+    };
+    match utter_daemon::sandbox::self_check(setup, d.home.root(), None) {
+        Ok(()) => f.ok(
+            "sandbox",
+            "the speech worker's sandbox refuses the network, your files and other programs".into(),
+        ),
+        Err(e @ CheckError::Leak(_)) => f.problem(
+            "sandbox",
+            printable(&e.to_string()),
+            "update utter (and macOS); utter will not run the worker until this passes",
+        ),
+        Err(e @ CheckError::CouldNotRun(_)) => f.problem(
+            "sandbox",
+            printable(&e.to_string()),
+            "run utter doctor again; if this stays, `utter config set worker_sandbox false` \
+             keeps you working, without the sandbox's protection",
+        ),
     }
 }
 
@@ -803,6 +849,7 @@ mod tests {
             },
             pressure: "normal",
             fix: false,
+            sandbox: None,
         }
     }
 
@@ -850,6 +897,113 @@ mod tests {
         ] {
             assert_eq!(level(&f, check), Level::Ok, "{check}: {f:?}");
         }
+    }
+
+    #[test]
+    fn the_worker_sandbox_off_is_a_problem_with_its_fix() {
+        let (_d, home) = home();
+        let list = test_list();
+        set_up(&home, &list);
+        let with_model = std::fs::read_to_string(home.config_file()).expect("cfg");
+        std::fs::write(
+            home.config_file(),
+            format!("{with_model}worker_sandbox = false\n"),
+        )
+        .expect("cfg");
+        let f = check(&doctor_for(&home, &list), &mut std::io::sink());
+        let found = f.iter().find(|f| f.check == "sandbox").expect("sandbox");
+        assert_eq!(found.level, Level::Problem, "{found:?}");
+        assert!(found.detail.contains("network"), "{found:?}");
+        assert_eq!(
+            found.fix.as_deref(),
+            Some("utter config set worker_sandbox true")
+        );
+    }
+
+    /// A stand-in sandbox-exec that answers the probe with `answer`.
+    fn fake_sandbox(home: &UtterHome, answer: &str) -> utter_daemon::sandbox::Setup {
+        use std::os::unix::fs::PermissionsExt;
+        let state = home.state_dir();
+        std::fs::write(state.join("answer"), answer).expect("answer");
+        let fake = state.join("fake-sx");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\ncat > /dev/null\ncat '{}'\n",
+                state.join("answer").display()
+            ),
+        )
+        .expect("fake");
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        utter_daemon::sandbox::Setup {
+            exe: "/usr/bin/true".into(),
+            models: home.models_dir(),
+            cache_root: Some(state),
+            sandbox_exec: fake,
+        }
+    }
+
+    #[test]
+    fn a_leaking_sandbox_is_a_problem_naming_what_got_through() {
+        let (_d, home) = home();
+        let list = test_list();
+        set_up(&home, &list);
+        let mut d = doctor_for(&home, &list);
+        d.sandbox = Some(fake_sandbox(&home, "canary\trefused\ntcp\tallowed\n"));
+        let f = check(&d, &mut std::io::sink());
+        let found = f.iter().find(|f| f.check == "sandbox").expect("sandbox");
+        assert_eq!(found.level, Level::Problem, "{found:?}");
+        assert!(found.detail.contains("tcp"), "{found:?}");
+        assert!(
+            found.fix.as_deref().is_some_and(|f| f.contains("update")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_check_that_could_not_run_says_so_and_offers_the_off_switch_with_its_cost() {
+        let (_d, home) = home();
+        let list = test_list();
+        set_up(&home, &list);
+        let mut d = doctor_for(&home, &list);
+        d.sandbox = Some(fake_sandbox(&home, ""));
+        let f = check(&d, &mut std::io::sink());
+        let found = f.iter().find(|f| f.check == "sandbox").expect("sandbox");
+        assert_eq!(found.level, Level::Problem, "{found:?}");
+        assert!(
+            found.detail.contains("could not run: canary: no answer"),
+            "{found:?}"
+        );
+        let fix = found.fix.as_deref().expect("fix");
+        assert!(
+            fix.contains("worker_sandbox false") && fix.contains("protection"),
+            "{fix}"
+        );
+    }
+
+    #[test]
+    fn the_sandbox_check_is_skipped_in_an_unsafe_home() {
+        let (_d, home) = home();
+        let list = test_list();
+        set_up(&home, &list);
+        let mut d = doctor_for(&home, &list);
+        d.sandbox = Some(fake_sandbox(&home, utter_daemon::sandbox::EXPECTED));
+        std::fs::set_permissions(
+            home.root(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .expect("chmod");
+        let f = check(&d, &mut std::io::sink());
+        assert!(
+            f.iter().all(|f| f.check != "sandbox"),
+            "nothing is written in a home others may change: {f:?}"
+        );
+        let left: Vec<_> = std::fs::read_dir(home.models_dir())
+            .expect("models")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains("sandbox-check"))
+            .collect();
+        assert!(left.is_empty());
     }
 
     #[test]
@@ -1086,6 +1240,7 @@ mod tests {
                 languages: vec!["en".into()],
                 supports_hints: false,
                 supports_streaming: false,
+                backend: None,
             })
         }
         fn transcribe(

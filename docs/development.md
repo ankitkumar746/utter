@@ -55,6 +55,32 @@ Every test runs headless (tests use their own `UTTER_HOME`).
   loop, dictations sent to the daemon over an in-process channel, saved to history with
   `source = dictation` (the only entries history keeps).
 
+## The worker sandbox
+
+The worker runs as `/usr/bin/sandbox-exec -p <packaging/worker.sb> -D EXE=… -D EXE_DIR=…
+-D APP=… -D MODELS=… -D CACHE_ROOT=… <utter> worker` (`crates/utter-daemon/src/sandbox.rs`).
+The profile denies everything by default; each allow has its reason in the file, and
+`sandbox::tests` compares its allows with a fixed list, so a new rule needs a reviewed
+change to that test. Paths are passed resolved (`/var` → `/private/var`), and load paths
+must be inside the models folder. The binary embeds an Info.plist with the id
+`local.utter.worker` (`crates/utter/build.rs`), which names the worker's private Metal
+cache, since inside the sandbox it cannot read utter.app's own Info.plist.
+
+- `utter worker --sandbox-probe` (hidden) tries what the worker must never do and prints
+  `refused`/`allowed` per try; `sandbox::self_check` runs it through the real profile
+  (used by `utter doctor`, by the supervisor before the first sandboxed worker and after
+  the sandbox is turned back on, and by `tests/sandbox_probe.rs`). A try allowed that
+  must be refused is a leak (latched until the setting changes); anything else means the
+  check could not run and counts like a crash.
+- Not by the probe, checked once by hand (blueprints research 2026-12-11): event taps,
+  posting key events and opening input devices are refused.
+- To see what the sandbox refuses while debugging:
+  `log show --last 5m --predicate 'sender=="Sandbox"' --style compact | grep 'utter('`.
+  Refusals of `/System/Cryptexes`, `/etc`, the window server and `tccd` are normal.
+- A model on the CPU inside the sandbox, a `sandbox-exec` that cannot start, or crashes
+  before any sandboxed load are the `error` state (`ErrorReason::Sandbox`, `SandboxCpu`),
+  never a silent fallback.
+
 ## Real-model tests
 
 `just test-model` runs the real speech engine against the installed model, one test at a

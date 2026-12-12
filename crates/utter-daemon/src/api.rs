@@ -274,12 +274,20 @@ fn status(app: &App, req: &Request<Incoming>) -> Resp {
         .and_then(|m| m.first())
         .cloned()
         .unwrap_or(Value::Null);
+    let mut model = model;
+    if let (Some(info), true) = (&snap.info, model.is_object()) {
+        model["backend"] = json!(info.backend);
+    }
     let mut out = json!({
         "state": health["state"],
         "version": utter_core::VERSION,
         "build": utter_core::BUILD_ID,
         "model": model,
         "busy": health["busy"],
+        "sandbox": {
+            "on": snap.sandbox_on,
+            "check": snap.sandbox_check.as_str(),
+        },
         "memory": {
             "daemon_mb": daemon.map(|f| mb(f.now)),
             "daemon_peak_mb": daemon.map(|f| mb(f.peak)),

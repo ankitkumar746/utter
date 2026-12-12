@@ -25,6 +25,10 @@ pub enum ErrorReason {
     MemoryLimit,
     /// The model gave wrong or empty text for utter's built-in clips.
     SelfTestFailed,
+    /// The worker could not start inside its sandbox (`worker_sandbox`).
+    Sandbox,
+    /// Inside its sandbox the model would run on the CPU, not the GPU.
+    SandboxCpu,
 }
 
 impl ErrorReason {
@@ -48,6 +52,12 @@ impl ErrorReason {
                 "the speech worker went over its memory limit; utter will try again in a minute"
             }
             ErrorReason::SelfTestFailed => "the model failed its self-test; run `utter doctor`",
+            ErrorReason::Sandbox => {
+                "the speech worker could not start in its sandbox; run `utter doctor`"
+            }
+            ErrorReason::SandboxCpu => {
+                "inside its sandbox the model would run on the CPU, not the GPU; run `utter doctor`"
+            }
         }
     }
 }
@@ -86,4 +96,31 @@ pub struct HealthSnapshot {
     /// The model is being loaded ahead of requests (`POST /v1/warm` or a re-warm). The
     /// state stays `ready`; a job that arrives waits for it.
     pub warming: bool,
+    /// Whether the worker runs in its sandbox (the setting, when a sandbox exists).
+    pub sandbox_on: bool,
+    /// The sandbox self-check's result, while the sandbox is on.
+    pub sandbox_check: SandboxCheck,
+}
+
+/// The worker sandbox's self-check, run before the first sandboxed worker starts and
+/// again each time the sandbox is turned back on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxCheck {
+    /// Not run yet.
+    NotRun,
+    /// Every try was refused.
+    Passed,
+    /// The worker reached something it must not; no worker starts.
+    Leaked,
+}
+
+impl SandboxCheck {
+    /// The name in `/v1/status`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SandboxCheck::NotRun => "not_run",
+            SandboxCheck::Passed => "passed",
+            SandboxCheck::Leaked => "leaked",
+        }
+    }
 }

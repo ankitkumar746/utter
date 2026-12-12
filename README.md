@@ -146,6 +146,7 @@ transcriptions and `utter status` says what is wrong.
 | `log_max_files`, `log_max_size_mb` | 5, 5 | Log files kept, and the size of each |
 | `memory_target_mb`, `memory_limit_mb` | 450, 1536 | The speech worker's normal ceiling, and the limit above which it is ended |
 | `max_connections` | 3 | Connections that may wait to send their request at once |
+| `worker_sandbox` | true | Run the speech worker in its sandbox (see Privacy and security); keep it on |
 
 The model is chosen with `utter models use`, not `config set`.
 
@@ -208,6 +209,16 @@ and clicking one opens an empty Script Editor window: close it and run `utter st
   any (see `docs/development.md`).
   A crash report from macOS can hold file paths and a few raw values from memory, not
   recordings.
+- The speech worker, the part that decodes audio and runs the model, runs in a macOS
+  sandbox. It can read only the model files, write only its own GPU cache
+  (`<user cache>/local.utter.worker`), and is refused the network, your files (tokens,
+  kept recordings, settings), the microphone, the keyboard, the clipboard and starting
+  other programs. `utter doctor` checks this every time, and utter checks it before it
+  first starts the worker. If a macOS update ever breaks the sandbox, utter stops
+  transcribing and says so; `utter doctor` explains, and only when the check could not
+  run does it offer `utter config set worker_sandbox false`, at the cost of that
+  protection (`utter status` and `utter doctor` show it while it is off). After a worker
+  crash its cache folder is emptied, so nothing it wrote is reused.
 
 App authors: `docs/integration.md` has the details.
 

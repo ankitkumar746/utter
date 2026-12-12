@@ -41,6 +41,9 @@ pub struct Config {
     pub memory_limit_mb: u32,
     /// Connections that may wait to send their request at once (2 to 64).
     pub max_connections: u32,
+    /// Run the speech worker inside its sandbox (no network, no files but the model).
+    /// Off only to get going again when a macOS update breaks the sandbox.
+    pub worker_sandbox: bool,
 }
 
 impl Default for Config {
@@ -58,6 +61,7 @@ impl Default for Config {
             memory_target_mb: 450,
             memory_limit_mb: 1536,
             max_connections: 3,
+            worker_sandbox: true,
         }
     }
 }
@@ -163,6 +167,7 @@ const RULES: &[(&str, &str)] = &[
     ("memory_target_mb", "must be a whole number of MB"),
     ("memory_limit_mb", "must be greater than memory_target_mb"),
     ("max_connections", "must be 2 to 64"),
+    ("worker_sandbox", "must be true or false"),
 ];
 
 fn rule_of(key: &str) -> Option<(&'static str, &'static str)> {
@@ -251,6 +256,11 @@ pub const SETTINGS: &[Setting] = &[
         about: "show a notification when utter has a problem",
     },
     Setting {
+        key: "worker_sandbox",
+        kind: Kind::Bool,
+        about: "run the speech worker in its sandbox; keep this on",
+    },
+    Setting {
         key: "log_level",
         kind: Kind::Level,
         about: "error, warn, info or debug",
@@ -332,6 +342,7 @@ impl Config {
             "memory_target_mb" => self.memory_target_mb.to_string(),
             "memory_limit_mb" => self.memory_limit_mb.to_string(),
             "max_connections" => self.max_connections.to_string(),
+            "worker_sandbox" => self.worker_sandbox.to_string(),
             _ => return None,
         })
     }
@@ -731,6 +742,14 @@ mod tests {
         assert!(c.notifications);
         assert_eq!(c.memory_target_mb, 450);
         assert_eq!(c.memory_limit_mb, 1536);
+        assert!(
+            c.worker_sandbox,
+            "the worker sandbox is on unless turned off"
+        );
+        let off = parse_config("worker_sandbox = false\n").expect("parse");
+        assert!(!off.worker_sandbox);
+        assert_eq!(off.value_of("worker_sandbox").as_deref(), Some("false"));
+        assert!(parse_config("worker_sandbox = 1\n").is_err());
     }
 
     #[test]

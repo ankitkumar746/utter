@@ -138,6 +138,13 @@ pub enum LogEvent {
         /// The system's error kind, as a fixed name from code.
         kind: &'static str,
     },
+    /// The worker sandbox's self-check ran: `passed`, `leaked` or `could_not_run`.
+    SandboxChecked {
+        /// The result.
+        result: &'static str,
+        /// The first try that leaked (a fixed name from code), if any.
+        first: Option<&'static str>,
+    },
     /// Entries that were not utter's own dictations were deleted at start.
     HistoryCleared {
         /// How many entries were deleted.
@@ -201,6 +208,7 @@ impl LogEvent {
             LogEvent::JobStopRequested => "job_stop_requested",
             LogEvent::HistoryWriteFailed { .. } => "history_write_failed",
             LogEvent::HistoryCleared { .. } => "history_cleared",
+            LogEvent::SandboxChecked { .. } => "sandbox_checked",
             LogEvent::HistorySkipped { .. } => "history_skipped",
             LogEvent::ClientsLoaded { .. } => "clients_loaded",
             LogEvent::ConfigReloaded => "config_reloaded",
@@ -287,6 +295,10 @@ impl LogEvent {
             }
             LogEvent::HistorySkipped { id } => vec![("id", Value::Str(id.as_str()))],
             LogEvent::HistoryCleared { count } => vec![("count", Value::Num(*count as u64))],
+            LogEvent::SandboxChecked { result, first } => vec![
+                ("result", Value::Str(result)),
+                ("first", first.map_or(Value::Null, Value::Str)),
+            ],
             LogEvent::ClientsLoaded { count, skipped } => vec![
                 ("count", Value::Num(*count as u64)),
                 ("skipped", Value::Num(*skipped as u64)),
@@ -604,6 +616,10 @@ mod tests {
             LogEvent::ClientsUnreadable,
             LogEvent::JobStopRequested,
             LogEvent::HistoryCleared { count: 3 },
+            LogEvent::SandboxChecked {
+                result: "leaked",
+                first: Some("tcp"),
+            },
         ]
     }
 
@@ -637,6 +653,7 @@ mod tests {
             LogEvent::ConnectionRefused { .. } => 23,
             LogEvent::Suppressed { .. } => 24,
             LogEvent::HistoryCleared { .. } => 25,
+            LogEvent::SandboxChecked { .. } => 26,
         }
     }
 
@@ -645,7 +662,7 @@ mod tests {
         let mut seen: Vec<usize> = all_events().iter().map(kind).collect();
         seen.sort_unstable();
         seen.dedup();
-        assert_eq!(seen, (0..26).collect::<Vec<_>>());
+        assert_eq!(seen, (0..27).collect::<Vec<_>>());
     }
 
     #[test]

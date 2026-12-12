@@ -14,6 +14,7 @@ mod log_cmd;
 mod models_cmd;
 mod peer;
 mod running;
+mod sandbox_probe;
 mod service;
 mod setup_cmd;
 mod summary;
@@ -29,7 +30,11 @@ struct Cli {
 enum Cmd {
     /// Runs as the daemon's speech worker (started by the daemon, not by people).
     #[command(hide = true)]
-    Worker,
+    Worker {
+        /// Try what the sandbox must refuse, and report (`utter doctor`, tests).
+        #[arg(long, hide = true)]
+        sandbox_probe: bool,
+    },
     /// Runs the daemon in the foreground (the login service starts it this way).
     #[command(hide = true)]
     Daemon {
@@ -251,7 +256,13 @@ enum ModelsCmd {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Some(Cmd::Worker) => run_worker(),
+        Some(Cmd::Worker {
+            sandbox_probe: true,
+        }) => {
+            let (mut input, mut out) = (std::io::stdin(), std::io::stdout());
+            ExitCode::from(sandbox_probe::run(&mut input, &mut out).unwrap_or(1))
+        }
+        Some(Cmd::Worker { .. }) => run_worker(),
         Some(Cmd::Daemon { launchd, no_ui }) => run_daemon(launchd, no_ui),
         Some(Cmd::Models { cmd }) => run_models(cmd),
         Some(Cmd::Log { tail, follow, json }) => {
@@ -313,6 +324,9 @@ fn main() -> ExitCode {
                 service,
                 pressure: utter_daemon::memory::pressure().as_str(),
                 fix,
+                sandbox: std::env::current_exe()
+                    .ok()
+                    .map(|exe| utter_daemon::sandbox::Setup::new(exe, home.models_dir())),
             };
             let findings = doctor_cmd::check(&d, io.err);
             let checked = doctor_cmd::report(&findings, io, json);
@@ -723,6 +737,7 @@ fn run_daemon_here(launchd: bool, menu: bool) -> ExitCode {
             }
             !crashed
         };
+    let (sandbox_exe, sandbox_models) = (program.clone(), home.models_dir());
     let mut opts = DaemonOptions::new(
         home,
         WorkerSpawn {
@@ -731,6 +746,10 @@ fn run_daemon_here(launchd: bool, menu: bool) -> ExitCode {
         },
     );
     opts.selftest = Some(std::sync::Arc::new(self_test_clips()));
+    opts.sandbox = Some(utter_daemon::sandbox::Setup::new(
+        sandbox_exe,
+        sandbox_models,
+    ));
     let daemon = async move {
         let result = utter_daemon::daemon::run(opts, ctl).await;
         daemon_exit(result, launchd, &config_file).await
