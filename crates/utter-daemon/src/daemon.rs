@@ -828,6 +828,8 @@ impl Daemon {
                 on: c.dictation,
                 sounds: c.sounds,
                 output: c.dictation_output,
+                indicator: c.dictation_indicator,
+                capturable: c.indicator_in_screen_capture,
             },
             ..ApiSettings::default()
         }));

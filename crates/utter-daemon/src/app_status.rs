@@ -62,6 +62,10 @@ pub struct DictationSettings {
     pub sounds: bool,
     /// Typed or clipboard.
     pub output: utter_core::config::Output,
+    /// The floating capsule on.
+    pub indicator: bool,
+    /// Captures (recordings, sharing) may show the capsule.
+    pub capturable: bool,
 }
 
 impl Default for DictationSettings {
@@ -70,6 +74,8 @@ impl Default for DictationSettings {
             on: true,
             sounds: true,
             output: utter_core::config::Output::Type,
+            indicator: true,
+            capturable: false,
         }
     }
 }

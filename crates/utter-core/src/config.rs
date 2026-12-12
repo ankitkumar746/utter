@@ -50,6 +50,10 @@ pub struct Config {
     pub sounds: bool,
     /// Where a dictation goes: typed into the focused app, or only the clipboard.
     pub dictation_output: Output,
+    /// The floating capsule that shows dictation's state.
+    pub dictation_indicator: bool,
+    /// Screenshots, recordings and screen sharing may show the capsule.
+    pub indicator_in_screen_capture: bool,
 }
 
 impl Default for Config {
@@ -71,6 +75,8 @@ impl Default for Config {
             dictation: true,
             sounds: true,
             dictation_output: Output::Type,
+            dictation_indicator: true,
+            indicator_in_screen_capture: false,
         }
     }
 }
@@ -206,6 +212,8 @@ const RULES: &[(&str, &str)] = &[
         "dictation_output",
         "must be type, clipboard or type_and_copy",
     ),
+    ("dictation_indicator", "must be true or false"),
+    ("indicator_in_screen_capture", "must be true or false"),
 ];
 
 fn rule_of(key: &str) -> Option<(&'static str, &'static str)> {
@@ -304,6 +312,16 @@ pub const SETTINGS: &[Setting] = &[
         key: "dictation_output",
         kind: Kind::Output,
         about: "type: typed where you are; clipboard: only copied",
+    },
+    Setting {
+        key: "dictation_indicator",
+        kind: Kind::Bool,
+        about: "a small capsule shows when utter listens and transcribes",
+    },
+    Setting {
+        key: "indicator_in_screen_capture",
+        kind: Kind::Bool,
+        about: "let recordings and screen sharing show the capsule",
     },
     Setting {
         key: "sounds",
@@ -408,6 +426,8 @@ impl Config {
             "dictation" => self.dictation.to_string(),
             "sounds" => self.sounds.to_string(),
             "dictation_output" => self.dictation_output.as_str().to_owned(),
+            "dictation_indicator" => self.dictation_indicator.to_string(),
+            "indicator_in_screen_capture" => self.indicator_in_screen_capture.to_string(),
             _ => return None,
         })
     }
@@ -1030,6 +1050,28 @@ mod tests {
             assert_eq!(e.line, Some(2), "{bad}");
             assert_eq!(e.key.as_deref(), Some("model"), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_indicator_is_on_and_hidden_from_screen_capture_by_default() {
+        let c = Config::default();
+        assert!(c.dictation_indicator);
+        assert!(!c.indicator_in_screen_capture);
+        let set = parse_config("dictation_indicator = false\nindicator_in_screen_capture = true\n")
+            .expect("parse");
+        assert!(!set.dictation_indicator);
+        assert!(set.indicator_in_screen_capture);
+        assert_eq!(
+            set.value_of("dictation_indicator").as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            set.value_of("indicator_in_screen_capture").as_deref(),
+            Some("true")
+        );
+        assert!(setting("dictation_indicator").is_some());
+        assert!(setting("indicator_in_screen_capture").is_some());
+        assert!(parse_config("dictation_indicator = \"no\"\n").is_err());
     }
 
     #[test]

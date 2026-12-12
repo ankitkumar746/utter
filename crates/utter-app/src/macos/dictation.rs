@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use dispatch2::{DispatchQueue, DispatchTime};
 use tokio::sync::{mpsc, oneshot};
-use utter_daemon::app_status::AppStatus;
+use utter_daemon::app_status::{AppStatus, DictationSettings};
 use utter_daemon::dictation::{DictationError, DictationMsg};
 
 use super::keytap::{self, KeyTap, TapError};
@@ -19,6 +19,7 @@ use super::pasteboard::General;
 use super::post::Keys;
 use super::{session, sounds};
 use crate::dictation::{Env, Event, FAIL_ICON, Flow, MicError, Sound};
+use crate::indicator::{self, Show};
 use crate::menu::Dictation as MenuDictation;
 use crate::output::{Pasteboard, Poster};
 use crate::permissions::{self, Grant, Permissions};
@@ -94,6 +95,10 @@ struct Running {
     active: Arc<AtomicBool>,
     /// The watch thread, woken when a hold starts.
     watch: Option<std::thread::Thread>,
+    /// The dictation settings last applied.
+    settings: DictationSettings,
+    /// The failure whose message timer is set.
+    message_for: Option<Instant>,
 }
 
 thread_local! {
@@ -141,15 +146,43 @@ fn handle(event: Event) {
         // Every event: the first microphone prompt is often answered after the hold
         // ended (three cheap reads; the file is rewritten only on a change).
         r.refresh_permissions();
-        Some(!was_recent && r.flow.recent_failure(now))
+        // A new failure: its message ends after MESSAGE_FOR.
+        let failed_at = r.flow.failed_at();
+        let new_message = failed_at.is_some() && failed_at != r.message_for;
+        r.message_for = failed_at;
+        Some((!was_recent && r.flow.recent_failure(now), new_message))
     });
+    let (failed_now, new_message) = match failed_now {
+        Some((f, m)) => (Some(f), m),
+        None => (None, false),
+    };
     super::tray::refresh();
+    refresh_indicator();
+    if new_message && let Ok(when) = DispatchTime::try_from(indicator::MESSAGE_FOR) {
+        let _ = DispatchQueue::main().after(when, refresh_indicator);
+    }
     if failed_now == Some(true) {
         // Calm the icon down once the failure is no longer recent.
         if let Ok(when) = DispatchTime::try_from(FAIL_ICON) {
             let _ = DispatchQueue::main().after(when, super::tray::refresh);
         }
     }
+}
+
+/// Shows dictation's state in the floating capsule (main thread).
+fn refresh_indicator() {
+    let what = if TAP_STOPPED.load(Ordering::SeqCst) {
+        Show::Hidden
+    } else {
+        RUNNING.with(|r| match r.try_borrow().ok().as_deref() {
+            Some(Some(r)) if r.settings.indicator => indicator::show(
+                Some(r.flow.phase()),
+                r.flow.failed_within(Instant::now(), indicator::MESSAGE_FOR),
+            ),
+            _ => Show::Hidden,
+        })
+    };
+    super::indicator::set(what);
 }
 
 /// The menu's dictation side now (main thread). Before dictation starts, or when it
@@ -235,6 +268,12 @@ pub fn start(
         });
     })?;
     let mic = Mic::start(Arc::new(mic_failed));
+    // Built now, hidden, inside the menu's crash guard (a crash here turns the menu bar
+    // app off for the next start, rather than at every dictation).
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        super::indicator::install(mtm, mic.level());
+        super::indicator::set_capturable(first.dictation.capturable);
+    }
     let active = Arc::new(AtomicBool::new(false));
     let watch = session::watch(active.clone(), |input| send(Event::Key(input)));
     let mut running = Running {
@@ -251,6 +290,8 @@ pub fn start(
         watch,
         state_dir,
         granted: None,
+        settings: first.dictation,
+        message_for: None,
     };
     running.refresh_permissions();
     running.flow.handle(
@@ -265,6 +306,14 @@ pub fn start(
 
 /// The daemon's status changed (main thread).
 pub fn status(next: &AppStatus) {
+    RUNNING.with(|r| {
+        if let Ok(mut r) = r.try_borrow_mut()
+            && let Some(r) = r.as_mut()
+        {
+            r.settings = next.dictation;
+        }
+    });
+    super::indicator::set_capturable(next.dictation.capturable);
     handle(Event::Status(next.clone()));
 }
 
@@ -284,4 +333,5 @@ pub fn shutdown() {
             r.flow.shutdown(&mut r.env);
         }
     });
+    super::indicator::set(Show::Hidden);
 }

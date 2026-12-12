@@ -1574,7 +1574,7 @@ async fn the_app_sees_whether_the_model_is_loaded() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_app_follows_the_dictation_settings() {
     let h = new_home(
-        "model = \"ok\"\nkeep_recordings = 3\ndictation = false\nsounds = false\ndictation_output = \"clipboard\"\n",
+        "model = \"ok\"\nkeep_recordings = 3\ndictation = false\nsounds = false\ndictation_output = \"clipboard\"\ndictation_indicator = false\nindicator_in_screen_capture = true\n",
         true,
     );
     let (d, link) = launch_with_app(options(&h.home)).await;
@@ -1583,6 +1583,8 @@ async fn the_app_follows_the_dictation_settings() {
     assert!(!s.dictation.on);
     assert!(!s.dictation.sounds);
     assert_eq!(s.dictation.output, utter_core::config::Output::Clipboard);
+    assert!(!s.dictation.indicator);
+    assert!(s.dictation.capturable);
     d.handle.shutdown();
     d.task.await.expect("join").expect("clean exit");
 }
