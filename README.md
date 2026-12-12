@@ -54,10 +54,11 @@ token for the `utter` command itself, offers the default model's download (you a
 its licence there; a correct file already in `~/.utter/models` is used without
 downloading), makes it the active model, and starts utter as a login service. macOS then
 shows a one-time "Background Activity" notice for utter: that is the login service.
-After starting utter it explains dictation's three permissions, offers to open
-Input Monitoring in System Settings, and then to restart utter so it can use it
-(Microphone and Accessibility are asked by macOS the first time you dictate; it opens
-nothing with `--yes` or over SSH).
+Before starting utter it gets dictation's three permissions, one at a time: it has
+utter.app ask macOS (Input Monitoring, Microphone, Accessibility), you switch utter on in
+the window macOS shows, and setup checks it worked. The utter it then starts has them
+all, so dictation works right away, with no restart. Over SSH or with `--yes` it asks
+nothing and tells you to run `utter setup` at the Mac.
 `utter setup --yes` answers every step except the licence: setup asks for that at a
 terminal, and without one tells you to run `utter models download <model>`.
 

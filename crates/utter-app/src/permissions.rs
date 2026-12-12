@@ -80,6 +80,36 @@ pub fn read(state_dir: &Path, pid: u32, build: &str) -> Permissions {
         .unwrap_or_else(|| Permissions::unknown(pid, build))
 }
 
+/// The file a short-lived utter.app writes for `utter setup` (see [`write_check`]).
+pub const CHECK_FILE: &str = "permissions-check.json";
+
+#[derive(Serialize, Deserialize)]
+struct Check {
+    nonce: String,
+    grants: Permissions,
+}
+
+/// Writes what a fresh utter.app sees, tagged with setup's `nonce` (0600, atomic).
+pub fn write_check(state_dir: &Path, nonce: &str, p: &Permissions) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(&Check {
+        nonce: nonce.to_owned(),
+        grants: p.clone(),
+    })
+    .map_err(std::io::Error::other)?;
+    utter_core::statefile::write_atomic(&state_dir.join(CHECK_FILE), &bytes)
+}
+
+/// Setup's check result, only if it carries `nonce`; the file is removed once read.
+pub fn read_check(state_dir: &Path, nonce: &str) -> Option<Permissions> {
+    let path = state_dir.join(CHECK_FILE);
+    let check = utter_core::statefile::read_capped(&path, MAX_BYTES)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Check>(&bytes).ok())
+        .filter(|c| c.nonce == nonce)?;
+    let _ = std::fs::remove_file(&path);
+    Some(check.grants)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,5 +179,14 @@ mod tests {
         json.extend(std::iter::repeat_n(b' ', MAX_BYTES as usize));
         std::fs::write(path(dir.path()), json).expect("big");
         assert_eq!(read(dir.path(), 42, "b1"), Permissions::unknown(42, "b1"));
+    }
+
+    #[test]
+    fn a_setup_check_is_read_only_with_its_nonce() {
+        let dir = tempfile::tempdir().expect("dir");
+        write_check(dir.path(), "n1", &sample()).expect("write");
+        assert_eq!(read_check(dir.path(), "n2"), None, "another setup's");
+        assert_eq!(read_check(dir.path(), "n1"), Some(sample()));
+        assert_eq!(read_check(dir.path(), "n1"), None, "read once: removed");
     }
 }

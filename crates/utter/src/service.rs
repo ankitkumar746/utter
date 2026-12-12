@@ -603,7 +603,7 @@ fn has_runtime(details: &str) -> bool {
 
 /// The `utter.app` folder that holds `program`, when `program` is
 /// `<name>.app/Contents/MacOS/utter`.
-fn bundle_of(program: &Path) -> Option<&Path> {
+pub(crate) fn bundle_of(program: &Path) -> Option<&Path> {
     if program.file_name()? != "utter" {
         return None;
     }

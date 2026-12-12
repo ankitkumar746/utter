@@ -13,6 +13,7 @@ mod history_cmd;
 mod log_cmd;
 mod models_cmd;
 mod peer;
+mod permits;
 mod running;
 mod sandbox_probe;
 mod service;
@@ -34,6 +35,16 @@ enum Cmd {
         /// Try what the sandbox must refuse, and report (`utter doctor`, tests).
         #[arg(long, hide = true)]
         sandbox_probe: bool,
+    },
+    /// utter.app opened by `utter setup` to ask macOS for a permission (not for people).
+    #[command(hide = true)]
+    PermissionsHelper {
+        /// input-monitoring, accessibility, microphone or check.
+        #[arg(long)]
+        ask: String,
+        /// Tags the check result for the setup that asked.
+        #[arg(long)]
+        nonce: String,
     },
     /// Runs the daemon in the foreground (the login service starts it this way).
     #[command(hide = true)]
@@ -263,6 +274,7 @@ fn main() -> ExitCode {
             ExitCode::from(sandbox_probe::run(&mut input, &mut out).unwrap_or(1))
         }
         Some(Cmd::Worker { .. }) => run_worker(),
+        Some(Cmd::PermissionsHelper { ask, nonce }) => permissions_helper(&ask, &nonce),
         Some(Cmd::Daemon { launchd, headless }) => run_daemon(launchd, headless),
         Some(Cmd::Models { cmd }) => run_models(cmd),
         Some(Cmd::Log { tail, follow, json }) => {
@@ -608,38 +620,32 @@ fn run_setup(yes: bool) -> ExitCode {
         } else {
             None
         };
-        // The menu bar app reports its grants a moment after utter starts.
-        let read = || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            loop {
-                let p = doctor_cmd::trusted_permissions(&home, true);
-                if p.is_some() || std::time::Instant::now() >= deadline {
-                    return p;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(250));
-            }
-        };
-        let mut open = |pane: utter_app::menu::Pane| {
-            let _ = std::process::Command::new("/usr/bin/open")
-                .arg(pane.url())
-                .status();
-        };
-        // Over SSH the Settings window would open on the Mac's own screen.
-        let at_screen = std::env::var_os("SSH_CONNECTION").is_none();
+        // macOS shows permission windows on the Mac's own screen only.
+        let at_screen = !yes && std::env::var_os("SSH_CONNECTION").is_none();
+        let mut helper = at_screen
+            .then(|| permits::AppHelper::for_this_build(home.state_dir()))
+            .flatten();
+        // An already running utter sees new grants only after a restart.
+        let running_before = client::Client::with_token(home.socket(), None)
+            .get("/v1/health", client::QUICK)
+            .is_ok_and(|r| r.status == 200);
         let mut restart = |io: &mut cmd::Out<'_>| -> Result<(), cmd::CmdError> {
             let parts = parts
                 .as_ref()
                 .ok_or_else(|| cmd::CmdError("no service".into()))?;
             parts.service(&home).restart(io)
         };
-        let mut guide = setup_cmd::Guide {
-            open: if at_screen { Some(&mut open) } else { None },
-            read: &read,
-            restart: &mut restart,
+        let mut permits = setup_cmd::Permits {
+            helper: helper
+                .as_mut()
+                .map(|h| h as &mut dyn setup_cmd::PermissionHelper),
             dictation: utter_core::config::load_config(&home.config_file())
                 .map_or(true, |c| c.dictation),
+            restart: running_before.then_some(
+                &mut restart as &mut dyn FnMut(&mut cmd::Out<'_>) -> Result<(), cmd::CmdError>,
+            ),
         };
-        setup_cmd::setup(&mut ctx, yes, &mac, start, Some(&mut guide))
+        setup_cmd::setup(&mut ctx, yes, &mac, start, Some(&mut permits))
     });
     finish(result)
 }
@@ -666,6 +672,30 @@ fn this_mac(home: &utter_core::paths::UtterHome) -> setup_cmd::Mac {
             || sysctl("hw.optional.arm64") == Some(1),
         memory_gb: sysctl("hw.memsize").map_or(0, |b| b >> 30),
         free_mb,
+    }
+}
+
+/// `utter permissions-helper`: see utter_app::macos::permits. Only fixed words are
+/// accepted; anything else does nothing.
+fn permissions_helper(ask: &str, nonce: &str) -> ExitCode {
+    use utter_app::macos::permits::{Ask, run};
+    let ask = match ask {
+        "input-monitoring" => Ask::InputMonitoring,
+        "accessibility" => Ask::Accessibility,
+        "microphone" => Ask::Microphone,
+        "check" => Ask::Check,
+        _ => return ExitCode::from(2),
+    };
+    let nonce_ok = nonce.len() == 16 && nonce.bytes().all(|b| b.is_ascii_hexdigit());
+    let Ok(home) = utter_core::paths::UtterHome::resolve() else {
+        return ExitCode::from(1);
+    };
+    if !nonce_ok || home.check().is_err() {
+        return ExitCode::from(2);
+    }
+    match run(ask, &home.state_dir(), nonce) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::from(1),
     }
 }
 

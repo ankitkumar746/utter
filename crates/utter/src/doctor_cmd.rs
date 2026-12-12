@@ -145,7 +145,8 @@ fn permission_findings(
     let Some(p) = p else {
         f.note(
             "dictation",
-            "permissions unknown: utter is not running, or its menu bar app has not reported them".into(),
+            "permissions unknown: utter is not running, or its menu bar app has not reported them"
+                .into(),
             None,
         );
         return;
