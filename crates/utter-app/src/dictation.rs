@@ -17,6 +17,10 @@ use utter_daemon::dictation::{Dictated, DictationError};
 use crate::output::{Output, Pasteboard, Pasted, Poster, RESTORE_DELAY, Reason, clean};
 use crate::ptt::{Action, Input, Ptt};
 
+/// How long the menu bar icon shows a failure (the reason stays in the menu until the
+/// next hold), so it is seen with sounds off.
+pub const FAIL_ICON: Duration = Duration::from_secs(5);
+
 /// The longest recording sent: 5 minutes of 16 kHz audio (the daemon refuses more).
 pub const MAX_SAMPLES: usize = 4_800_000;
 
@@ -141,6 +145,10 @@ pub struct Flow {
     /// Sent and not answered.
     waiting: u32,
     failed: Option<Failure>,
+    /// When `failed` happened (for the icon); `None` before any `handle` call set it.
+    failed_at: Option<Instant>,
+    /// The time of the event being handled.
+    now: Option<Instant>,
     /// Text that could not be typed, for "Copy last transcript" when history keeps
     /// nothing; dropped at the next confirmed dictation.
     unsent: Option<String>,
@@ -157,6 +165,8 @@ impl Default for Flow {
             drop_upto: 0,
             waiting: 0,
             failed: None,
+            failed_at: None,
+            now: None,
             unsent: None,
         }
     }
@@ -190,6 +200,14 @@ impl Flow {
         }
     }
 
+    /// Whether a failure happened less than [`FAIL_ICON`] before `now`.
+    pub fn recent_failure(&self, now: Instant) -> bool {
+        self.failed.is_some()
+            && self
+                .failed_at
+                .is_some_and(|at| now.saturating_duration_since(at) < FAIL_ICON)
+    }
+
     /// Text that could not be typed (until the next dictation).
     pub fn unsent(&self) -> Option<&str> {
         self.unsent.as_deref()
@@ -220,6 +238,7 @@ impl Flow {
 
     fn fail(&mut self, env: &mut dyn Env, failure: Failure) {
         self.failed = Some(failure);
+        self.failed_at = self.now;
         // Interrupted: the user is away (locked, asleep); the menu says why, silently.
         if failure != Failure::Interrupted {
             self.play(env, Sound::Fail);
@@ -228,6 +247,7 @@ impl Flow {
 
     /// Handles one event.
     pub fn handle(&mut self, env: &mut dyn Env, event: Event, now: Instant) {
+        self.now = Some(now);
         match event {
             Event::Key(input) => {
                 if !self.on() && self.hold == Hold::None {

@@ -18,7 +18,8 @@ use super::mic::Mic;
 use super::pasteboard::General;
 use super::post::Keys;
 use super::{session, sounds};
-use crate::dictation::{Env, Event, Flow, MicError, Phase, Sound};
+use crate::dictation::{Env, Event, FAIL_ICON, Flow, MicError, Sound};
+use crate::menu::Dictation as MenuDictation;
 use crate::output::{Pasteboard, Poster};
 use crate::permissions::{self, Grant, Permissions};
 
@@ -103,17 +104,53 @@ fn send(event: Event) {
 }
 
 fn handle(event: Event) {
-    RUNNING.with(|r| {
-        if let Some(r) = r.borrow_mut().as_mut() {
-            let was_active = r.flow.key_active();
-            r.flow.handle(&mut r.env, event, Instant::now());
-            let active = r.flow.key_active();
-            r.active.store(active, Ordering::SeqCst);
-            if was_active && !active {
-                r.refresh_permissions();
-            }
+    let failed_now = RUNNING.with(|r| {
+        let mut r = r.borrow_mut();
+        let r = r.as_mut()?;
+        let now = Instant::now();
+        let was_recent = r.flow.recent_failure(now);
+        let was_active = r.flow.key_active();
+        r.flow.handle(&mut r.env, event, now);
+        let active = r.flow.key_active();
+        r.active.store(active, Ordering::SeqCst);
+        if was_active && !active {
+            r.refresh_permissions();
         }
+        Some(!was_recent && r.flow.recent_failure(now))
     });
+    super::tray::refresh();
+    if failed_now == Some(true) {
+        // Calm the icon down once the failure is no longer recent.
+        if let Ok(when) = DispatchTime::try_from(FAIL_ICON) {
+            let _ = DispatchQueue::main().after(when, super::tray::refresh);
+        }
+    }
+}
+
+/// The menu's dictation side now (main thread). Before dictation starts, or when it
+/// could not: no phase.
+pub fn menu_state() -> MenuDictation {
+    RUNNING.with(|r| match r.borrow().as_ref() {
+        Some(r) => MenuDictation {
+            phase: Some(r.flow.phase()),
+            recent_failure: r.flow.recent_failure(Instant::now()),
+            unsent: r.flow.unsent().is_some(),
+            keys: true,
+            microphone: r
+                .granted
+                .as_ref()
+                .is_none_or(|g| g.microphone != Grant::Denied),
+            post: r
+                .granted
+                .as_ref()
+                .is_none_or(|g| g.post_events != Grant::Denied),
+        },
+        None => MenuDictation {
+            phase: None,
+            keys: objc2_core_graphics::CGPreflightListenEventAccess(),
+            ..MenuDictation::default()
+        },
+    })
 }
 
 /// What macOS grants utter now. Never prompts.
@@ -186,17 +223,13 @@ pub fn start(
         Instant::now(),
     );
     RUNNING.with(|r| *r.borrow_mut() = Some(running));
+    super::tray::refresh();
     Ok(())
 }
 
 /// The daemon's status changed (main thread).
 pub fn status(next: &AppStatus) {
     handle(Event::Status(next.clone()));
-}
-
-/// What the menu shows (main thread); `None` when dictation is not running.
-pub fn phase() -> Option<Phase> {
-    RUNNING.with(|r| r.borrow().as_ref().map(|r| r.flow.phase()))
 }
 
 /// Text that could not be typed, for "Copy last transcript" (main thread).

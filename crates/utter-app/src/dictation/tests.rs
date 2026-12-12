@@ -566,3 +566,15 @@ fn typed_text_is_not_kept_in_memory() {
     t.answer(1, "hello");
     assert_eq!(t.flow.unsent(), None);
 }
+
+#[test]
+fn a_failure_is_recent_for_a_few_seconds() {
+    let mut t = T::new(true);
+    assert!(!t.flow.recent_failure(t.now));
+    t.dictate();
+    t.ev(Event::Transcribed(1, Err(DictationError::Empty)));
+    assert!(t.flow.recent_failure(t.now));
+    assert!(!t.flow.recent_failure(t.now + FAIL_ICON));
+    t.key(Input::TriggerDown);
+    assert!(!t.flow.recent_failure(t.now), "a new hold clears it");
+}
