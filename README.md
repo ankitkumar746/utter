@@ -6,8 +6,8 @@ utter runs a speech model on your own Mac. Nothing is sent to a cloud service. O
 on the same Mac talk to it over a private socket that only your user account can reach.
 
 **Status: second stage under way.** utter works from the command line, as a login
-service with a local API, and shows its state in the menu bar. Push-to-talk dictation
-comes next.
+service with a local API, shows its state in the menu bar, and types what you say while
+you hold Right Option.
 
 ## Requirements
 
@@ -65,7 +65,12 @@ While utter runs, its icon sits in the menu bar. Click it for:
 
 - a status line: `utter: ready`, `utter: loading model…`, `utter: busy with another app`,
   `utter: starting…`, `utter: stopping…`, or `utter: error — …` with a short reason
-  (`utter status` and `utter doctor` give the details);
+  (`utter status` and `utter doctor` give the details); `— sandbox OFF` is added while
+  the worker sandbox is turned off;
+- a dictation line: `Hold right ⌥ to dictate`, `Listening…`, `Transcribing…`, or why
+  the last dictation failed (until the next one);
+- when a permission dictation needs is missing, a line that opens the right page of
+  System Settings;
 - **Copy last transcript**: copies your last dictation (greyed out until there is one);
 - **Quit utter**: stops utter, the same as `utter stop`. It starts again at your next
   login (if login start is on), with `utter start`, or by opening utter.app.
@@ -78,6 +83,39 @@ appears over SSH, or for a development home (`UTTER_HOME`).
 To remove utter: `just uninstall`. It removes the login service, the permissions macOS
 gave utter, the app, the `utter` link and `~/.utter` (models, tokens, settings and kept
 recordings), then asks whether to also delete the signing keychain.
+
+### Dictation
+
+Hold **Right Option** and speak; let go and utter types the text where your cursor is.
+
+- A quick tap (under a quarter second) does nothing, and Right Option with another key in
+  the first second (a shortcut such as ⌥←) is left to that shortcut. Left Option never
+  starts dictation.
+- utter records from the moment the key goes down. A short sound (Tink) says it is
+  listening; if the model is not loaded yet the sound waits for it, but nothing you say
+  is lost. Pop when you let go; Basso when something went wrong, and the menu says what.
+- To type, utter puts the text on the clipboard, presses ⌘V, and puts your clipboard
+  back half a second later (only if nothing else was copied in between). The text is
+  marked so clipboard managers skip it, and stays on this Mac (no Universal Clipboard).
+  If your clipboard held a password from a password manager, utter empties it instead
+  of putting the password back. ⌘V uses the key that types "v" in your keyboard layout.
+- New lines become spaces, and a dictation can be up to 5 minutes long.
+- In a password field nothing is recorded: Basso, and the menu says so.
+- Locking the screen, sleep or switching user during a hold throws that dictation away
+  silently; nothing is typed afterwards.
+- If utter cannot type the text, it says `Not pasted: use Copy last transcript`.
+
+The first time, macOS asks for three permissions:
+
+| Permission | Why | Without it |
+|---|---|---|
+| Input Monitoring | to notice Right Option (utter looks at nothing else, and at other keys only to see whether one was pressed in the first second of a hold) | no dictation; the menu offers to open Settings |
+| Microphone | to record while you hold the key | no dictation |
+| Accessibility | to press ⌘V | the text is left on the clipboard for you to paste |
+
+Settings: `dictation` (on), `sounds` (on), `dictation_output` (`type`, or `clipboard` to
+only copy the text). Dictation needs the menu bar icon: without it (`--no-ui`, after a
+menu crash) it is off.
 
 ## Using utter
 
@@ -141,6 +179,9 @@ transcriptions and `utter status` says what is wrong.
 | `keep_recordings` | 3 | Recent dictations kept, with their text (0 to 10) |
 | `trim_silence` | true | Cut silence before transcribing |
 | `use_hints` | false | Pass apps' vocabulary hints to the model |
+| `dictation` | true | Push-to-talk dictation with Right Option |
+| `sounds` | true | Sounds when dictation starts, stops and fails |
+| `dictation_output` | type | `type` types the text; `clipboard` only copies it |
 | `notifications` | true | A macOS notification when utter has a problem |
 | `log_level` | info | Lowest level written to the log |
 | `log_max_files`, `log_max_size_mb` | 5, 5 | Log files kept, and the size of each |
@@ -198,6 +239,12 @@ and clicking one opens an empty Script Editor window: close it and run `utter st
   a model, and only when you ask.
 - Only your macOS user account can reach utter's socket, and each app needs its own
   token (`utter clients`), which you can revoke.
+- The microphone is open only while you hold Right Option (the orange dot shows it).
+  utter never records which keys you type: it listens for Right Option, and only during
+  the first second of a hold for whether any other key was pressed. Keys sent by other
+  programs are ignored.
+- Your clipboard is saved in memory for half a second while utter types, then put back;
+  a password manager's concealed password is never saved or put back.
 - utter keeps your last 3 dictations and their text in `~/.utter/history/` so you can
   look back (`utter config set keep_recordings 0` keeps none). Recordings sent by other
   apps are never kept. The log has times and lengths,
@@ -210,7 +257,8 @@ and clicking one opens an empty Script Editor window: close it and run `utter st
   A crash report from macOS can hold file paths and a few raw values from memory, not
   recordings.
 - The speech worker, the part that decodes audio and runs the model, runs in a macOS
-  sandbox. It can read only the model files, write only its own GPU cache
+  sandbox. It can read only the model files and the few system values it needs (CPU,
+  memory and OS version: not the computer's name or hardware ID), write only its own GPU cache
   (`<user cache>/local.utter.worker`), and is refused the network, your files (tokens,
   kept recordings, settings), the microphone, the keyboard, the clipboard and starting
   other programs. `utter doctor` checks this every time, and utter checks it before it
