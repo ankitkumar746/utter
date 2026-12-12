@@ -120,6 +120,8 @@ pub struct App {
     pub draining: std::sync::atomic::AtomicBool,
     /// The last finished job: audio length, wall time, when.
     pub last_job: std::sync::Mutex<Option<(u64, u64, std::time::Instant)>>,
+    /// A dictation from the menu bar app is running (stopping drops it at once).
+    pub dictating: std::sync::atomic::AtomicBool,
 }
 
 /// The request handler for the server.

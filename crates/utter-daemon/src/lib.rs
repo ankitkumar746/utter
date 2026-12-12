@@ -5,6 +5,7 @@ pub mod api;
 pub mod app_status;
 pub mod badjobs;
 pub mod daemon;
+pub mod dictation;
 pub mod health;
 pub mod history;
 pub mod limit;

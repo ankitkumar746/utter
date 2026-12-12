@@ -145,6 +145,13 @@ pub enum LogEvent {
         /// The first try that leaked (a fixed name from code), if any.
         first: Option<&'static str>,
     },
+    /// A dictation gave no text.
+    DictationFailed {
+        /// Its ID.
+        id: TranscriptionId,
+        /// Why, as a fixed name.
+        reason: &'static str,
+    },
     /// Entries that were not utter's own dictations were deleted at start.
     HistoryCleared {
         /// How many entries were deleted.
@@ -209,6 +216,7 @@ impl LogEvent {
             LogEvent::HistoryWriteFailed { .. } => "history_write_failed",
             LogEvent::HistoryCleared { .. } => "history_cleared",
             LogEvent::SandboxChecked { .. } => "sandbox_checked",
+            LogEvent::DictationFailed { .. } => "dictation_failed",
             LogEvent::HistorySkipped { .. } => "history_skipped",
             LogEvent::ClientsLoaded { .. } => "clients_loaded",
             LogEvent::ConfigReloaded => "config_reloaded",
@@ -295,6 +303,12 @@ impl LogEvent {
             }
             LogEvent::HistorySkipped { id } => vec![("id", Value::Str(id.as_str()))],
             LogEvent::HistoryCleared { count } => vec![("count", Value::Num(*count as u64))],
+            LogEvent::DictationFailed { id, reason } => {
+                vec![
+                    ("id", Value::Str(id.as_str())),
+                    ("reason", Value::Str(reason)),
+                ]
+            }
             LogEvent::SandboxChecked { result, first } => vec![
                 ("result", Value::Str(result)),
                 ("first", first.map_or(Value::Null, Value::Str)),
@@ -620,6 +634,10 @@ mod tests {
                 result: "leaked",
                 first: Some("tcp"),
             },
+            LogEvent::DictationFailed {
+                id: crate::ids::id_from_parts(1, [0; 10]),
+                reason: "busy",
+            },
         ]
     }
 
@@ -654,6 +672,7 @@ mod tests {
             LogEvent::Suppressed { .. } => 24,
             LogEvent::HistoryCleared { .. } => 25,
             LogEvent::SandboxChecked { .. } => 26,
+            LogEvent::DictationFailed { .. } => 27,
         }
     }
 
@@ -662,7 +681,7 @@ mod tests {
         let mut seen: Vec<usize> = all_events().iter().map(kind).collect();
         seen.sort_unstable();
         seen.dedup();
-        assert_eq!(seen, (0..27).collect::<Vec<_>>());
+        assert_eq!(seen, (0..28).collect::<Vec<_>>());
     }
 
     #[test]

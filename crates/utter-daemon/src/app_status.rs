@@ -43,6 +43,8 @@ pub struct AppStatus {
     pub phase: DaemonPhase,
     /// Whether a dictation is kept that "Copy last transcript" can copy.
     pub has_last: bool,
+    /// Whether the model is in memory (the start sound waits for it).
+    pub loaded: bool,
 }
 
 /// The menu's phase from the daemon's state and the supervisor's snapshot.

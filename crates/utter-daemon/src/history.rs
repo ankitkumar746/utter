@@ -85,6 +85,7 @@ enum Msg {
     Save(Box<HistoryEntry>, Arc<[u8]>),
     SetKeep(u8),
     Flush(mpsc::Sender<()>),
+    OnChange(Arc<tokio::sync::Notify>),
 }
 
 /// Shows sizes only, never the recording or its text.
@@ -94,6 +95,7 @@ impl std::fmt::Debug for Msg {
             Msg::Save(entry, wav) => write!(f, "Save({entry:?}, [{} bytes])", wav.len()),
             Msg::SetKeep(n) => write!(f, "SetKeep({n})"),
             Msg::Flush(_) => f.write_str("Flush"),
+            Msg::OnChange(_) => f.write_str("OnChange"),
         }
     }
 }
@@ -175,6 +177,11 @@ impl History {
     /// Changes how many entries are kept, pruning at once.
     pub fn set_keep(&self, keep: u8) {
         let _ = self.tx.send(Msg::SetKeep(keep));
+    }
+
+    /// Wakes `changed` after every save or prune, so "Copy last transcript" follows.
+    pub fn on_change(&self, changed: Arc<tokio::sync::Notify>) {
+        let _ = self.tx.send(Msg::OnChange(changed));
     }
 
     /// Waits until everything queued before this call is done. Blocking.
@@ -358,6 +365,7 @@ impl Worker {
                 },
             ),
         }
+        let mut on_change: Option<Arc<tokio::sync::Notify>> = None;
         for msg in rx {
             match msg {
                 Msg::Save(entry, wav) => {
@@ -378,16 +386,23 @@ impl Worker {
                         }
                     }
                     self.pending.fetch_sub(1, Ordering::SeqCst);
+                    if let Some(changed) = &on_change {
+                        changed.notify_one();
+                    }
                 }
                 Msg::SetKeep(keep) => {
                     self.keep = Some(keep);
                     if let Ok(_held) = self.ensure_dir().and_then(|()| lock(&self.dir)) {
                         self.prune();
                     }
+                    if let Some(changed) = &on_change {
+                        changed.notify_one();
+                    }
                 }
                 Msg::Flush(done) => {
                     let _ = done.send(());
                 }
+                Msg::OnChange(changed) => on_change = Some(changed),
             }
         }
     }

@@ -182,6 +182,7 @@ pub struct Control {
     shutdown: mpsc::UnboundedReceiver<()>,
     stop_job: mpsc::UnboundedReceiver<()>,
     status: Option<watch::Sender<Option<AppStatus>>>,
+    dictation: Option<mpsc::Receiver<crate::dictation::DictationMsg>>,
 }
 
 /// The menu bar app's side of a daemon started with [`control_with_app`].
@@ -191,6 +192,8 @@ pub struct AppLink {
     /// on its socket; then the daemon's state on every change, ending with `Stopping`.
     /// A daemon that does not get that far drops the sender without sending.
     pub status: watch::Receiver<Option<AppStatus>>,
+    /// Dictations for the daemon (answered one at a time; at most two wait).
+    pub dictation: mpsc::Sender<crate::dictation::DictationMsg>,
 }
 
 /// Sends reload and shutdown requests to a running daemon.
@@ -236,6 +239,7 @@ pub fn control() -> (ControlHandle, Control) {
             shutdown,
             stop_job,
             status: None,
+            dictation: None,
         },
     )
 }
@@ -245,7 +249,9 @@ pub fn control_with_app() -> (ControlHandle, Control, AppLink) {
     let (handle, mut control) = control();
     let (tx, status) = watch::channel(None);
     control.status = Some(tx);
-    (handle, control, AppLink { status })
+    let (dictation, requests) = mpsc::channel(2);
+    control.dictation = Some(requests);
+    (handle, control, AppLink { status, dictation })
 }
 
 /// Connects SIGHUP to reload, SIGTERM and SIGINT to shutdown, and SIGUSR1 to stopping
@@ -370,6 +376,7 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
         bad: crate::badjobs::BadJobs::default(),
         draining: std::sync::atomic::AtomicBool::new(false),
         last_job: Mutex::new(None),
+        dictating: std::sync::atomic::AtomicBool::new(false),
     });
     tokio::spawn({
         let (supervisor, logger) = (supervisor.clone(), logger.clone());
@@ -410,6 +417,14 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
         ));
     }
     let (stop_tx, stop_rx) = watch::channel(false);
+    if let Some(requests) = control.dictation.take() {
+        tokio::spawn(crate::dictation::serve(
+            app.clone(),
+            requests,
+            stop_rx.clone(),
+            opts.engine.to_owned(),
+        ));
+    }
     tokio::spawn(crate::server::serve(
         listener,
         opts.server.clone(),
@@ -461,7 +476,11 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
     let _ = memory_stop.send(true);
     let _ = std::fs::remove_file(&sock);
     let deadline = tokio::time::Instant::now() + opts.shutdown_grace;
-    while pools.working_busy() || supervisor.snapshot().busy {
+    // A dictation is not waited for: it is dropped (nothing typed after Quit).
+    let job_to_finish = |app: &App| {
+        supervisor.snapshot().busy && !app.dictating.load(std::sync::atomic::Ordering::SeqCst)
+    };
+    while pools.working_busy() || job_to_finish(&app) {
         tokio::select! {
             Some(()) = control.shutdown.recv() => break,
             () = tokio::time::sleep_until(deadline) => break,
@@ -493,14 +512,22 @@ async fn feed_status(
     status: watch::Sender<Option<AppStatus>>,
     history_dir: std::path::PathBuf,
 ) {
-    let has_last = blocking(move || {
-        crate::history::last_dictation_text(&history_dir).is_ok_and(|t| t.is_some())
-    })
-    .await;
+    let history_changed = Arc::new(tokio::sync::Notify::new());
+    app.history.on_change(history_changed.clone());
+    let read_has_last = move || {
+        let dir = history_dir.clone();
+        blocking(move || crate::history::last_dictation_text(&dir).is_ok_and(|t| t.is_some()))
+    };
+    let mut has_last = read_has_last().await;
     loop {
-        let phase = phase_of(&app.state.load(), &app.supervisor.snapshot());
+        let snap = app.supervisor.snapshot();
+        let phase = phase_of(&app.state.load(), &snap);
         let stopping = phase == DaemonPhase::Stopping;
-        let next = AppStatus { phase, has_last };
+        let next = AppStatus {
+            phase,
+            has_last,
+            loaded: snap.loaded,
+        };
         status.send_if_modified(|now| {
             let differs = now.as_ref() != Some(&next);
             if differs {
@@ -511,7 +538,10 @@ async fn feed_status(
         if stopping {
             return;
         }
-        changed.notified().await;
+        tokio::select! {
+            () = changed.notified() => {}
+            () = history_changed.notified() => has_last = read_has_last().await,
+        }
     }
 }
 

@@ -116,7 +116,11 @@ mod tests {
     use super::*;
 
     fn at(phase: DaemonPhase, has_last: bool) -> MenuView {
-        view(&AppStatus { phase, has_last })
+        view(&AppStatus {
+            phase,
+            has_last,
+            loaded: false,
+        })
     }
 
     #[test]

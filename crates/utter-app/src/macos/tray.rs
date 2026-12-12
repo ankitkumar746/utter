@@ -74,6 +74,7 @@ pub fn build(first: &AppStatus, handle: ControlHandle, history: PathBuf) -> Resu
                 update(&AppStatus {
                     phase: DaemonPhase::Stopping,
                     has_last: false,
+                    loaded: false,
                 });
             });
         } else if e.id == copy_id {
