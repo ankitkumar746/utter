@@ -1,4 +1,11 @@
 //! The macOS side: thin calls, no decisions. Safe calls only (plan C10).
 
+pub mod dictation;
+pub mod keyboard_layout;
+pub mod keytap;
+pub mod mic;
+pub mod pasteboard;
+pub mod post;
 pub mod session;
+pub mod sounds;
 pub mod tray;

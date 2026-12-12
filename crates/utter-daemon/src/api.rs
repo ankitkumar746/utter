@@ -77,6 +77,8 @@ pub struct ApiSettings {
     pub limit_cap: Option<Duration>,
     /// Whether utter shows a notification when it enters `error`.
     pub notifications: bool,
+    /// The menu bar app's dictation settings.
+    pub dictation: crate::app_status::DictationSettings,
 }
 
 impl Default for ApiSettings {
@@ -91,6 +93,7 @@ impl Default for ApiSettings {
             load_estimate: crate::limit::DEFAULT_LOAD_ESTIMATE,
             limit_cap: None,
             notifications: true,
+            dictation: crate::app_status::DictationSettings::default(),
         }
     }
 }
@@ -120,6 +123,8 @@ pub struct App {
     pub draining: std::sync::atomic::AtomicBool,
     /// The last finished job: audio length, wall time, when.
     pub last_job: std::sync::Mutex<Option<(u64, u64, std::time::Instant)>>,
+    /// A dictation from the menu bar app is running (stopping drops it at once).
+    pub dictating: std::sync::atomic::AtomicBool,
 }
 
 /// The request handler for the server.
@@ -464,7 +469,7 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
                 Some((info.duration_ms, ms, std::time::Instant::now()));
-            let raw = clean_text(&done.transcript.raw);
+            let raw = utter_core::text::clean_text(&done.transcript.raw);
             let lang = clean_lang(&done.transcript.lang);
             let speech_ms = done.transcript.speech_ms;
             if app.speed.add_sample(done.compute_ms, speech_ms) {
@@ -625,20 +630,6 @@ impl<'a> Claim<'a> {
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
-    }
-}
-
-#[cfg(test)]
-mod claim_tests {
-    use super::*;
-
-    #[test]
-    fn one_claim_at_a_time_and_dropping_frees_it() {
-        let flag = std::sync::atomic::AtomicBool::new(false);
-        let first = Claim::take(&flag).expect("free");
-        assert!(Claim::take(&flag).is_none(), "one at a time");
-        drop(first);
-        assert!(Claim::take(&flag).is_some(), "freed when dropped");
     }
 }
 
@@ -837,45 +828,6 @@ fn content_length(req: &Request<Incoming>) -> Option<u64> {
         .ok()
 }
 
-/// Text from the worker without control characters other than newline and tab.
-fn clean_text(text: &str) -> String {
-    text.chars()
-        .filter(|c| (!c.is_control() || *c == '\n' || *c == '\t') && !is_format_char(*c))
-        .collect()
-}
-
-/// Invisible Unicode "format" characters (general category Cf), which can reorder or
-/// hide text where it is pasted: bidi controls, zero-width characters, the byte-order
-/// mark, tags. The zero-width joiner stays, since emoji sequences need it.
-fn is_format_char(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x00AD
-            | 0x0600..=0x0605
-            | 0x061C
-            | 0x06DD
-            | 0x070F
-            | 0x0890..=0x0891
-            | 0x08E2
-            | 0x180E
-            | 0x200B
-            | 0x200C
-            | 0x200E..=0x200F
-            | 0x202A..=0x202E
-            | 0x2060..=0x2064
-            | 0x2066..=0x206F
-            | 0xFEFF
-            | 0xFFF9..=0xFFFB
-            | 0x110BD
-            | 0x110CD
-            | 0x13430..=0x1343F
-            | 0x1BCA0..=0x1BCA3
-            | 0x1D173..=0x1D17A
-            | 0xE0001
-            | 0xE0020..=0xE007F
-    )
-}
-
 /// The worker's language, if it looks like a language code; otherwise "und".
 fn clean_lang(lang: &str) -> String {
     let ok = (2..=16).contains(&lang.len())
@@ -933,15 +885,15 @@ fn method_not_allowed(app: &App, allow: &'static str) -> Resp {
 }
 
 #[cfg(test)]
-mod text_tests {
-    use super::clean_text;
+mod claim_tests {
+    use super::*;
 
     #[test]
-    fn clean_text_drops_invisible_format_characters_but_keeps_zwj() {
-        let input = "a\u{202E}b\u{200B}c\u{FEFF}d\u{2066}e\u{00AD}f\u{E0041}g";
-        assert_eq!(clean_text(input), "abcdefg");
-        let family = "\u{1F468}\u{200D}\u{1F469}";
-        assert_eq!(clean_text(family), family, "zero-width joiner kept");
-        assert_eq!(clean_text("line\nnext\tx\u{7}"), "line\nnext\tx");
+    fn one_claim_at_a_time_and_dropping_frees_it() {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let first = Claim::take(&flag).expect("free");
+        assert!(Claim::take(&flag).is_none(), "one at a time");
+        drop(first);
+        assert!(Claim::take(&flag).is_some(), "freed when dropped");
     }
 }

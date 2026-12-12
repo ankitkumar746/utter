@@ -25,6 +25,11 @@ const TOKEN_SUFFIX: &str = ".token";
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ClientName(String);
 
+/// The name utter's own dictations are kept and logged under (no token can use it).
+pub fn reserved() -> ClientName {
+    ClientName(RESERVED.to_owned())
+}
+
 /// Why a string is not a valid client name.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("client names are 1 to 32 characters of a-z, 0-9 and '-', not starting with '-'")]

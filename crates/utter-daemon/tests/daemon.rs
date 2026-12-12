@@ -1380,3 +1380,283 @@ async fn turning_the_sandbox_off_and_on_reloads_a_model_kept_in_memory() {
     d.handle.shutdown();
     d.task.await.expect("join").expect("clean exit");
 }
+
+async fn launch_with_app(opts: DaemonOptions) -> (Running, utter_daemon::daemon::AppLink) {
+    let (handle, ctl, link) = utter_daemon::daemon::control_with_app();
+    let sock = opts.home.socket();
+    let task = tokio::spawn(run(opts, ctl));
+    wait_until("socket", || sock.exists()).await;
+    (Running { handle, task }, link)
+}
+
+async fn app_ready(link: &utter_daemon::daemon::AppLink) {
+    wait_until("ready", || {
+        link.status
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| s.phase == DaemonPhase::Ready)
+    })
+    .await;
+}
+
+async fn dictate(
+    link: &utter_daemon::daemon::AppLink,
+    samples: &[i16],
+) -> Result<utter_daemon::dictation::Dictated, utter_daemon::dictation::DictationError> {
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    link.dictation
+        .send(utter_daemon::dictation::DictationMsg::Transcribe {
+            audio: Arc::from(wav(samples)),
+            reply,
+        })
+        .await
+        .expect("daemon takes dictations");
+    answer.await.expect("answered")
+}
+
+fn kept_entries(home: &UtterHome) -> Vec<serde_json::Value> {
+    let Ok(dir) = std::fs::read_dir(home.history_dir()) else {
+        return vec![];
+    };
+    dir.filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dictation_is_transcribed_and_kept_as_utters_own() {
+    let h = new_home(GOOD, true);
+    let (d, link) = launch_with_app(options(&h.home)).await;
+    app_ready(&link).await;
+    let done = dictate(&link, &[0; 16_000]).await.expect("dictated");
+    assert_eq!(done.text, "fake transcript of 1000 ms");
+    wait_until("saved", || !kept_entries(&h.home).is_empty()).await;
+    let kept = kept_entries(&h.home);
+    assert_eq!(kept[0]["source"], "dictation");
+    assert_eq!(kept[0]["client"], "utter");
+    assert_eq!(kept[0]["id"], done.id.as_str());
+    assert_eq!(
+        log_count(&h.home, r#""client":"utter""#),
+        1,
+        "logged like a request"
+    );
+    wait_until("has_last", || {
+        link.status.borrow().as_ref().is_some_and(|s| s.has_last)
+    })
+    .await;
+    d.handle.shutdown();
+    d.task.await.expect("join").expect("clean exit");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dictation_with_nothing_heard_is_empty_and_not_kept() {
+    // Command 9 answers text marked incomplete; an empty transcript needs the worker
+    // to answer nothing: command 10 with zero seconds of audio answers "".
+    let h = new_home(GOOD, true);
+    let (d, link) = launch_with_app(options(&h.home)).await;
+    app_ready(&link).await;
+    let mut quiet = vec![0i16; 800];
+    quiet[0] = 0x7FAE;
+    quiet[1] = 10;
+    let result = dictate(&link, &quiet).await;
+    assert!(
+        matches!(result, Err(utter_daemon::dictation::DictationError::Empty)),
+        "{result:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(kept_entries(&h.home).is_empty());
+    d.handle.shutdown();
+    d.task.await.expect("join").expect("clean exit");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dictation_longer_than_five_minutes_is_refused() {
+    let h = new_home(GOOD, true);
+    let (d, link) = launch_with_app(options(&h.home)).await;
+    app_ready(&link).await;
+    let result = dictate(&link, &vec![0; 16 * 300_001]).await;
+    assert!(
+        matches!(
+            result,
+            Err(utter_daemon::dictation::DictationError::TooLong)
+        ),
+        "{result:?}"
+    );
+    d.handle.shutdown();
+    d.task.await.expect("join").expect("clean exit");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dictation_without_a_model_says_so() {
+    let h = new_home("keep_recordings = 3\n", false);
+    let (d, link) = launch_with_app(options(&h.home)).await;
+    let result = dictate(&link, &[0; 16_000]).await;
+    assert!(
+        matches!(
+            result,
+            Err(utter_daemon::dictation::DictationError::NoModel)
+        ),
+        "{result:?}"
+    );
+    d.handle.shutdown();
+    d.task.await.expect("join").expect("clean exit");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quitting_during_a_dictation_drops_it_and_exits_cleanly_and_fast() {
+    let h = new_home(GOOD, true);
+    let mut o = options(&h.home);
+    o.shutdown_grace = Duration::from_secs(10);
+    let (d, link) = launch_with_app(o).await;
+    app_ready(&link).await;
+    // Command 3: the worker sleeps 3 s.
+    let mut slow = vec![0i16; 1600];
+    slow[0] = 0x7FAE;
+    slow[1] = 3;
+    slow[2] = 300;
+    let link = Arc::new(link);
+    let pending = tokio::spawn({
+        let link = link.clone();
+        async move { dictate(&link, &slow).await }
+    });
+    wait_until("busy", || {
+        link.status
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| matches!(s.phase, DaemonPhase::Busy))
+    })
+    .await;
+    let asked = Instant::now();
+    let h_now = health(&h.home).await;
+    assert!(
+        asked.elapsed() < Duration::from_millis(100),
+        "health stays fast during a dictation: {:?}",
+        asked.elapsed()
+    );
+    assert_eq!(h_now["busy"], true);
+    let started = Instant::now();
+    d.handle.shutdown();
+    d.task.await.expect("join").expect("clean exit");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the dropped dictation is not waited for: {:?}",
+        started.elapsed()
+    );
+    assert!(matches!(
+        pending.await.expect("join"),
+        Err(utter_daemon::dictation::DictationError::ShuttingDown)
+    ));
+    assert!(
+        kept_entries(&h.home).is_empty(),
+        "nothing kept after a stop"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_app_sees_whether_the_model_is_loaded() {
+    let h = new_home(GOOD, true);
+    let (d, link) = launch_with_app(options(&h.home)).await;
+    app_ready(&link).await;
+    let loaded =
+        |link: &utter_daemon::daemon::AppLink| link.status.borrow().as_ref().map(|s| s.loaded);
+    wait_until("first status", || loaded(&link).is_some()).await;
+    assert_eq!(loaded(&link), Some(false));
+    link.dictation
+        .send(utter_daemon::dictation::DictationMsg::Warm)
+        .await
+        .expect("warm");
+    wait_until("loaded", || loaded(&link) == Some(true)).await;
+    d.handle.shutdown();
+    d.task.await.expect("join").expect("clean exit");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_app_follows_the_dictation_settings() {
+    let h = new_home(
+        "model = \"ok\"\nkeep_recordings = 3\ndictation = false\nsounds = false\ndictation_output = \"clipboard\"\n",
+        true,
+    );
+    let (d, link) = launch_with_app(options(&h.home)).await;
+    app_ready(&link).await;
+    let s = link.status.borrow().clone().expect("status");
+    assert!(!s.dictation.on);
+    assert!(!s.dictation.sounds);
+    assert_eq!(s.dictation.output, utter_core::config::Output::Clipboard);
+    d.handle.shutdown();
+    d.task.await.expect("join").expect("clean exit");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dictation_just_before_quit_is_still_kept() {
+    let h = new_home(GOOD, true);
+    let (d, link) = launch_with_app(options(&h.home)).await;
+    app_ready(&link).await;
+    dictate(&link, &[0; 16_000]).await.expect("dictated");
+    d.handle.shutdown();
+    d.task.await.expect("join").expect("clean exit");
+    assert_eq!(
+        kept_entries(&h.home).len(),
+        1,
+        "queued save flushed before exit"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dictation_whose_worker_crashes_fails() {
+    let h = new_home(GOOD, true);
+    let (d, link) = launch_with_app(options(&h.home)).await;
+    app_ready(&link).await;
+    let mut crash = vec![0i16; 1600];
+    crash[0] = 0x7FAE;
+    crash[1] = 1;
+    let result = dictate(&link, &crash).await;
+    assert!(
+        matches!(
+            result,
+            Err(utter_daemon::dictation::DictationError::Failed(_))
+        ),
+        "{result:?}"
+    );
+    d.handle.shutdown();
+    d.task.await.expect("join").expect("clean exit");
+    assert_eq!(log_count(&h.home, r#""event":"dictation_failed""#), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_app_sees_warming_and_the_sandbox() {
+    let h = new_home(GOOD, true);
+    let (d, link) = launch_with_app(options(&h.home)).await;
+    app_ready(&link).await;
+    let s = link.status.borrow().clone().expect("status");
+    assert!(!s.warming);
+    assert!(!s.sandbox_on, "the tests run the worker without a sandbox");
+    d.handle.shutdown();
+    d.task.await.expect("join").expect("clean exit");
+}
+
+#[test]
+fn only_one_dictation_waits_behind_the_running_one() {
+    let (_h, _c, link) = utter_daemon::daemon::control_with_app();
+    let warm = || utter_daemon::dictation::DictationMsg::Warm;
+    assert!(link.dictation.try_send(warm()).is_ok());
+    assert!(
+        link.dictation.try_send(warm()).is_err(),
+        "the queue holds one"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_model_load_is_logged_with_whether_it_was_sandboxed() {
+    let h = new_home(GOOD, true);
+    let (d, link) = launch_with_app(options(&h.home)).await;
+    app_ready(&link).await;
+    dictate(&link, &[0; 16_000]).await.expect("dictated");
+    d.handle.shutdown();
+    d.task.await.expect("join").expect("clean exit");
+    assert_eq!(
+        log_count(&h.home, r#""event":"model_loaded""#),
+        log_count(&h.home, r#""sandboxed":false"#)
+    );
+    assert!(log_count(&h.home, r#""event":"model_loaded""#) >= 1);
+}

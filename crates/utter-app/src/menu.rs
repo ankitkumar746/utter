@@ -2,7 +2,52 @@
 //! the engine), the icon, and which items can be clicked.
 
 use utter_daemon::app_status::{AppStatus, DaemonPhase, Fault};
+use utter_daemon::dictation::DictationError;
 use utter_daemon::health::ErrorReason;
+
+pub use crate::dictation::Phase;
+use crate::dictation::{Failure, MicError};
+
+/// The dictation side of the menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dictation {
+    /// The flow's phase; `None` when it is not running (no key access).
+    pub phase: Option<Phase>,
+    /// A failure happened in the last few seconds (the icon shows it).
+    pub recent_failure: bool,
+    /// Text that could not be pasted is kept for "Copy last transcript".
+    pub unsent: bool,
+    /// Input Monitoring granted.
+    pub keys: bool,
+    /// Microphone not refused.
+    pub microphone: bool,
+    /// Accessibility granted (for typing).
+    pub post: bool,
+}
+
+impl Default for Dictation {
+    fn default() -> Self {
+        Dictation {
+            phase: Some(Phase::Idle),
+            recent_failure: false,
+            unsent: false,
+            keys: true,
+            microphone: true,
+            post: true,
+        }
+    }
+}
+
+/// A System Settings privacy pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pane {
+    /// Input Monitoring (the Right Option key).
+    InputMonitoring,
+    /// Microphone.
+    Microphone,
+    /// Accessibility (pressing ⌘V).
+    Accessibility,
+}
 
 /// The menu bar icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +69,10 @@ pub struct MenuView {
     pub status: &'static str,
     /// The icon.
     pub icon: Icon,
+    /// The dictation line, which cannot be clicked.
+    pub dictation: &'static str,
+    /// A clickable line that opens the Settings pane for a missing permission.
+    pub fix: Option<(&'static str, Pane)>,
     /// Whether "Copy last transcript" can be clicked.
     pub copy_enabled: bool,
     /// Whether "Quit utter" can be clicked (not while stopping: a second shutdown
@@ -31,22 +80,98 @@ pub struct MenuView {
     pub quit_enabled: bool,
 }
 
-/// The menu for a daemon state.
-pub fn view(status: &AppStatus) -> MenuView {
+/// The menu for a daemon state and the dictation flow.
+pub fn view(status: &AppStatus, dictation: &Dictation) -> MenuView {
+    let off = !status.sandbox_on;
     let (text, icon) = match status.phase {
         DaemonPhase::Starting => ("utter: starting…", Icon::Idle),
         DaemonPhase::Loading => ("utter: loading model…", Icon::Idle),
+        DaemonPhase::Ready if off => ("utter: ready — sandbox OFF", Icon::Idle),
         DaemonPhase::Ready => ("utter: ready", Icon::Idle),
+        // utter's own dictation is not "another app".
+        DaemonPhase::Busy if dictation.phase == Some(Phase::Transcribing) && off => {
+            ("utter: ready — sandbox OFF", Icon::Transcribing)
+        }
+        DaemonPhase::Busy if dictation.phase == Some(Phase::Transcribing) => {
+            ("utter: ready", Icon::Transcribing)
+        }
+        DaemonPhase::Busy if off => (
+            "utter: busy with another app — sandbox OFF",
+            Icon::Transcribing,
+        ),
         DaemonPhase::Busy => ("utter: busy with another app", Icon::Transcribing),
         DaemonPhase::Stopping => ("utter: stopping…", Icon::Idle),
         DaemonPhase::Error(fault) => (error_text(fault), Icon::Attention),
     };
+    let (line, own_icon) = dictation_line(dictation);
     let stopping = status.phase == DaemonPhase::Stopping;
     MenuView {
         status: text,
-        icon,
-        copy_enabled: status.has_last && !stopping,
+        icon: own_icon.unwrap_or(icon),
+        dictation: line,
+        fix: fix(dictation),
+        copy_enabled: (status.has_last || dictation.unsent) && !stopping,
         quit_enabled: !stopping,
+    }
+}
+
+/// The dictation line, and the icon it calls for (else the daemon's).
+fn dictation_line(d: &Dictation) -> (&'static str, Option<Icon>) {
+    match d.phase {
+        None => ("Dictation: needs Input Monitoring", None),
+        Some(Phase::Off) => ("Dictation: off", None),
+        Some(Phase::Idle) => ("Hold right ⌥ to dictate", None),
+        Some(Phase::Loading) => ("Loading the model…", Some(Icon::Listening)),
+        Some(Phase::Listening) => ("Listening…", Some(Icon::Listening)),
+        Some(Phase::Transcribing) => ("Transcribing…", Some(Icon::Transcribing)),
+        Some(Phase::Failed(f)) => (failure_text(f), d.recent_failure.then_some(Icon::Attention)),
+    }
+}
+
+fn failure_text(f: Failure) -> &'static str {
+    match f {
+        Failure::Mic(MicError::Denied) => "Dictation failed: microphone access is off",
+        Failure::Mic(MicError::NoDevice) => "Dictation failed: no microphone",
+        Failure::Mic(MicError::Lost) => "Dictation failed: the microphone stopped",
+        Failure::SecureInput => "Not dictating into a password field",
+        Failure::Daemon(DictationError::Empty) => "Heard nothing",
+        Failure::Daemon(DictationError::Busy) => "Dictation failed: utter was busy",
+        Failure::Daemon(DictationError::TooLong) => "Dictation failed: over 5 minutes",
+        Failure::Daemon(DictationError::NoModel) => "Dictation failed: no model chosen",
+        Failure::Daemon(DictationError::Timeout) => "Dictation failed: it took too long",
+        Failure::Daemon(DictationError::ShuttingDown) => "Dictation dropped: utter is stopping",
+        Failure::Daemon(
+            DictationError::BadAudio
+            | DictationError::NotReady
+            | DictationError::Error(_)
+            | DictationError::Failed(_),
+        ) => "Dictation failed: see utter status",
+        Failure::NotDelivered(_) => "Not pasted: use Copy last transcript",
+        Failure::Interrupted => "Dictation discarded (screen locked)",
+        Failure::ClipboardNotRestored => "Typed; your clipboard was too large to put back",
+    }
+}
+
+/// The missing permission that matters most, while dictation is meant to work.
+fn fix(d: &Dictation) -> Option<(&'static str, Pane)> {
+    if d.phase == Some(Phase::Off) {
+        return None;
+    }
+    if d.phase.is_none() && !d.keys {
+        // macOS hands these two to a running app only after it restarts.
+        Some((
+            "Allow Input Monitoring, then restart utter…",
+            Pane::InputMonitoring,
+        ))
+    } else if !d.microphone {
+        Some(("Allow the microphone…", Pane::Microphone))
+    } else if !d.post {
+        Some((
+            "Allow typing (Accessibility), then restart utter…",
+            Pane::Accessibility,
+        ))
+    } else {
+        None
     }
 }
 
@@ -57,6 +182,10 @@ pub enum Change {
     Status(&'static str),
     /// New icon.
     Icon(Icon),
+    /// New dictation line.
+    Dictation(&'static str),
+    /// The permission line shown, changed or removed.
+    Fix(Option<(&'static str, Pane)>),
     /// Copy clickable or not.
     Copy(bool),
     /// Quit clickable or not.
@@ -73,6 +202,12 @@ pub fn changes(shown: &MenuView, wanted: &MenuView) -> Vec<Change> {
     }
     if shown.icon != wanted.icon {
         out.push(Change::Icon(wanted.icon));
+    }
+    if shown.dictation != wanted.dictation {
+        out.push(Change::Dictation(wanted.dictation));
+    }
+    if shown.fix != wanted.fix {
+        out.push(Change::Fix(wanted.fix));
     }
     if shown.copy_enabled != wanted.copy_enabled {
         out.push(Change::Copy(wanted.copy_enabled));
@@ -114,9 +249,234 @@ fn error_text(fault: Fault) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dictation::{Failure, MicError};
+    use crate::output::Reason;
+    use utter_daemon::dictation::DictationError;
+
+    fn ready() -> AppStatus {
+        AppStatus {
+            phase: DaemonPhase::Ready,
+            has_last: false,
+            loaded: true,
+            warming: false,
+            sandbox_on: true,
+            dictation: Default::default(),
+        }
+    }
 
     fn at(phase: DaemonPhase, has_last: bool) -> MenuView {
-        view(&AppStatus { phase, has_last })
+        view(
+            &AppStatus {
+                phase,
+                has_last,
+                ..ready()
+            },
+            &Dictation::default(),
+        )
+    }
+
+    fn dictating(phase: Phase) -> MenuView {
+        view(
+            &ready(),
+            &Dictation {
+                phase: Some(phase),
+                ..Dictation::default()
+            },
+        )
+    }
+
+    #[test]
+    fn the_dictation_line_follows_the_hold() {
+        let rows = [
+            (Phase::Idle, "Hold right ⌥ to dictate", Icon::Idle),
+            (Phase::Off, "Dictation: off", Icon::Idle),
+            (Phase::Loading, "Loading the model…", Icon::Listening),
+            (Phase::Listening, "Listening…", Icon::Listening),
+            (Phase::Transcribing, "Transcribing…", Icon::Transcribing),
+        ];
+        for (phase, text, icon) in rows {
+            let v = dictating(phase);
+            assert_eq!((v.dictation, v.icon), (text, icon), "{phase:?}");
+            assert_eq!(v.status, "utter: ready");
+        }
+    }
+
+    #[test]
+    fn a_failed_dictation_says_why_with_a_short_attention_icon() {
+        let rows = [
+            (
+                Failure::Mic(MicError::Denied),
+                "Dictation failed: microphone access is off",
+            ),
+            (
+                Failure::Mic(MicError::NoDevice),
+                "Dictation failed: no microphone",
+            ),
+            (
+                Failure::Mic(MicError::Lost),
+                "Dictation failed: the microphone stopped",
+            ),
+            (Failure::SecureInput, "Not dictating into a password field"),
+            (Failure::Daemon(DictationError::Empty), "Heard nothing"),
+            (
+                Failure::Daemon(DictationError::Busy),
+                "Dictation failed: utter was busy",
+            ),
+            (
+                Failure::Daemon(DictationError::TooLong),
+                "Dictation failed: over 5 minutes",
+            ),
+            (
+                Failure::Daemon(DictationError::NoModel),
+                "Dictation failed: no model chosen",
+            ),
+            (
+                Failure::Daemon(DictationError::Timeout),
+                "Dictation failed: it took too long",
+            ),
+            (
+                Failure::Daemon(DictationError::ShuttingDown),
+                "Dictation dropped: utter is stopping",
+            ),
+            (
+                Failure::Daemon(DictationError::BadAudio),
+                "Dictation failed: see utter status",
+            ),
+            (
+                Failure::NotDelivered(Reason::ClipboardChanged),
+                "Not pasted: use Copy last transcript",
+            ),
+            (Failure::Interrupted, "Dictation discarded (screen locked)"),
+            (
+                Failure::ClipboardNotRestored,
+                "Typed; your clipboard was too large to put back",
+            ),
+        ];
+        for (failure, text) in rows {
+            let fresh = view(
+                &ready(),
+                &Dictation {
+                    phase: Some(Phase::Failed(failure)),
+                    recent_failure: true,
+                    ..Dictation::default()
+                },
+            );
+            assert_eq!(fresh.dictation, text, "{failure:?}");
+            assert_eq!(fresh.icon, Icon::Attention, "seen with sounds off");
+            let old = view(
+                &ready(),
+                &Dictation {
+                    phase: Some(Phase::Failed(failure)),
+                    recent_failure: false,
+                    ..Dictation::default()
+                },
+            );
+            assert_eq!(old.dictation, text, "the reason stays until the next hold");
+            assert_eq!(old.icon, Icon::Idle, "the icon calms down");
+        }
+    }
+
+    #[test]
+    fn a_missing_permission_offers_its_settings_pane() {
+        let with = |d: Dictation| view(&ready(), &d).fix;
+        assert_eq!(with(Dictation::default()), None);
+        assert_eq!(
+            with(Dictation {
+                phase: None,
+                keys: false,
+                ..Dictation::default()
+            }),
+            Some((
+                "Allow Input Monitoring, then restart utter…",
+                Pane::InputMonitoring
+            ))
+        );
+        assert_eq!(
+            with(Dictation {
+                microphone: false,
+                ..Dictation::default()
+            }),
+            Some(("Allow the microphone…", Pane::Microphone))
+        );
+        assert_eq!(
+            with(Dictation {
+                post: false,
+                ..Dictation::default()
+            }),
+            Some((
+                "Allow typing (Accessibility), then restart utter…",
+                Pane::Accessibility
+            ))
+        );
+        assert_eq!(
+            with(Dictation {
+                phase: None,
+                keys: false,
+                microphone: false,
+                post: false,
+                ..Dictation::default()
+            }),
+            Some((
+                "Allow Input Monitoring, then restart utter…",
+                Pane::InputMonitoring
+            )),
+            "the one that stops everything first"
+        );
+        assert_eq!(
+            with(Dictation {
+                phase: Some(Phase::Off),
+                microphone: false,
+                ..Dictation::default()
+            }),
+            None,
+            "no nagging while dictation is off"
+        );
+    }
+
+    #[test]
+    fn dictation_without_its_key_listener_says_so() {
+        let v = view(
+            &ready(),
+            &Dictation {
+                phase: None,
+                keys: false,
+                ..Dictation::default()
+            },
+        );
+        assert_eq!(v.dictation, "Dictation: needs Input Monitoring");
+    }
+
+    #[test]
+    fn the_sandbox_being_off_shows_on_the_status_line() {
+        let off = AppStatus {
+            sandbox_on: false,
+            ..ready()
+        };
+        assert_eq!(
+            view(&off, &Dictation::default()).status,
+            "utter: ready — sandbox OFF"
+        );
+        let busy = AppStatus {
+            phase: DaemonPhase::Busy,
+            sandbox_on: false,
+            ..ready()
+        };
+        assert_eq!(
+            view(&busy, &Dictation::default()).status,
+            "utter: busy with another app — sandbox OFF"
+        );
+    }
+
+    #[test]
+    fn text_that_could_not_be_pasted_can_be_copied() {
+        let v = view(
+            &ready(),
+            &Dictation {
+                unsent: true,
+                ..Dictation::default()
+            },
+        );
+        assert!(v.copy_enabled);
     }
 
     #[test]
@@ -212,5 +572,22 @@ mod tests {
         let stopping = at(DaemonPhase::Stopping, true);
         assert!(!stopping.copy_enabled && !stopping.quit_enabled);
         assert!(at(DaemonPhase::Starting, false).quit_enabled);
+    }
+
+    #[test]
+    fn utters_own_dictation_is_not_another_apps_job() {
+        let busy = AppStatus {
+            phase: DaemonPhase::Busy,
+            ..ready()
+        };
+        let v = view(
+            &busy,
+            &Dictation {
+                phase: Some(Phase::Transcribing),
+                ..Dictation::default()
+            },
+        );
+        assert_eq!(v.status, "utter: ready");
+        assert_eq!(v.icon, Icon::Transcribing);
     }
 }

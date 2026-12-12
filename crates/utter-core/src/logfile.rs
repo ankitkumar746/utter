@@ -108,6 +108,8 @@ pub enum LogEvent {
     ModelLoaded {
         /// Time the load took.
         load_ms: u64,
+        /// Whether the worker ran in its sandbox (doctor compares these loads).
+        sandboxed: bool,
     },
     /// The worker program could not be started.
     SpawnFailed {
@@ -145,6 +147,13 @@ pub enum LogEvent {
         /// The first try that leaked (a fixed name from code), if any.
         first: Option<&'static str>,
     },
+    /// A dictation gave no text.
+    DictationFailed {
+        /// Its ID.
+        id: TranscriptionId,
+        /// Why, as a fixed name.
+        reason: &'static str,
+    },
     /// Entries that were not utter's own dictations were deleted at start.
     HistoryCleared {
         /// How many entries were deleted.
@@ -181,6 +190,7 @@ pub enum LogEvent {
 enum Value<'a> {
     Str(&'a str),
     Num(u64),
+    Bool(bool),
     Null,
 }
 
@@ -209,6 +219,7 @@ impl LogEvent {
             LogEvent::HistoryWriteFailed { .. } => "history_write_failed",
             LogEvent::HistoryCleared { .. } => "history_cleared",
             LogEvent::SandboxChecked { .. } => "sandbox_checked",
+            LogEvent::DictationFailed { .. } => "dictation_failed",
             LogEvent::HistorySkipped { .. } => "history_skipped",
             LogEvent::ClientsLoaded { .. } => "clients_loaded",
             LogEvent::ConfigReloaded => "config_reloaded",
@@ -278,7 +289,10 @@ impl LogEvent {
                 ("code", opt_num(*code)),
                 ("signal", opt_num(*signal)),
             ],
-            LogEvent::ModelLoaded { load_ms } => vec![("load_ms", Value::Num(*load_ms))],
+            LogEvent::ModelLoaded { load_ms, sandboxed } => vec![
+                ("load_ms", Value::Num(*load_ms)),
+                ("sandboxed", Value::Bool(*sandboxed)),
+            ],
             LogEvent::SpawnFailed { kind } => vec![("kind", Value::Str(kind))],
             LogEvent::EnteredError { reason } | LogEvent::ModelRefused { reason } => {
                 vec![("reason", Value::Str(reason))]
@@ -295,6 +309,12 @@ impl LogEvent {
             }
             LogEvent::HistorySkipped { id } => vec![("id", Value::Str(id.as_str()))],
             LogEvent::HistoryCleared { count } => vec![("count", Value::Num(*count as u64))],
+            LogEvent::DictationFailed { id, reason } => {
+                vec![
+                    ("id", Value::Str(id.as_str())),
+                    ("reason", Value::Str(reason)),
+                ]
+            }
             LogEvent::SandboxChecked { result, first } => vec![
                 ("result", Value::Str(result)),
                 ("first", first.map_or(Value::Null, Value::Str)),
@@ -341,6 +361,7 @@ pub fn format_line(at: OffsetDateTime, level: LogLevel, event: &LogEvent) -> Str
                 out.push('"');
             }
             Value::Num(n) => out.push_str(&n.to_string()),
+            Value::Bool(b) => out.push_str(if b { "true" } else { "false" }),
             Value::Null => out.push_str("null"),
         }
     }
@@ -579,7 +600,10 @@ mod tests {
                 code: None,
                 signal: Some(9),
             },
-            LogEvent::ModelLoaded { load_ms: 900 },
+            LogEvent::ModelLoaded {
+                load_ms: 900,
+                sandboxed: true,
+            },
             LogEvent::SpawnFailed { kind: "not_found" },
             LogEvent::EnteredError {
                 reason: "crash_loop",
@@ -620,6 +644,10 @@ mod tests {
                 result: "leaked",
                 first: Some("tcp"),
             },
+            LogEvent::DictationFailed {
+                id: crate::ids::id_from_parts(1, [0; 10]),
+                reason: "busy",
+            },
         ]
     }
 
@@ -654,6 +682,7 @@ mod tests {
             LogEvent::Suppressed { .. } => 24,
             LogEvent::HistoryCleared { .. } => 25,
             LogEvent::SandboxChecked { .. } => 26,
+            LogEvent::DictationFailed { .. } => 27,
         }
     }
 
@@ -662,7 +691,7 @@ mod tests {
         let mut seen: Vec<usize> = all_events().iter().map(kind).collect();
         seen.sort_unstable();
         seen.dedup();
-        assert_eq!(seen, (0..27).collect::<Vec<_>>());
+        assert_eq!(seen, (0..28).collect::<Vec<_>>());
     }
 
     #[test]

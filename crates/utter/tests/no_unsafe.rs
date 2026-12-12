@@ -1,5 +1,5 @@
 //! Unsafe code is allowed only in the files listed in `ALLOWED` (Stage A's two audited
-//! system calls; Stage B adds `mic_permission.rs` in M4). Anywhere else, unsafe blocks,
+//! system calls; Stage B M4 adds the keyboard layout lookup for ⌘V). Anywhere else, unsafe blocks,
 //! unsafe functions and the objc2 macros that hide unsafe code fail this test (plan
 //! C10). The workspace lint `unsafe_code = "deny"` is the first guard; this one also
 //! catches a file that turns the lint off.
@@ -12,6 +12,8 @@ const ALLOWED: &[&str] = &[
     "crates/utter/src/peer.rs",
     // task_info: the worker's memory footprint.
     "crates/utter-daemon/src/memory.rs",
+    // Carbon UCKeyTranslate: which key types "v" with ⌘ in the current layout (user call).
+    "crates/utter-app/src/macos/keyboard_layout.rs",
 ];
 
 /// Words that count as unsafe code wherever they appear outside comments and strings:

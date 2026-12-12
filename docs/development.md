@@ -49,11 +49,33 @@ Every test runs headless (tests use their own `UTTER_HOME`).
 - Menu texts are fixed per state (`menu::view`); the menu is changed only where a value
   changed (`menu::changes`). The icons are `crates/utter-app/assets/menu-*.png`, drawn by
   `python3 packaging/icon/draw.py --menu <dir>`.
-- Unsafe code: none in `utter-app` (plan C10); `crates/utter/tests/no_unsafe.rs` allows it
-  only in `peer.rs` and `memory.rs`, and bans the objc2 macros that hide it.
-- Step 4 (dictation) plugs in here: a key tap and microphone on the main thread's run
-  loop, dictations sent to the daemon over an in-process channel, saved to history with
-  `source = dictation` (the only entries history keeps).
+- Unsafe code: `crates/utter/tests/no_unsafe.rs` allows it only in `peer.rs`,
+  `memory.rs` and `utter-app/src/macos/keyboard_layout.rs` (Carbon's layout lookup for
+  ⌘V), and bans the objc2 macros that hide it (plan C10).
+
+## Dictation
+
+```
+key tap thread ──Input──┐
+watch thread ───────────┤ (Tick, KeyNotHeld, SessionLost)
+mic thread ── MicFailed ┤──► main queue: dictation::Flow ──► daemon (in-process channel)
+daemon reply ───────────┘                                ◄── Transcribed
+```
+
+- The decisions are plain Rust, tested without a Mac session: `ptt.rs` (the hold),
+  `keys.rs` (what a tap event means), `dictation.rs` (the flow, over the `Env` trait),
+  `output.rs` (typing and the clipboard), `menu.rs`. `macos/` only does the calls.
+- Threads: `utter-keytap` runs a listen-only FlagsChanged tap for utter's whole life
+  (re-created up to 20 times if macOS switches it off); `utter-grace` makes a KeyDown tap
+  only during a hold's first second and polls every 50 ms for its end, so there is never
+  more than one and none outside a hold; `utter-watch` checks every 50 ms during a hold
+  (1 s otherwise) that Right Option is still down, the screen unlocked and the Mac awake;
+  `utter-mic` opens the microphone per hold through handy-recorder; `utter-clipboard`
+  reads the clipboard with a 500 ms limit.
+- The daemon side is `utter-daemon/src/dictation.rs`: the same checks and worker as an
+  API request, waits up to 60 s behind another app's job, saved to history with
+  `source = dictation` (client `utter`) unless nothing was heard. Quitting drops a
+  running dictation.
 
 ## The worker sandbox
 
@@ -80,6 +102,12 @@ cache, since inside the sandbox it cannot read utter.app's own Info.plist.
 - A model on the CPU inside the sandbox, a `sandbox-exec` that cannot start, or crashes
   before any sandboxed load are the `error` state (`ErrorReason::Sandbox`, `SandboxCpu`),
   never a silent fallback.
+
+- sysctl reads are a named list. A refused one does not crash the worker, it silently
+  falls back (a wrong CPU count, say), so after an engine or macOS update, check for
+  refusals: run `just test-model`, then
+  `/usr/bin/log show --last 10m --predicate 'sender == "Sandbox" AND eventMessage CONTAINS "sysctl"' | grep 'utter('`
+  (`/usr/bin/log`: zsh has its own `log`). Add any name it shows to `worker.sb`.
 
 ## Real-model tests
 
