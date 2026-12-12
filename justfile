@@ -64,8 +64,8 @@ model-memory-free:
 install:
     scripts/bundle.sh
 
-# Remove utter: login service, permissions, app and command link. Asks before deleting
-# the signing keychain and ~/.utter.
+# Remove utter: login service, permissions, app, command link and ~/.utter (models,
+# settings, history, client tokens). Asks before deleting the signing keychain.
 uninstall:
     scripts/uninstall.sh
 
