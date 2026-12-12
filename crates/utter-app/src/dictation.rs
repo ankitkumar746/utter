@@ -224,10 +224,18 @@ impl Flow {
 
     /// Whether a failure happened less than [`FAIL_ICON`] before `now`.
     pub fn recent_failure(&self, now: Instant) -> bool {
-        self.failed.is_some()
-            && self
-                .failed_at
-                .is_some_and(|at| now.saturating_duration_since(at) < FAIL_ICON)
+        self.failed_within(now, FAIL_ICON)
+    }
+
+    /// Whether the last dictation failed less than `window` before `now`.
+    pub fn failed_within(&self, now: Instant, window: Duration) -> bool {
+        self.failed_at()
+            .is_some_and(|at| now.saturating_duration_since(at) < window)
+    }
+
+    /// When the last dictation failed (none once a new hold starts).
+    pub fn failed_at(&self) -> Option<Instant> {
+        self.failed.and(self.failed_at)
     }
 
     /// Text that could not be typed (until the next dictation).

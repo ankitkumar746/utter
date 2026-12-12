@@ -595,6 +595,27 @@ fn a_failure_is_recent_for_a_few_seconds() {
 }
 
 #[test]
+fn a_failure_can_be_asked_about_for_any_window() {
+    let mut t = T::new(true);
+    let three = Duration::from_secs(3);
+    assert!(!t.flow.failed_within(t.now, three));
+    assert_eq!(t.flow.failed_at(), None);
+    t.dictate();
+    t.ev(Event::Transcribed(1, Err(DictationError::Empty)));
+    let first = t.flow.failed_at().expect("failed");
+    assert!(t.flow.failed_within(t.now, three));
+    assert!(!t.flow.failed_within(t.now + three, three));
+    assert!(
+        t.flow.recent_failure(t.now + three),
+        "the icon's window is longer"
+    );
+    t.key(Input::TriggerDown);
+    assert!(!t.flow.failed_within(t.now, three), "a new hold clears it");
+    assert_eq!(t.flow.failed_at(), None);
+    let _ = first;
+}
+
+#[test]
 fn a_second_text_waits_for_the_first_restore_and_old_timers_are_ignored() {
     let mut t = T::new(true);
     t.dictate();
