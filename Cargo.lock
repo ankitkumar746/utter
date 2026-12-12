@@ -1313,8 +1313,12 @@ dependencies = [
  "objc2-core-graphics",
  "objc2-foundation",
  "png",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
  "tray-icon",
+ "utter-core",
  "utter-daemon",
 ]
 

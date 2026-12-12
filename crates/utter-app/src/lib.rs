@@ -8,6 +8,7 @@ mod icons;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod menu;
+pub mod permissions;
 
 #[cfg(target_os = "macos")]
 pub use run::{exit_process, run_menu};

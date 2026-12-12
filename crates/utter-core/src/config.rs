@@ -44,6 +44,12 @@ pub struct Config {
     /// Run the speech worker inside its sandbox (no network, no files but the model).
     /// Off only to get going again when a macOS update breaks the sandbox.
     pub worker_sandbox: bool,
+    /// Push-to-talk dictation on Right Option (needs the menu bar app).
+    pub dictation: bool,
+    /// Start, stop and failure sounds for dictation.
+    pub sounds: bool,
+    /// Where a dictation goes: typed into the focused app, or only the clipboard.
+    pub dictation_output: Output,
 }
 
 impl Default for Config {
@@ -62,6 +68,9 @@ impl Default for Config {
             memory_limit_mb: 1536,
             max_connections: 3,
             worker_sandbox: true,
+            dictation: true,
+            sounds: true,
+            dictation_output: Output::Type,
         }
     }
 }
@@ -88,6 +97,26 @@ impl LogLevel {
             LogLevel::Warn => "warn",
             LogLevel::Info => "info",
             LogLevel::Debug => "debug",
+        }
+    }
+}
+
+/// Where a dictation's text goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Output {
+    /// Typed into the focused app (clipboard + ⌘V, the clipboard restored).
+    Type,
+    /// Only put on the clipboard.
+    Clipboard,
+}
+
+impl Output {
+    /// The value as written in settings.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Output::Type => "type",
+            Output::Clipboard => "clipboard",
         }
     }
 }
@@ -168,6 +197,9 @@ const RULES: &[(&str, &str)] = &[
     ("memory_limit_mb", "must be greater than memory_target_mb"),
     ("max_connections", "must be 2 to 64"),
     ("worker_sandbox", "must be true or false"),
+    ("dictation", "must be true or false"),
+    ("sounds", "must be true or false"),
+    ("dictation_output", "must be type or clipboard"),
 ];
 
 fn rule_of(key: &str) -> Option<(&'static str, &'static str)> {
@@ -210,6 +242,8 @@ pub enum Kind {
     Level,
     /// A model ID (set with `utter models use`).
     Model,
+    /// `type` or `clipboard`.
+    Output,
 }
 
 /// One setting: its key, kind and a line for people.
@@ -254,6 +288,21 @@ pub const SETTINGS: &[Setting] = &[
         key: "notifications",
         kind: Kind::Bool,
         about: "show a notification when utter has a problem",
+    },
+    Setting {
+        key: "dictation",
+        kind: Kind::Bool,
+        about: "hold Right Option to dictate (with the menu bar icon)",
+    },
+    Setting {
+        key: "dictation_output",
+        kind: Kind::Output,
+        about: "type: typed where you are; clipboard: only copied",
+    },
+    Setting {
+        key: "sounds",
+        kind: Kind::Bool,
+        about: "sounds when dictation starts, stops or fails",
     },
     Setting {
         key: "worker_sandbox",
@@ -319,6 +368,13 @@ pub fn value_text(setting: &Setting, input: &str) -> Result<String, String> {
                 setting.key
             )),
         },
+        Kind::Output => match input {
+            "type" | "clipboard" => Ok(format!("\"{input}\"")),
+            _ => Err(format!(
+                "'{}' takes type or clipboard, not '{input}'",
+                setting.key
+            )),
+        },
         Kind::Model => input
             .parse::<ModelId>()
             .map(|id| format!("\"{id}\""))
@@ -343,6 +399,9 @@ impl Config {
             "memory_limit_mb" => self.memory_limit_mb.to_string(),
             "max_connections" => self.max_connections.to_string(),
             "worker_sandbox" => self.worker_sandbox.to_string(),
+            "dictation" => self.dictation.to_string(),
+            "sounds" => self.sounds.to_string(),
+            "dictation_output" => self.dictation_output.as_str().to_owned(),
             _ => return None,
         })
     }
@@ -750,6 +809,27 @@ mod tests {
         assert!(!off.worker_sandbox);
         assert_eq!(off.value_of("worker_sandbox").as_deref(), Some("false"));
         assert!(parse_config("worker_sandbox = 1\n").is_err());
+    }
+
+    #[test]
+    fn dictation_settings_default_on_and_typed() {
+        let c = Config::default();
+        assert!(c.dictation && c.sounds);
+        assert_eq!(c.dictation_output, Output::Type);
+        let set =
+            parse_config("dictation = false\nsounds = false\ndictation_output = \"clipboard\"\n")
+                .expect("parse");
+        assert!(!set.dictation && !set.sounds);
+        assert_eq!(set.dictation_output, Output::Clipboard);
+        assert_eq!(
+            set.value_of("dictation_output").as_deref(),
+            Some("clipboard")
+        );
+        assert_eq!(set.value_of("dictation").as_deref(), Some("false"));
+        assert!(parse_config("dictation_output = \"paste\"\n").is_err());
+        let v = |k: &str, input: &str| value_text(setting(k).expect(k), input);
+        assert_eq!(v("dictation_output", "type").expect("type"), "\"type\"");
+        assert!(v("dictation_output", "paste").is_err_and(|e| e.contains("type or clipboard")));
     }
 
     #[test]
