@@ -145,7 +145,7 @@ fn dictation_line(d: &Dictation) -> (&'static str, Option<Icon>) {
     }
 }
 
-fn failure_text(f: Failure) -> &'static str {
+pub(crate) fn failure_text(f: Failure) -> &'static str {
     match f {
         Failure::Mic(MicError::Denied) => "Dictation failed: microphone access is off",
         Failure::Mic(MicError::NoDevice) => "Dictation failed: no microphone",

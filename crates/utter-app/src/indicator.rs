@@ -4,6 +4,9 @@
 use std::f32::consts::TAU;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use crate::dictation::{Failure, Phase};
 
 /// Bars in the listening view.
 pub const BAR_COUNT: usize = 9;
@@ -13,6 +16,66 @@ pub const BAR_MAX: f32 = 20.0;
 /// The bars' colours, left to right.
 pub const TEAL: (u8, u8, u8) = (24, 150, 160);
 pub const INDIGO: (u8, u8, u8) = (150, 140, 255);
+
+/// What the capsule shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Show {
+    /// Nothing (no window on screen, no timer).
+    Hidden,
+    /// Recording while the model loads.
+    Loading,
+    /// Recording: bars follow the voice.
+    Listening,
+    /// Waiting for the text: three pulsing dots.
+    Transcribing,
+    /// A short message, with the logo red when `failed`.
+    Message { text: &'static str, failed: bool },
+}
+
+/// Shown while the model loads when macOS's Reduce motion is on (user, 2026-12-12).
+pub const LOADING_TEXT: &str = "loading…";
+
+/// What to show for the dictation `phase` (`None`: dictation not running);
+/// `failed_recently`: the last failure is less than [`MESSAGE_FOR`] old.
+pub fn show(phase: Option<Phase>, failed_recently: bool) -> Show {
+    match phase {
+        None | Some(Phase::Off | Phase::Idle) => Show::Hidden,
+        Some(Phase::Loading) => Show::Loading,
+        Some(Phase::Listening) => Show::Listening,
+        Some(Phase::Transcribing) => Show::Transcribing,
+        Some(Phase::Failed(f)) if failed_recently => Show::Message {
+            text: crate::menu::failure_text(f),
+            // The text was typed; only the clipboard was not put back.
+            failed: f != Failure::ClipboardNotRestored,
+        },
+        Some(Phase::Failed(_)) => Show::Hidden,
+    }
+}
+
+/// How long a message stays (user, 2026-12-12: about 3 s).
+pub const MESSAGE_FOR: Duration = Duration::from_secs(3);
+
+/// The capsule's size in points: its usual width, height, and widest for a message.
+pub const WIDTH: f64 = 170.0;
+pub const HEIGHT: f64 = 38.0;
+pub const MAX_WIDTH: f64 = 360.0;
+/// Where a message's text starts (right of the logo), and the room kept after it.
+pub const TEXT_X: f64 = 44.0;
+pub const TEXT_RIGHT: f64 = 16.0;
+
+/// The capsule's width: the usual one, or wider for a message `text_width` points wide,
+/// up to [`MAX_WIDTH`] (the text is then cut short with "…").
+pub fn capsule_width(text_width: Option<f64>) -> f64 {
+    match text_width {
+        Some(w) if w.is_finite() && w > 0.0 => (TEXT_X + w + TEXT_RIGHT).clamp(WIDTH, MAX_WIDTH),
+        _ => WIDTH,
+    }
+}
+
+/// How wide the text may be in a capsule `width` points wide.
+pub fn text_room(width: f64) -> f64 {
+    (width - TEXT_X - TEXT_RIGHT).max(0.0)
+}
 
 /// Loudness mapped to 0..1: −50 dBFS and below is 0, −10 dBFS and above is 1.
 const QUIET_DB: f32 = -50.0;
@@ -68,6 +131,12 @@ pub fn listening_height(i: usize, t: f32, level: f32) -> f32 {
     BAR_MIN + (BAR_MAX - BAR_MIN) * v
 }
 
+/// Loading: a bump travelling left to right, 0.9 s per pass.
+pub fn loading_height(i: usize, t: f32) -> f32 {
+    let phase = TAU * (t / 0.9) - i as f32 * 0.6;
+    (4.0 + 8.0 * phase.sin().max(0.0)).clamp(BAR_MIN, BAR_MAX)
+}
+
 /// Transcribing: each of three dots fades between 0.3 and 1.0, one after the other.
 pub fn dot_opacity(i: usize, t: f32) -> f32 {
     0.3 + 0.7 * (0.5 + 0.5 * (TAU * (t / 0.9) - i as f32 * 0.9).sin())
@@ -90,6 +159,60 @@ mod tests {
 
     fn sine(amplitude: f32, n: usize) -> Vec<f32> {
         (0..n).map(|i| amplitude * (i as f32 * 0.3).sin()).collect()
+    }
+
+    use crate::dictation::MicError;
+    use utter_daemon::dictation::DictationError;
+
+    #[test]
+    fn each_phase_has_its_view() {
+        assert_eq!(show(None, false), Show::Hidden);
+        assert_eq!(show(Some(Phase::Off), false), Show::Hidden);
+        assert_eq!(show(Some(Phase::Idle), false), Show::Hidden);
+        assert_eq!(show(Some(Phase::Loading), false), Show::Loading);
+        assert_eq!(show(Some(Phase::Listening), false), Show::Listening);
+        assert_eq!(show(Some(Phase::Transcribing), false), Show::Transcribing);
+    }
+
+    #[test]
+    fn failures_show_the_menus_words_while_recent() {
+        let empty = Phase::Failed(Failure::Daemon(DictationError::Empty));
+        assert_eq!(
+            show(Some(empty), true),
+            Show::Message {
+                text: "Heard nothing",
+                failed: true
+            }
+        );
+        assert_eq!(show(Some(empty), false), Show::Hidden, "after 3 s");
+        for f in [
+            Failure::SecureInput,
+            Failure::Mic(MicError::Lost),
+            Failure::Interrupted,
+            Failure::Daemon(DictationError::Busy),
+        ] {
+            let Show::Message { text, failed } = show(Some(Phase::Failed(f)), true) else {
+                panic!("{f:?} must show");
+            };
+            assert!(failed, "{f:?}");
+            assert_eq!(text, crate::menu::failure_text(f));
+        }
+    }
+
+    #[test]
+    fn a_clipboard_not_put_back_is_not_shown_as_a_failure() {
+        // The text was typed (user, 2026-12-12: white logo).
+        let Show::Message { failed, .. } =
+            show(Some(Phase::Failed(Failure::ClipboardNotRestored)), true)
+        else {
+            panic!("shown");
+        };
+        assert!(!failed);
+    }
+
+    #[test]
+    fn loading_says_so_in_words_when_motion_is_reduced() {
+        assert_eq!(LOADING_TEXT, "loading…");
     }
 
     #[test]
@@ -161,6 +284,37 @@ mod tests {
             v = next;
         }
         assert!(v > 0.99);
+    }
+
+    #[test]
+    fn loading_bump_stays_in_range_and_moves() {
+        for step in 0..300 {
+            let t = step as f32 / 30.0;
+            for i in 0..BAR_COUNT {
+                let h = loading_height(i, t);
+                assert!((BAR_MIN..=BAR_MAX).contains(&h), "{h}");
+            }
+        }
+        assert_ne!(loading_height(0, 0.2), loading_height(0, 0.5));
+    }
+
+    #[test]
+    fn the_capsule_grows_for_long_text_up_to_a_limit() {
+        assert_eq!(capsule_width(None), WIDTH, "no text: the bars' width");
+        assert_eq!(capsule_width(Some(40.0)), WIDTH, "short text fits");
+        let wide = capsule_width(Some(250.0));
+        assert!(wide > WIDTH && wide < MAX_WIDTH, "{wide}");
+        assert_eq!(wide, TEXT_X + 250.0 + TEXT_RIGHT);
+        assert_eq!(capsule_width(Some(900.0)), MAX_WIDTH);
+        assert_eq!(capsule_width(Some(f64::NAN)), WIDTH);
+    }
+
+    #[test]
+    fn the_text_never_runs_past_the_capsule() {
+        for w in [0.0, 40.0, 250.0, 900.0] {
+            let width = capsule_width(Some(w));
+            assert!(TEXT_X + text_room(width) + TEXT_RIGHT <= width + 0.001);
+        }
     }
 
     #[test]
