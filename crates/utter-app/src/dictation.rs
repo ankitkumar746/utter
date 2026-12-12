@@ -83,15 +83,16 @@ pub enum Event {
     Status(AppStatus),
     /// The daemon answered dictation `seq`.
     Transcribed(u64, Result<Dictated, DictationError>),
-    /// The microphone failed during a recording.
-    MicFailed,
+    /// The microphone could not open, or failed during a recording.
+    MicFailed(MicError),
     /// [`Env::restore_after`]'s time has come.
     RestoreDue,
 }
 
 /// Everything the flow acts on.
 pub trait Env {
-    /// Opens the microphone and starts recording.
+    /// Opens the microphone and starts recording. It may also fail later, through
+    /// [`Event::MicFailed`] (opening a device can take seconds).
     fn mic_open(&mut self) -> Result<(), MicError>;
     /// Stops recording: 16 kHz mono samples (what was captured before a failure too).
     fn mic_stop(&mut self) -> Result<Vec<i16>, MicError>;
@@ -185,6 +186,11 @@ impl Flow {
         }
     }
 
+    /// Whether a hold is in progress (the key watch runs fast only then).
+    pub fn key_active(&self) -> bool {
+        self.ptt.active()
+    }
+
     fn on(&self) -> bool {
         self.status.as_ref().is_none_or(|s| s.dictation.on)
     }
@@ -234,11 +240,13 @@ impl Flow {
                 }
                 self.deliver(env, result);
             }
-            Event::MicFailed => {
-                if matches!(self.hold, Hold::Recording { .. }) {
+            Event::MicFailed(e) => {
+                if let Hold::Recording { confirmed, .. } = self.hold {
                     env.mic_discard();
-                    self.hold = Hold::Refused(Failure::Mic(MicError::Lost));
-                    self.fail(env, Failure::Mic(MicError::Lost));
+                    self.hold = Hold::Refused(Failure::Mic(e));
+                    if confirmed {
+                        self.fail(env, Failure::Mic(e));
+                    }
                 }
             }
             Event::RestoreDue => {

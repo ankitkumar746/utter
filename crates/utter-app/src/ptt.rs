@@ -85,7 +85,12 @@ impl Default for Ptt {
 }
 
 impl Ptt {
-    /// Whether a hold is in progress (the microphone is open).
+    /// Whether the key is down for a hold (including after MAX_HOLD stopped it).
+    pub fn active(&self) -> bool {
+        self.state != State::Idle
+    }
+
+    /// Whether the microphone should be recording.
     pub fn recording(&self) -> bool {
         matches!(self.state, State::Pending { .. } | State::Held { .. })
     }

@@ -313,7 +313,7 @@ fn the_microphone_lost_mid_hold_drops_the_dictation_and_the_next_works() {
     let mut t = T::new(true);
     t.key(Input::TriggerDown);
     t.wait(TAP);
-    t.ev(Event::MicFailed);
+    t.ev(Event::MicFailed(MicError::Lost));
     assert!(t.env.has(&Call::MicDiscard));
     t.key(Input::TriggerUp);
     assert_eq!(t.flow.phase(), Phase::Failed(Failure::Mic(MicError::Lost)));
@@ -477,4 +477,39 @@ fn another_key_in_the_first_second_cancels_quietly() {
     t.wait(GRACE);
     t.key(Input::TriggerUp);
     assert!(!t.env.calls.iter().any(|c| matches!(c, Call::Send(..))));
+}
+
+#[test]
+fn a_mic_that_fails_to_open_after_key_down_fails_only_once_confirmed() {
+    let mut t = T::new(true);
+    t.key(Input::TriggerDown);
+    t.ev(Event::MicFailed(MicError::Denied));
+    assert!(t.env.sounds().is_empty(), "still possibly a tap");
+    t.wait(TAP);
+    assert_eq!(t.env.sounds(), vec![Sound::Fail]);
+    t.key(Input::TriggerUp);
+    assert_eq!(
+        t.flow.phase(),
+        Phase::Failed(Failure::Mic(MicError::Denied))
+    );
+    assert!(!t.env.calls.iter().any(|c| matches!(c, Call::Send(..))));
+}
+
+#[test]
+fn a_mic_failure_when_no_hold_is_ignored() {
+    let mut t = T::new(true);
+    t.ev(Event::MicFailed(MicError::Lost));
+    assert!(t.env.sounds().is_empty());
+    assert_eq!(t.flow.phase(), Phase::Idle);
+}
+
+#[test]
+fn the_key_watch_is_fast_only_during_a_hold() {
+    let mut t = T::new(true);
+    assert!(!t.flow.key_active());
+    t.key(Input::TriggerDown);
+    assert!(t.flow.key_active());
+    t.wait(TAP);
+    t.key(Input::TriggerUp);
+    assert!(!t.flow.key_active());
 }
