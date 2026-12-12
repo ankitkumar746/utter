@@ -527,6 +527,7 @@ async fn feed_status(
             phase,
             has_last,
             loaded: snap.loaded,
+            dictation: app.settings.load().dictation,
         };
         status.send_if_modified(|now| {
             let differs = now.as_ref() != Some(&next);
@@ -821,6 +822,11 @@ impl Daemon {
             body_window: self.opts.body_window,
             limit_cap: self.opts.limit_cap,
             notifications: c.notifications,
+            dictation: crate::app_status::DictationSettings {
+                on: c.dictation,
+                sounds: c.sounds,
+                output: c.dictation_output,
+            },
             ..ApiSettings::default()
         }));
         self.app.logger.set_level(c.log_level);

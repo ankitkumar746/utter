@@ -77,6 +77,8 @@ pub struct ApiSettings {
     pub limit_cap: Option<Duration>,
     /// Whether utter shows a notification when it enters `error`.
     pub notifications: bool,
+    /// The menu bar app's dictation settings.
+    pub dictation: crate::app_status::DictationSettings,
 }
 
 impl Default for ApiSettings {
@@ -91,6 +93,7 @@ impl Default for ApiSettings {
             load_estimate: crate::limit::DEFAULT_LOAD_ESTIMATE,
             limit_cap: None,
             notifications: true,
+            dictation: crate::app_status::DictationSettings::default(),
         }
     }
 }

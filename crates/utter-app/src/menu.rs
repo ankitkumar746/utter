@@ -120,6 +120,7 @@ mod tests {
             phase,
             has_last,
             loaded: false,
+            dictation: Default::default(),
         })
     }
 

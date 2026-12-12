@@ -75,6 +75,7 @@ pub fn build(first: &AppStatus, handle: ControlHandle, history: PathBuf) -> Resu
                     phase: DaemonPhase::Stopping,
                     has_last: false,
                     loaded: false,
+                    dictation: Default::default(),
                 });
             });
         } else if e.id == copy_id {

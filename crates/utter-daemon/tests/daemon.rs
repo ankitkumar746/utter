@@ -1570,3 +1570,19 @@ async fn the_app_sees_whether_the_model_is_loaded() {
     d.handle.shutdown();
     d.task.await.expect("join").expect("clean exit");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_app_follows_the_dictation_settings() {
+    let h = new_home(
+        "model = \"ok\"\nkeep_recordings = 3\ndictation = false\nsounds = false\ndictation_output = \"clipboard\"\n",
+        true,
+    );
+    let (d, link) = launch_with_app(options(&h.home)).await;
+    app_ready(&link).await;
+    let s = link.status.borrow().clone().expect("status");
+    assert!(!s.dictation.on);
+    assert!(!s.dictation.sounds);
+    assert_eq!(s.dictation.output, utter_core::config::Output::Clipboard);
+    d.handle.shutdown();
+    d.task.await.expect("join").expect("clean exit");
+}
