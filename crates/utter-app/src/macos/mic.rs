@@ -123,7 +123,10 @@ fn run(rx: mpsc::Receiver<Cmd>, hold: Arc<AtomicU64>, on_fail: OnFail, level: Le
         match cmd {
             Cmd::Open(id) => {
                 open = None;
+                // The old recorder is gone: start the new hold from silence.
+                level.set(0.0);
                 if hold.load(Ordering::SeqCst) != id {
+                    level.set(0.0);
                     continue; // already stopped or discarded
                 }
                 let fail = on_fail.clone();
@@ -160,12 +163,14 @@ fn run(rx: mpsc::Receiver<Cmd>, hold: Arc<AtomicU64>, on_fail: OnFail, level: Le
                         .map_err(|e| mic_error(e.kind())),
                     None => Err(MicError::Lost),
                 };
+                level.set(0.0);
                 let _ = reply.send(result);
             }
-            Cmd::Discard => open = None,
+            Cmd::Discard => {
+                open = None;
+                level.set(0.0);
+            }
         }
-        // After any old recorder is gone, so no old chunk sets it again.
-        level.set(0.0);
     }
 }
 

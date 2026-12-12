@@ -112,12 +112,14 @@ Hold **Right Option** and speak; let go and utter types the text where your curs
 - If utter cannot type the text, it says `Not pasted: use Copy last transcript`.
 - A small capsule at the bottom of the screen (above the Dock, on the display with the
   mouse pointer) shows what is happening: grey moving bars while the model loads, bars
-  that follow your voice while listening, pulsing dots while transcribing. When a
-  dictation gives no text, it shows why for 5 seconds with a red logo. It never takes
+  that follow your voice while listening, pulsing dots while transcribing. When
+  something goes wrong, it says what for 5 seconds with a red logo. It never takes
   the keyboard or clicks, does not move while shown, and is gone (nothing running)
   between dictations. With Reduce motion on (System Settings → Accessibility → Display)
-  it stands still and says `loading…` in words. It is left out of screenshots,
-  recordings and screen sharing unless `indicator_in_screen_capture` is on.
+  it stands still and says `loading…` in words. utter asks macOS to leave it out of
+  screenshots, recordings and screen sharing unless `indicator_in_screen_capture` is on;
+  some recording apps capture it anyway. It only ever shows utter's own fixed words,
+  never what you said.
 
 Dictation needs three permissions (`utter setup` gets them; skipped ones are asked by
 macOS at first use, or switched on in System Settings):

@@ -55,14 +55,14 @@ pub fn install(mtm: MainThreadMarker, level: Level) {
     PANEL.with(|slot| *slot.borrow_mut() = Some(panel));
 }
 
-/// Shows `what` (main thread). Does nothing before [`install`] or after [`remove`].
-pub fn set(what: Show) {
+/// Shows `what` (main thread). Does nothing before [`install`]. If the capsule is busy
+/// (AppKit re-entered it while drawing), `retry` runs on the next turn to work out the
+/// state again, so a stale one is never replayed.
+pub fn set(what: Show, retry: fn()) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
     let start = PANEL.with(|slot| {
-        // Busy only if AppKit re-entered us while drawing: try again on the next turn
-        // rather than panic on a double borrow.
         let Ok(mut guard) = slot.try_borrow_mut() else {
             return None;
         };
@@ -71,16 +71,14 @@ pub fn set(what: Show) {
             p.wanted = what;
             p.enter(what, mtm);
         }
-        let visible = p.frame();
-        let start = visible && !p.ticking;
-        p.ticking |= visible;
-        Some(start)
+        let animated = p.frame();
+        Some(p.ticker.shown(animated))
     });
     match start {
         Some(true) => after_main(FRAME, tick),
         Some(false) => {}
         None if PANEL.with(|slot| slot.try_borrow().is_err()) => {
-            DispatchQueue::main().exec_async(move || set(what));
+            DispatchQueue::main().exec_async(retry);
         }
         None => {}
     }
@@ -102,20 +100,9 @@ pub fn set_capturable(on: bool) {
     });
 }
 
-/// Hides and drops the capsule (the setting was turned off).
-pub fn remove() {
-    PANEL.with(|slot| {
-        if let Ok(mut guard) = slot.try_borrow_mut()
-            && let Some(p) = guard.take()
-        {
-            p.panel.orderOut(None);
-        }
-    });
-}
-
-/// Runs `f` on the main queue after `delay`. The only use of `after`, whose closure has no
-/// `'static` bound: this one requires it.
-fn after_main(delay: Duration, f: impl FnOnce() + Send + 'static) {
+/// Runs `f` on the main queue after `delay`. Use this, not `after` itself, whose closure
+/// has no `'static` bound: this one requires it.
+pub(crate) fn after_main(delay: Duration, f: impl FnOnce() + Send + 'static) {
     let when = DispatchTime::try_from(delay).unwrap_or(DispatchTime::NOW);
     let _ = DispatchQueue::main().after(when, f);
 }
@@ -128,9 +115,8 @@ fn tick() {
         };
         match guard.as_mut() {
             Some(p) => {
-                let visible = p.frame();
-                p.ticking = visible;
-                visible
+                let animated = p.frame();
+                p.ticker.ticked(animated)
             }
             None => false,
         }
@@ -155,7 +141,7 @@ struct Panel {
     bar_grey: CFRetained<CGColor>,
     wanted: Show,
     since: Instant,
-    ticking: bool,
+    ticker: indicator::Ticker,
     smoothed: f32,
     still: bool,
 }
@@ -265,7 +251,7 @@ impl Panel {
             bar_grey: rgba(GREY),
             wanted: Show::Hidden,
             since: Instant::now(),
-            ticking: false,
+            ticker: indicator::Ticker::default(),
             smoothed: 0.0,
             still: false,
         }
@@ -329,13 +315,13 @@ impl Panel {
         let bars_on = matches!(next, Show::Loading | Show::Listening);
         CATransaction::begin();
         CATransaction::setDisableActions(true);
-        for (i, bar) in self.bars.iter().enumerate() {
+        for (bar, colour) in self.bars.iter().zip(&self.bar_colours) {
             bar.setHidden(!bars_on);
             if next == Show::Loading {
                 bar.setBackgroundColor(Some(&self.bar_grey));
                 bar.setOpacity(0.55);
             } else {
-                bar.setBackgroundColor(Some(&self.bar_colours[i]));
+                bar.setBackgroundColor(Some(colour));
                 bar.setOpacity(1.0);
             }
             bar.setBounds(size_rect(BAR_WIDTH, CGFloat::from(BAR_MIN)));
@@ -382,27 +368,23 @@ impl Panel {
                 WIDTH
             }
         };
-        self.resize(width);
-        self.place(width, was_hidden, mtm);
+        self.resize_and_place(width, was_hidden, mtm);
         if was_hidden {
             // Shows it without activating utter or making it key.
             self.panel.orderFrontRegardless();
         }
     }
 
-    fn resize(&self, width: CGFloat) {
+    /// Sets the size and the place in one step (no frame drawn in between): bottom
+    /// centre, 15 pt above the Dock, on the screen with the mouse pointer when it
+    /// appears, then on the same screen (it does not follow the pointer).
+    fn resize_and_place(&self, width: CGFloat, appearing: bool, mtm: MainThreadMarker) {
         let rect = size_rect(width, HEIGHT);
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         self.root.setFrame(rect);
         CATransaction::commit();
         self.canvas.setFrame(rect);
-        self.panel.setContentSize(rect.size);
-    }
-
-    /// Bottom centre, 15 pt above the Dock: on the screen with the mouse pointer when it
-    /// appears, then on the same screen (it does not follow the pointer).
-    fn place(&self, width: CGFloat, appearing: bool, mtm: MainThreadMarker) {
         let screen = if appearing { None } else { self.panel.screen() };
         let screen = screen.or_else(|| {
             let mouse = NSEvent::mouseLocation();
@@ -414,15 +396,19 @@ impl Panel {
                 .or_else(|| NSScreen::mainScreen(mtm))
                 .or_else(|| screens.first().cloned())
         });
-        let Some(screen) = screen else {
-            return;
+        let origin = match screen {
+            // visibleFrame leaves out the Dock and the menu bar.
+            Some(screen) => {
+                let area = screen.visibleFrame();
+                NSPoint::new(
+                    indicator::centred_x(area.origin.x, area.size.width, width),
+                    (area.origin.y + GAP_ABOVE_DOCK).round(),
+                )
+            }
+            None => self.panel.frame().origin,
         };
-        // visibleFrame leaves out the Dock and the menu bar.
-        let area = screen.visibleFrame();
-        self.panel.setFrameOrigin(NSPoint::new(
-            (area.origin.x + (area.size.width - width) / 2.0).round(),
-            (area.origin.y + GAP_ABOVE_DOCK).round(),
-        ));
+        self.panel
+            .setFrame_display(NSRect::new(origin, rect.size), false);
     }
 }
 

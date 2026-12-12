@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use dispatch2::{DispatchQueue, DispatchTime};
+use dispatch2::DispatchQueue;
 use tokio::sync::{mpsc, oneshot};
 use utter_daemon::app_status::{AppStatus, DictationSettings};
 use utter_daemon::dictation::{DictationError, DictationMsg};
@@ -79,9 +79,7 @@ impl Env for MacEnv {
         (&mut self.pasteboard, &self.keys)
     }
     fn restore_after(&mut self, delay: Duration, timer: u64) {
-        if let Ok(when) = DispatchTime::try_from(delay) {
-            let _ = DispatchQueue::main().after(when, move || send(Event::RestoreDue(timer)));
-        }
+        super::indicator::after_main(delay, move || send(Event::RestoreDue(timer)));
     }
 }
 
@@ -148,7 +146,7 @@ fn handle(event: Event) {
         r.refresh_permissions();
         // A new failure: its message ends after MESSAGE_FOR.
         let failed_at = r.flow.failed_at();
-        let new_message = failed_at.is_some() && failed_at != r.message_for;
+        let new_message = indicator::new_message(failed_at, r.message_for);
         r.message_for = failed_at;
         Some((!was_recent && r.flow.recent_failure(now), new_message))
     });
@@ -158,14 +156,12 @@ fn handle(event: Event) {
     };
     super::tray::refresh();
     refresh_indicator();
-    if new_message && let Ok(when) = DispatchTime::try_from(indicator::MESSAGE_FOR) {
-        let _ = DispatchQueue::main().after(when, refresh_indicator);
+    if new_message {
+        super::indicator::after_main(indicator::MESSAGE_FOR, refresh_indicator);
     }
     if failed_now == Some(true) {
         // Calm the icon down once the failure is no longer recent.
-        if let Ok(when) = DispatchTime::try_from(FAIL_ICON) {
-            let _ = DispatchQueue::main().after(when, super::tray::refresh);
-        }
+        super::indicator::after_main(FAIL_ICON, super::tray::refresh);
     }
 }
 
@@ -182,7 +178,7 @@ fn refresh_indicator() {
             _ => Show::Hidden,
         })
     };
-    super::indicator::set(what);
+    super::indicator::set(what, refresh_indicator);
 }
 
 /// The menu's dictation side now (main thread). Before dictation starts, or when it
@@ -333,5 +329,5 @@ pub fn shutdown() {
             r.flow.shutdown(&mut r.env);
         }
     });
-    super::indicator::set(Show::Hidden);
+    super::indicator::set(Show::Hidden, refresh_indicator);
 }

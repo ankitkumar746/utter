@@ -602,7 +602,7 @@ fn a_failure_can_be_asked_about_for_any_window() {
     assert_eq!(t.flow.failed_at(), None);
     t.dictate();
     t.ev(Event::Transcribed(1, Err(DictationError::Empty)));
-    let first = t.flow.failed_at().expect("failed");
+    assert!(t.flow.failed_at().is_some());
     assert!(t.flow.failed_within(t.now, three));
     assert!(!t.flow.failed_within(t.now + three, three));
     assert!(
@@ -612,7 +612,6 @@ fn a_failure_can_be_asked_about_for_any_window() {
     t.key(Input::TriggerDown);
     assert!(!t.flow.failed_within(t.now, three), "a new hold clears it");
     assert_eq!(t.flow.failed_at(), None);
-    let _ = first;
 }
 
 #[test]

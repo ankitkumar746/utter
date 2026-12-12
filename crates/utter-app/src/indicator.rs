@@ -4,7 +4,7 @@
 use std::f32::consts::TAU;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::dictation::{Failure, Phase};
 
@@ -67,8 +67,44 @@ pub const TEXT_RIGHT: f64 = 16.0;
 /// up to [`MAX_WIDTH`] (the text is then cut short with "…").
 pub fn capsule_width(text_width: Option<f64>) -> f64 {
     match text_width {
-        Some(w) if w.is_finite() && w > 0.0 => (TEXT_X + w + TEXT_RIGHT).clamp(WIDTH, MAX_WIDTH),
+        // Whole points, so the rim stays sharp on a 1x display.
+        Some(w) if w.is_finite() && w > 0.0 => {
+            (TEXT_X + w.ceil() + TEXT_RIGHT).clamp(WIDTH, MAX_WIDTH)
+        }
         _ => WIDTH,
+    }
+}
+
+/// The capsule's left edge: centred in an area starting at `area_x`, `area_width` wide,
+/// on a whole point.
+pub fn centred_x(area_x: f64, area_width: f64, width: f64) -> f64 {
+    (area_x + (area_width - width) / 2.0).round()
+}
+
+/// Whether a failure needs a message timer: `failed_at` is the flow's last failure,
+/// `timed` the one whose timer is already set.
+pub fn new_message(failed_at: Option<Instant>, timed: Option<Instant>) -> bool {
+    failed_at.is_some() && failed_at != timed
+}
+
+/// The chain of frame timers: at most one runs, and only while something moves.
+#[derive(Debug, Default)]
+pub struct Ticker {
+    ticking: bool,
+}
+
+impl Ticker {
+    /// After a change was drawn: whether to start a chain (`animated`: it moves).
+    pub fn shown(&mut self, animated: bool) -> bool {
+        let start = animated && !self.ticking;
+        self.ticking |= animated;
+        start
+    }
+
+    /// On a timer: whether to set the next one.
+    pub fn ticked(&mut self, animated: bool) -> bool {
+        self.ticking = animated;
+        animated
     }
 }
 
@@ -190,6 +226,7 @@ mod tests {
             Failure::Mic(MicError::Lost),
             Failure::Interrupted,
             Failure::Daemon(DictationError::Busy),
+            Failure::NotDelivered(crate::output::Reason::NoPostAccess),
         ] {
             let Show::Message { text, failed } = show(Some(Phase::Failed(f)), true) else {
                 panic!("{f:?} must show");
@@ -211,13 +248,32 @@ mod tests {
     }
 
     #[test]
-    fn a_message_stays_five_seconds() {
-        assert_eq!(MESSAGE_FOR, Duration::from_secs(5));
+    fn each_new_failure_gets_its_own_message_timer() {
+        let t0 = std::time::Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        assert!(!new_message(None, None), "no failure");
+        assert!(new_message(Some(t0), None), "first failure");
+        assert!(!new_message(Some(t0), Some(t0)), "already timed");
+        assert!(new_message(Some(t1), Some(t0)), "a second failure in a row");
+        assert!(!new_message(None, Some(t0)), "cleared by a new hold");
     }
 
     #[test]
-    fn loading_says_so_in_words_when_motion_is_reduced() {
-        assert_eq!(LOADING_TEXT, "loading…");
+    fn only_one_frame_chain_runs_and_it_stops_when_nothing_moves() {
+        let mut t = Ticker::default();
+        assert!(t.shown(true), "starts a chain");
+        assert!(!t.shown(true), "never a second one");
+        assert!(t.ticked(true), "goes on while animated");
+        assert!(!t.ticked(false), "stops when hidden or still");
+        assert!(!t.shown(false), "still: no chain");
+        assert!(t.shown(true), "animated again: a new chain");
+    }
+
+    #[test]
+    fn the_capsule_is_centred_on_whole_points() {
+        assert_eq!(centred_x(0.0, 1440.0, 170.0), 635.0);
+        assert_eq!(centred_x(1440.0, 1920.0, 171.0), 1440.0 + 875.0);
+        assert_eq!(centred_x(-1920.0, 1920.0, 360.0), -1920.0 + 780.0);
     }
 
     #[test]
@@ -312,6 +368,11 @@ mod tests {
         assert_eq!(wide, TEXT_X + 250.0 + TEXT_RIGHT);
         assert_eq!(capsule_width(Some(900.0)), MAX_WIDTH);
         assert_eq!(capsule_width(Some(f64::NAN)), WIDTH);
+        assert_eq!(
+            capsule_width(Some(250.3)),
+            TEXT_X + 251.0 + TEXT_RIGHT,
+            "whole points"
+        );
     }
 
     #[test]
