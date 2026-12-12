@@ -16,7 +16,7 @@ const TAIL_BYTES: u64 = 4 << 20;
 /// How often `-f` looks for new lines.
 const FOLLOW_EVERY: Duration = Duration::from_millis(250);
 
-fn log_file(home: &UtterHome, n: u32) -> PathBuf {
+pub(crate) fn log_file(home: &UtterHome, n: u32) -> PathBuf {
     let dir = home.logs_dir();
     if n == 0 {
         dir.join("utter.log")
@@ -33,7 +33,7 @@ fn open(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// The last whole lines of one file (at most `TAIL_BYTES` back).
-fn last_lines(path: &Path) -> Vec<String> {
+pub(crate) fn last_lines(path: &Path) -> Vec<String> {
     let Ok(mut file) = open(path) else {
         return Vec::new();
     };

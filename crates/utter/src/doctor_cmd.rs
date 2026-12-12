@@ -97,6 +97,7 @@ pub fn check(d: &Doctor<'_>, progress: &mut dyn Write) -> Vec<Finding> {
     model(d, config.as_ref(), progress, &mut f);
     running(d, &mut f);
     sandbox(d, config.as_ref(), safe.is_ok(), &mut f);
+    load_times(d, &mut f);
     service(d, &mut f);
     match d.pressure {
         "normal" => f.ok("memory", "macOS memory pressure is normal".into()),
@@ -396,6 +397,68 @@ fn model(
                 Some(format!("utter models download {id}")),
             );
         }
+    }
+}
+
+/// How many recent sandboxed loads are compared.
+const LOADS_KEPT: usize = 5;
+/// A load this many times the usual one is reported.
+const SLOW_FACTOR: u64 = 3;
+
+/// The load times (ms) of the last sandboxed model loads in `lines`, oldest first.
+fn sandboxed_load_times(lines: &[String]) -> Vec<u64> {
+    let times: Vec<u64> = lines
+        .iter()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["event"] == "model_loaded" && v["sandboxed"] == true)
+        .filter_map(|v| v["load_ms"].as_u64())
+        .collect();
+    times[times.len().saturating_sub(LOADS_KEPT)..].to_vec()
+}
+
+/// `(last, usual)` when the last load took over 3× the median of at least three
+/// earlier ones.
+fn slow_load(times: &[u64]) -> Option<(u64, u64)> {
+    let (&last, earlier) = times.split_last()?;
+    if earlier.len() < 3 {
+        return None;
+    }
+    let mut sorted = earlier.to_vec();
+    sorted.sort_unstable();
+    let usual = sorted[sorted.len() / 2];
+    (last > usual * SLOW_FACTOR).then_some((last, usual))
+}
+
+fn seconds(ms: u64) -> String {
+    format!("{:.1} s", ms as f64 / 1000.0)
+}
+
+/// How long the model took to load in the sandbox lately (M3 carried item): a sudden
+/// slow load can mean the sandbox now blocks something the GPU needs.
+fn load_times(d: &Doctor<'_>, f: &mut Findings) {
+    let mut lines = crate::log_cmd::last_lines(&crate::log_cmd::log_file(d.home, 1));
+    lines.extend(crate::log_cmd::last_lines(&crate::log_cmd::log_file(
+        d.home, 0,
+    )));
+    let times = sandboxed_load_times(&lines);
+    let Some(&last) = times.last() else { return };
+    match slow_load(&times) {
+        Some((last, usual)) => f.note(
+            "model load",
+            format!(
+                "the last model load took {}, the usual is {}",
+                seconds(last),
+                seconds(usual)
+            ),
+            Some(
+                "if this repeats, run `utter doctor` again and check `utter status` for the GPU"
+                    .into(),
+            ),
+        ),
+        None => f.ok(
+            "model load",
+            format!("the last model load took {} in the sandbox", seconds(last)),
+        ),
     }
 }
 
@@ -1484,5 +1547,60 @@ mod tests {
         let (_, r, loaded, _) = run_engine(&doctor_for(&home, &list), "the quick brown fox");
         assert!(r.is_err_and(|e| e.0.contains("not private")), "refused");
         assert!(!loaded);
+    }
+
+    fn loaded(ms: u64, sandboxed: bool) -> String {
+        format!(
+            r#"{{"ts":"2026-12-12T10:00:00Z","level":"info","event":"model_loaded","load_ms":{ms},"sandboxed":{sandboxed}}}"#
+        )
+    }
+
+    #[test]
+    fn load_times_are_the_last_five_sandboxed_loads() {
+        let mut lines = vec!["not json".to_owned(), loaded(100, false)];
+        lines.extend([900, 1000, 1100, 1200, 1300, 1400].map(|ms| loaded(ms, true)));
+        assert_eq!(
+            sandboxed_load_times(&lines),
+            vec![1000, 1100, 1200, 1300, 1400]
+        );
+    }
+
+    #[test]
+    fn a_load_three_times_the_usual_is_slow() {
+        assert_eq!(slow_load(&[1000, 1000, 1000, 3100]), Some((3100, 1000)));
+        assert_eq!(slow_load(&[1000, 1000, 1000, 2900]), None);
+        assert_eq!(slow_load(&[1000, 3100]), None, "too few loads to judge");
+    }
+
+    #[test]
+    fn doctor_reports_sandboxed_load_times_and_warns_when_slow() {
+        let (_d, home) = home();
+        let list = test_list();
+        set_up(&home, &list);
+        std::fs::create_dir_all(home.logs_dir()).expect("logs");
+        let log = [1000, 1000, 1000, 1000, 4000]
+            .map(|ms| loaded(ms, true))
+            .join("\n");
+        std::fs::write(home.logs_dir().join("utter.log"), log + "\n").expect("log");
+        let f = check(&doctor_for(&home, &list), &mut std::io::sink());
+        let load = f
+            .iter()
+            .find(|f| f.check == "model load")
+            .expect("model load");
+        assert_eq!(load.level, Level::Note);
+        assert!(load.detail.contains("4.0 s"), "{}", load.detail);
+        assert!(load.detail.contains("1.0 s"), "{}", load.detail);
+    }
+
+    #[test]
+    fn doctor_is_quiet_about_normal_load_times() {
+        let (_d, home) = home();
+        let list = test_list();
+        set_up(&home, &list);
+        std::fs::create_dir_all(home.logs_dir()).expect("logs");
+        let log = [1000, 1100, 900].map(|ms| loaded(ms, true)).join("\n");
+        std::fs::write(home.logs_dir().join("utter.log"), log + "\n").expect("log");
+        let f = check(&doctor_for(&home, &list), &mut std::io::sink());
+        assert_eq!(level(&f, "model load"), Level::Ok);
     }
 }

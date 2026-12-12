@@ -236,6 +236,8 @@ pub enum Event {
     Loaded {
         /// How long the load took.
         load_ms: u64,
+        /// Whether the worker ran in its sandbox.
+        sandboxed: bool,
     },
     /// A job finished.
     JobDone {
@@ -1252,7 +1254,10 @@ impl Owner {
                     w.loaded = Some(spec.model_id.clone());
                 }
                 self.info = Some(info);
-                self.event(Event::Loaded { load_ms });
+                self.event(Event::Loaded {
+                    load_ms,
+                    sandboxed: self.sandbox_on,
+                });
                 self.publish();
                 Ok(load_ms)
             }

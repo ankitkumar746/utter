@@ -1234,7 +1234,9 @@ async fn pump_events(
                     pid: pid.unwrap_or(0),
                 },
             ),
-            Event::Loaded { load_ms } => (LogLevel::Info, LogEvent::ModelLoaded { load_ms }),
+            Event::Loaded { load_ms, sandboxed } => {
+                (LogLevel::Info, LogEvent::ModelLoaded { load_ms, sandboxed })
+            }
             Event::JobDone { .. } => continue,
             Event::WorkerExited { cause, status } => (
                 LogLevel::Info,

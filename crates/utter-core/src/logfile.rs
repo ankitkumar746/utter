@@ -108,6 +108,8 @@ pub enum LogEvent {
     ModelLoaded {
         /// Time the load took.
         load_ms: u64,
+        /// Whether the worker ran in its sandbox (doctor compares these loads).
+        sandboxed: bool,
     },
     /// The worker program could not be started.
     SpawnFailed {
@@ -188,6 +190,7 @@ pub enum LogEvent {
 enum Value<'a> {
     Str(&'a str),
     Num(u64),
+    Bool(bool),
     Null,
 }
 
@@ -286,7 +289,10 @@ impl LogEvent {
                 ("code", opt_num(*code)),
                 ("signal", opt_num(*signal)),
             ],
-            LogEvent::ModelLoaded { load_ms } => vec![("load_ms", Value::Num(*load_ms))],
+            LogEvent::ModelLoaded { load_ms, sandboxed } => vec![
+                ("load_ms", Value::Num(*load_ms)),
+                ("sandboxed", Value::Bool(*sandboxed)),
+            ],
             LogEvent::SpawnFailed { kind } => vec![("kind", Value::Str(kind))],
             LogEvent::EnteredError { reason } | LogEvent::ModelRefused { reason } => {
                 vec![("reason", Value::Str(reason))]
@@ -355,6 +361,7 @@ pub fn format_line(at: OffsetDateTime, level: LogLevel, event: &LogEvent) -> Str
                 out.push('"');
             }
             Value::Num(n) => out.push_str(&n.to_string()),
+            Value::Bool(b) => out.push_str(if b { "true" } else { "false" }),
             Value::Null => out.push_str("null"),
         }
     }
@@ -593,7 +600,10 @@ mod tests {
                 code: None,
                 signal: Some(9),
             },
-            LogEvent::ModelLoaded { load_ms: 900 },
+            LogEvent::ModelLoaded {
+                load_ms: 900,
+                sandboxed: true,
+            },
             LogEvent::SpawnFailed { kind: "not_found" },
             LogEvent::EnteredError {
                 reason: "crash_loop",

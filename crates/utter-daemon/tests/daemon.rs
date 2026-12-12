@@ -1645,3 +1645,18 @@ fn only_one_dictation_waits_behind_the_running_one() {
         "the queue holds one"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_model_load_is_logged_with_whether_it_was_sandboxed() {
+    let h = new_home(GOOD, true);
+    let (d, link) = launch_with_app(options(&h.home)).await;
+    app_ready(&link).await;
+    dictate(&link, &[0; 16_000]).await.expect("dictated");
+    d.handle.shutdown();
+    d.task.await.expect("join").expect("clean exit");
+    assert_eq!(
+        log_count(&h.home, r#""event":"model_loaded""#),
+        log_count(&h.home, r#""sandboxed":false"#)
+    );
+    assert!(log_count(&h.home, r#""event":"model_loaded""#) >= 1);
+}
