@@ -116,8 +116,8 @@ The first time, macOS asks for three permissions:
 After allowing Input Monitoring or Accessibility, run `utter restart`: macOS tells a
 running app about these two only when it starts again.
 
-Settings: `dictation` (on), `sounds` (on), `dictation_output` (`type`, or `clipboard` to
-only copy the text). Dictation needs the menu bar icon: without it (`--no-ui`, after a
+Settings: `dictation` (on), `sounds` (on), `dictation_output` (`type`; `clipboard` to
+only copy the text; `type_and_copy` to type it and leave it on the clipboard). Dictation needs the menu bar icon: without it (`--no-ui`, after a
 menu crash) it is off.
 
 ## Using utter
@@ -184,7 +184,7 @@ transcriptions and `utter status` says what is wrong.
 | `use_hints` | false | Pass apps' vocabulary hints to the model |
 | `dictation` | true | Push-to-talk dictation with Right Option |
 | `sounds` | true | Sounds when dictation starts, stops and fails |
-| `dictation_output` | type | `type` types the text; `clipboard` only copies it |
+| `dictation_output` | type | `type` types the text (your clipboard is put back); `clipboard` only copies it; `type_and_copy` types it and leaves it on the clipboard as a normal copy (replacing what was there; it can sync to your other devices) |
 | `notifications` | true | A macOS notification when utter has a problem |
 | `log_level` | info | Lowest level written to the log |
 | `log_max_files`, `log_max_size_mb` | 5, 5 | Log files kept, and the size of each |

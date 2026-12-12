@@ -129,13 +129,33 @@ pub enum Restored {
     NotSaved,
     /// It held a password manager's concealed content: emptied, not restored.
     Cleared,
+    /// `type_and_copy`: the typed text was left on the clipboard as a normal copy.
+    Kept,
+}
+
+/// What happens once the typed text has been pasted.
+#[derive(PartialEq, Eq)]
+enum After {
+    /// Put the user's clipboard back.
+    Restore(Snapshot),
+    /// Leave this text as a normal (syncing) copy.
+    Keep(String),
+}
+
+impl std::fmt::Debug for After {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            After::Restore(s) => f.debug_tuple("Restore").field(s).finish(),
+            After::Keep(t) => write!(f, "Keep([{} chars])", t.chars().count()),
+        }
+    }
 }
 
 /// The output queue's state: at most one restore pending. A new paste first restores the
 /// pending one, so it never saves utter's own text as "the user's clipboard".
 #[derive(Debug, Default)]
 pub struct Output {
-    pending: Option<(i64, Snapshot)>,
+    pending: Option<(i64, After)>,
 }
 
 impl Output {
@@ -151,7 +171,28 @@ impl Output {
             pb.write_text(text, false);
             return Pasted::OnClipboard(Reason::NoPostAccess);
         }
-        let saved = match pb.snapshot(SNAPSHOT_CAP) {
+        let saved = After::Restore(self.save(pb));
+        self.type_now(pb, post, text, saved)
+    }
+
+    /// Types `text` and then leaves it on the clipboard (`type_and_copy`). The old
+    /// clipboard is replaced, so it is never read.
+    pub fn paste_and_keep(
+        &mut self,
+        pb: &mut dyn Pasteboard,
+        post: &dyn Poster,
+        text: &str,
+    ) -> Pasted {
+        self.restore(pb);
+        if !post.may_post() {
+            pb.write_text(text, false);
+            return Pasted::OnClipboard(Reason::NoPostAccess);
+        }
+        self.type_now(pb, post, text, After::Keep(text.to_owned()))
+    }
+
+    fn save(&self, pb: &dyn Pasteboard) -> Snapshot {
+        match pb.snapshot(SNAPSHOT_CAP) {
             Snapshot::Items { items, .. }
                 if items
                     .iter()
@@ -160,7 +201,16 @@ impl Output {
                 Snapshot::Concealed
             }
             other => other,
-        };
+        }
+    }
+
+    fn type_now(
+        &mut self,
+        pb: &mut dyn Pasteboard,
+        post: &dyn Poster,
+        text: &str,
+        saved: After,
+    ) -> Pasted {
         let written = pb.write_text(text, true);
         if pb.change_count() != written {
             return Pasted::NotDelivered(Reason::ClipboardChanged);
@@ -187,6 +237,13 @@ impl Output {
         if pb.change_count() != written {
             return Some(Restored::ChangedSince);
         }
+        let saved = match saved {
+            After::Restore(s) => s,
+            After::Keep(text) => {
+                pb.write_text(&text, false);
+                return Some(Restored::Kept);
+            }
+        };
         Some(match saved {
             Snapshot::Items { items, skipped } => {
                 pb.restore(&items);
@@ -492,7 +549,10 @@ mod tests {
         let mut pb = Fake::holding(vec![secret]);
         let mut out = Output::default();
         out.paste(&mut pb, &keys(), "hello");
-        assert_eq!(out.pending, Some((pb.count, Snapshot::Concealed)));
+        assert_eq!(
+            out.pending,
+            Some((pb.count, After::Restore(Snapshot::Concealed)))
+        );
     }
 
     #[test]
@@ -508,5 +568,27 @@ mod tests {
         let mut out = Output::default();
         out.paste(&mut pb, &keys(), "hello");
         assert!(!format!("{out:?}").contains("115, 101, 99"));
+    }
+
+    #[test]
+    fn type_and_copy_leaves_the_text_as_a_normal_copy_and_never_reads_the_old_one() {
+        let mut pb = Fake::holding(vec![plain("old secret")]);
+        pb.unreadable = true; // reading it would be noticed: nothing is restored either way
+        let mut out = Output::default();
+        assert_eq!(out.paste_and_keep(&mut pb, &keys(), "hello"), Pasted::Typed);
+        assert!(pb.transient, "typed like any dictation");
+        assert_eq!(out.restore(&mut pb), Some(Restored::Kept));
+        assert_eq!(pb.text(), Some(&b"hello"[..]));
+        assert!(!pb.transient, "kept as a normal copy");
+    }
+
+    #[test]
+    fn type_and_copy_leaves_a_newer_copy_alone() {
+        let mut pb = Fake::holding(vec![plain("old")]);
+        let mut out = Output::default();
+        out.paste_and_keep(&mut pb, &keys(), "hello");
+        pb.someone_copies("theirs");
+        assert_eq!(out.restore(&mut pb), Some(Restored::ChangedSince));
+        assert_eq!(pb.text(), Some(&b"theirs"[..]));
     }
 }

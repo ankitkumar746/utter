@@ -103,12 +103,14 @@ impl LogLevel {
 
 /// Where a dictation's text goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum Output {
     /// Typed into the focused app (clipboard + ⌘V, the clipboard restored).
     Type,
     /// Only put on the clipboard.
     Clipboard,
+    /// Typed, then left on the clipboard (the old clipboard is replaced).
+    TypeAndCopy,
 }
 
 impl Output {
@@ -117,6 +119,7 @@ impl Output {
         match self {
             Output::Type => "type",
             Output::Clipboard => "clipboard",
+            Output::TypeAndCopy => "type_and_copy",
         }
     }
 }
@@ -199,7 +202,10 @@ const RULES: &[(&str, &str)] = &[
     ("worker_sandbox", "must be true or false"),
     ("dictation", "must be true or false"),
     ("sounds", "must be true or false"),
-    ("dictation_output", "must be type or clipboard"),
+    (
+        "dictation_output",
+        "must be type, clipboard or type_and_copy",
+    ),
 ];
 
 fn rule_of(key: &str) -> Option<(&'static str, &'static str)> {
@@ -369,9 +375,9 @@ pub fn value_text(setting: &Setting, input: &str) -> Result<String, String> {
             )),
         },
         Kind::Output => match input {
-            "type" | "clipboard" => Ok(format!("\"{input}\"")),
+            "type" | "clipboard" | "type_and_copy" => Ok(format!("\"{input}\"")),
             _ => Err(format!(
-                "'{}' takes type or clipboard, not '{input}'",
+                "'{}' takes type, clipboard or type_and_copy, not '{input}'",
                 setting.key
             )),
         },
@@ -829,7 +835,10 @@ mod tests {
         assert!(parse_config("dictation_output = \"paste\"\n").is_err());
         let v = |k: &str, input: &str| value_text(setting(k).expect(k), input);
         assert_eq!(v("dictation_output", "type").expect("type"), "\"type\"");
-        assert!(v("dictation_output", "paste").is_err_and(|e| e.contains("type or clipboard")));
+        assert!(
+            v("dictation_output", "paste")
+                .is_err_and(|e| e.contains("type, clipboard or type_and_copy"))
+        );
     }
 
     #[test]
@@ -1021,5 +1030,21 @@ mod tests {
             assert_eq!(e.line, Some(2), "{bad}");
             assert_eq!(e.key.as_deref(), Some("model"), "{bad}");
         }
+    }
+
+    #[test]
+    fn dictation_output_can_type_and_keep_a_copy() {
+        let set = parse_config("dictation_output = \"type_and_copy\"\n").expect("parse");
+        assert_eq!(set.dictation_output, Output::TypeAndCopy);
+        assert_eq!(
+            set.value_of("dictation_output").as_deref(),
+            Some("type_and_copy")
+        );
+        let s = setting("dictation_output").expect("known");
+        assert_eq!(
+            value_text(s, "type_and_copy").as_deref(),
+            Ok("\"type_and_copy\"")
+        );
+        assert!(value_text(s, "paste").is_err_and(|e| e.contains("type_and_copy")));
     }
 }

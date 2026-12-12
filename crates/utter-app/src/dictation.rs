@@ -466,8 +466,10 @@ impl Flow {
                 let (pb, _) = env.output();
                 self.output.copy(pb, &text);
             }
-            OutputKind::Type if self.output.restore_pending() => self.queued.push_back(text),
-            OutputKind::Type => self.type_text(env, text),
+            OutputKind::Type | OutputKind::TypeAndCopy if self.output.restore_pending() => {
+                self.queued.push_back(text)
+            }
+            OutputKind::Type | OutputKind::TypeAndCopy => self.type_text(env, text),
         }
     }
 
@@ -482,7 +484,16 @@ impl Flow {
             return self.fail(env, Failure::SecureInput);
         }
         let (pb, post) = env.output();
-        match self.output.paste(pb, post, &text) {
+        let keep = self
+            .status
+            .as_ref()
+            .is_some_and(|s| s.dictation.output == OutputKind::TypeAndCopy);
+        let pasted = if keep {
+            self.output.paste_and_keep(pb, post, &text)
+        } else {
+            self.output.paste(pb, post, &text)
+        };
+        match pasted {
             Pasted::Typed => {
                 self.timer += 1;
                 env.restore_after(RESTORE_DELAY, self.timer);

@@ -687,3 +687,16 @@ fn stopping_utter_drops_a_hold_and_ignores_the_key() {
     t.dictate();
     assert_eq!(t.env.calls.len(), before, "no new hold while stopping");
 }
+
+#[test]
+fn type_and_copy_types_then_leaves_the_text_on_the_clipboard() {
+    let mut t = T::new(true);
+    let mut s = status(true);
+    s.dictation.output = OutputKind::TypeAndCopy;
+    t.ev(Event::Status(s));
+    t.dictate();
+    t.answer(1, "hello");
+    assert_eq!(t.env.pasted(), vec!["hello"]);
+    t.ev(Event::RestoreDue(1));
+    assert_eq!(t.env.clip, "hello");
+}
