@@ -507,8 +507,18 @@ fn status(json: bool) -> ExitCode {
         } else {
             None
         };
+        // Shown only when utter answers (the line is printed with its summary); a folder
+        // others may change is not trusted.
+        let dictation = (service.is_some() && home.check().is_ok())
+            .then(|| utter_core::config::load_config(&home.config_file()).ok())
+            .flatten()
+            .map(|c| {
+                let p = doctor_cmd::trusted_permissions(home, true);
+                summary::dictation_line(c.dictation, p.as_ref())
+            });
         let view = running::View {
             service,
+            dictation,
             colour: summary::colour_wanted(
                 std::io::stdout().is_terminal(),
                 std::env::var_os("NO_COLOR").as_deref(),
