@@ -792,7 +792,15 @@ fn menu_and_daemon(
         return ExitCode::from(done_rx.recv().unwrap_or(1));
     };
     std::thread::spawn(move || utter_app::exit_process(i32::from(done_rx.recv().unwrap_or(1))));
-    if let Err(e) = utter_app::run_menu(first, link.status, &rt, handle, history, state_dir) {
+    if let Err(e) = utter_app::run_menu(
+        first,
+        link.status,
+        &rt,
+        handle,
+        history,
+        state_dir,
+        link.dictation,
+    ) {
         eprintln!("utter: no menu bar icon ({e})");
     }
     // Only reached without AppKit: wait for the daemon, which ends the process.

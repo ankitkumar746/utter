@@ -1,0 +1,218 @@
+//! Runs the dictation flow on the main thread with the real parts: the key taps, the
+//! watch, the microphone, the daemon channel, the clipboard and the sounds. Every event
+//! is handed to the main queue, so the flow runs on one thread only.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use dispatch2::{DispatchQueue, DispatchTime};
+use tokio::sync::{mpsc, oneshot};
+use utter_daemon::app_status::AppStatus;
+use utter_daemon::dictation::{DictationError, DictationMsg};
+
+use super::keytap::{self, KeyTap, TapError};
+use super::mic::Mic;
+use super::pasteboard::General;
+use super::post::Keys;
+use super::{session, sounds};
+use crate::dictation::{Env, Event, Flow, MicError, Phase, Sound};
+use crate::output::{Pasteboard, Poster};
+use crate::permissions::{self, Grant, Permissions};
+
+struct MacEnv {
+    tap: KeyTap,
+    mic: Mic,
+    daemon: mpsc::Sender<DictationMsg>,
+    rt: tokio::runtime::Handle,
+    pasteboard: General,
+    keys: Keys,
+}
+
+impl Env for MacEnv {
+    fn mic_open(&mut self) -> Result<(), MicError> {
+        self.mic.open();
+        Ok(())
+    }
+    fn mic_stop(&mut self) -> Result<Vec<i16>, MicError> {
+        self.mic.stop()
+    }
+    fn mic_discard(&mut self) {
+        self.mic.discard();
+    }
+    fn keydown_tap(&mut self, on: bool) {
+        self.tap.grace(on);
+    }
+    fn play(&mut self, sound: Sound) {
+        sounds::play(sound);
+    }
+    fn secure_input(&self) -> bool {
+        session::session().secure_input
+    }
+    fn session_ok(&self) -> bool {
+        let s = session::session();
+        s.on_console && !s.locked
+    }
+    fn warm(&mut self) {
+        let _ = self.daemon.try_send(DictationMsg::Warm);
+    }
+    fn transcribe(&mut self, seq: u64, wav: Vec<u8>) -> bool {
+        let (reply, answer) = oneshot::channel();
+        let msg = DictationMsg::Transcribe {
+            audio: Arc::from(wav),
+            reply,
+        };
+        if self.daemon.try_send(msg).is_err() {
+            return false;
+        }
+        self.rt.spawn(async move {
+            let result = answer.await.unwrap_or(Err(DictationError::ShuttingDown));
+            send(Event::Transcribed(seq, result));
+        });
+        true
+    }
+    fn output(&mut self) -> (&mut dyn Pasteboard, &dyn Poster) {
+        (&mut self.pasteboard, &self.keys)
+    }
+    fn restore_after(&mut self, delay: Duration) {
+        if let Ok(when) = DispatchTime::try_from(delay) {
+            let _ = DispatchQueue::main().after(when, || send(Event::RestoreDue));
+        }
+    }
+}
+
+struct Running {
+    flow: Flow,
+    env: MacEnv,
+    /// Where permissions.json goes, and what it last said.
+    state_dir: PathBuf,
+    granted: Option<Permissions>,
+    /// The watch runs fast while a hold is on.
+    active: Arc<AtomicBool>,
+}
+
+thread_local! {
+    static RUNNING: RefCell<Option<Running>> = const { RefCell::new(None) };
+}
+
+/// Hands `event` to the flow on the main thread (from any thread).
+fn send(event: Event) {
+    DispatchQueue::main().exec_async(move || handle(event));
+}
+
+fn handle(event: Event) {
+    RUNNING.with(|r| {
+        if let Some(r) = r.borrow_mut().as_mut() {
+            let was_active = r.flow.key_active();
+            r.flow.handle(&mut r.env, event, Instant::now());
+            let active = r.flow.key_active();
+            r.active.store(active, Ordering::SeqCst);
+            if was_active && !active {
+                r.refresh_permissions();
+            }
+        }
+    });
+}
+
+/// What macOS grants utter now. Never prompts.
+fn granted() -> Permissions {
+    use handy_recorder::Permission;
+    let yes_no = |on: bool| if on { Grant::Allowed } else { Grant::Denied };
+    Permissions {
+        pid: std::process::id(),
+        build: utter_core::FULL_VERSION.to_owned(),
+        microphone: match handy_recorder::permission_status() {
+            Permission::Granted => Grant::Allowed,
+            Permission::Denied => Grant::Denied,
+            Permission::NotDetermined => Grant::NotAsked,
+            _ => Grant::Unknown,
+        },
+        // macOS only says granted or not (not whether it has asked).
+        input_monitoring: yes_no(objc2_core_graphics::CGPreflightListenEventAccess()),
+        post_events: yes_no(objc2_core_graphics::CGPreflightPostEventAccess()),
+    }
+}
+
+impl Running {
+    /// Rewrites permissions.json when a grant changed (for `utter status`/doctor).
+    fn refresh_permissions(&mut self) {
+        let now = granted();
+        if self.granted.as_ref() != Some(&now) {
+            let _ = permissions::write(&self.state_dir, &now);
+            self.granted = Some(now);
+        }
+    }
+}
+
+/// Starts dictation. Main thread only, after the menu bar icon is up. Fails if macOS
+/// refuses the key tap (no Input Monitoring).
+pub fn start(
+    first: &AppStatus,
+    daemon: mpsc::Sender<DictationMsg>,
+    rt: tokio::runtime::Handle,
+    state_dir: PathBuf,
+) -> Result<(), TapError> {
+    let _ = permissions::write(&state_dir, &granted());
+    if !objc2_core_graphics::CGPreflightListenEventAccess() {
+        // Shows macOS's Input Monitoring prompt once; the tap works after a restart.
+        objc2_core_graphics::CGRequestListenEventAccess();
+    }
+    let tap = keytap::start(Arc::new(|input| send(Event::Key(input))), |_why| {
+        // The tap gave up: the menu will say so (step 7); holds no longer start.
+    })?;
+    let mic = Mic::start(Arc::new(|e| send(Event::MicFailed(e))));
+    let active = Arc::new(AtomicBool::new(false));
+    session::watch(active.clone(), |input| send(Event::Key(input)));
+    let mut running = Running {
+        flow: Flow::default(),
+        env: MacEnv {
+            tap,
+            mic,
+            daemon,
+            rt,
+            pasteboard: General,
+            keys: Keys,
+        },
+        active,
+        state_dir,
+        granted: None,
+    };
+    running.refresh_permissions();
+    running.flow.handle(
+        &mut running.env,
+        Event::Status(first.clone()),
+        Instant::now(),
+    );
+    RUNNING.with(|r| *r.borrow_mut() = Some(running));
+    Ok(())
+}
+
+/// The daemon's status changed (main thread).
+pub fn status(next: &AppStatus) {
+    handle(Event::Status(next.clone()));
+}
+
+/// What the menu shows (main thread); `None` when dictation is not running.
+pub fn phase() -> Option<Phase> {
+    RUNNING.with(|r| r.borrow().as_ref().map(|r| r.flow.phase()))
+}
+
+/// Text that could not be typed, for "Copy last transcript" (main thread).
+pub fn unsent() -> Option<String> {
+    RUNNING.with(|r| {
+        r.borrow()
+            .as_ref()
+            .and_then(|r| r.flow.unsent().map(str::to_owned))
+    })
+}
+
+/// Before utter exits (main thread): drop any hold and put the clipboard back.
+pub fn shutdown() {
+    RUNNING.with(|r| {
+        if let Some(r) = r.borrow_mut().as_mut() {
+            r.flow.shutdown(&mut r.env);
+        }
+    });
+}

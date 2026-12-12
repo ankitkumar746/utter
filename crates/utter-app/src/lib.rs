@@ -39,16 +39,32 @@ mod run {
         handle: ControlHandle,
         history: PathBuf,
         state_dir: PathBuf,
+        dictation: tokio::sync::mpsc::Sender<utter_daemon::dictation::DictationMsg>,
     ) -> Result<(), String> {
         use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
         let mtm = objc2::MainThreadMarker::new().ok_or("not on the main thread")?;
         let app = NSApplication::sharedApplication(mtm);
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
         // tray-icon builds the status item once the run loop is running.
+        let dictation_rt = rt.clone();
         dispatch2::DispatchQueue::main().exec_async(move || {
             crate::crash_guard::begin(&state_dir);
-            if let Err(e) = tray::build(&first, handle, history) {
-                eprintln!("utter: no menu bar icon ({e}); utter keeps running without it");
+            match tray::build(&first, handle, history) {
+                // Dictation only with the icon (user call): the menu is where it explains
+                // itself. A crash while starting it counts as a menu crash.
+                Ok(()) => {
+                    if let Err(e) = crate::macos::dictation::start(
+                        &first,
+                        dictation,
+                        dictation_rt,
+                        state_dir.clone(),
+                    ) {
+                        eprintln!("utter: dictation is off: no key access ({e:?})");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("utter: no menu bar icon ({e}); utter keeps running without it");
+                }
             }
             crate::crash_guard::done(&state_dir);
         });
@@ -57,7 +73,10 @@ mod run {
                 let Some(next) = status.borrow_and_update().clone() else {
                     continue;
                 };
-                dispatch2::DispatchQueue::main().exec_async(move || tray::update(&next));
+                dispatch2::DispatchQueue::main().exec_async(move || {
+                    crate::macos::dictation::status(&next);
+                    tray::update(&next);
+                });
             }
         });
         app.run();
@@ -67,7 +86,11 @@ mod run {
     /// Ends the process with `code` from any thread: on the main thread when it is
     /// free (so AppKit is not torn down under a running callback), or after 2 s anyway.
     pub fn exit_process(code: i32) -> ! {
-        dispatch2::DispatchQueue::main().exec_async(move || std::process::exit(code));
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            // Put the user's clipboard back before going.
+            crate::macos::dictation::shutdown();
+            std::process::exit(code)
+        });
         std::thread::sleep(Duration::from_secs(2));
         std::process::exit(code)
     }

@@ -68,6 +68,7 @@ pub fn build(first: &AppStatus, handle: ControlHandle, history: PathBuf) -> Resu
     let (copy_id, quit_id) = (copy.id().clone(), quit.id().clone());
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
         if e.id == quit_id {
+            crate::macos::dictation::shutdown();
             handle.shutdown();
             // Show it at once, so a second click cannot happen while the daemon is busy.
             dispatch2::DispatchQueue::main().exec_async(|| {
