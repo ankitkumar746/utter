@@ -4,7 +4,7 @@
 types what you said wherever your cursor is. Other apps on your Mac can use it too,
 through a small private API.
 
-<!-- demo:dictation -->
+<p align="center"><img src="https://raw.githubusercontent.com/ankitkumar746/media/d019a2e9e8c61d772f3dac0160d3247ff8449bb3/utter/svg/dictation.svg" width="720" alt="Hold Right Option and speak: the utter capsule listens, then the sentence is typed into the window"></p>
 
 - **Private.** The speech model runs on your Mac. No account, no cloud; utter goes online
   only to download a model, when you ask.
@@ -66,7 +66,7 @@ The first request loads the model (a few seconds); after that, replies are quick
 
 ## Using utter
 
-<!-- demo:terminal -->
+<img src="https://raw.githubusercontent.com/ankitkumar746/media/d019a2e9e8c61d772f3dac0160d3247ff8449bb3/utter/svg/terminal.svg" width="760" alt="utter status, utter transcribe on a sample clip, and utter clients add, in a terminal">
 
 | Command | What it does |
 |---|---|
