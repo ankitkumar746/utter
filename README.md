@@ -8,8 +8,9 @@ through a small private API.
 
 - **Private.** The speech model runs on your Mac. No account, no cloud; utter goes online
   only to download a model, when you ask.
-- **Fast.** About a tenth of a second per second of speech on an 8 GB Apple Silicon
-  MacBook; 1.4% of words wrong on the public test clips.
+- **Fast.** A sentence is typed well under a second after you let go: about 0.1 to
+  0.2 s of work per second of speech on an 8 GB Apple Silicon MacBook, with 1.4% of
+  words wrong on the public test clips.
 - **For your apps too.** A local API over a socket only your user can reach, with a token
   per app you can revoke ([integration guide](docs/integration.md)).
 - **Careful with your Mac.** The model is unloaded when idle, the part that runs it is
