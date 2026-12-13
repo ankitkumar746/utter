@@ -389,7 +389,7 @@ pub fn transcribe(
             "{message}. utter needs WAV, 16 kHz, mono, 16-bit; convert with: afconvert -f WAVE -d LEI16@16000 -c 1 <input> <output.wav>"
         ),
         "busy" => format!(
-            "utter was busy with other recordings and the wait ran out; try again in {} s (to wait longer: utter clients set cli --wait <seconds>)",
+            "utter is busy: {message}; try again in {} s (`utter clients set cli --wait <seconds>` sets how long `utter transcribe` waits for its turn)",
             reply.retry_after.unwrap_or(1)
         ),
         "unauthorized" => {
@@ -741,7 +741,9 @@ mod tests {
             ..TranscribeOpts::default()
         };
         let (_, _, r) = run(|io| transcribe(&c, &wav, &busy, io));
-        assert!(r.is_err_and(|e| e.0.contains("try again in 7 s") && e.0.contains("--wait")));
+        assert!(r.is_err_and(|e| {
+            e.0.contains("busy now") && e.0.contains("try again in 7 s") && e.0.contains("--wait")
+        }));
     }
 
     #[test]

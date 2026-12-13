@@ -1564,6 +1564,8 @@ async fn the_apps_limit_caps_its_wait() {
     let started = Instant::now();
     let r = transcribe_with_token(&env, &other, &plain_wav(), Some(r#"{"wait_ms": 60000}"#)).await;
     assert_error(&r, 429, "busy");
+    let message = r.body["message"].as_str().expect("message");
+    assert!(message.contains("wait ran out"), "{message}");
     let took = started.elapsed();
     assert!(
         took >= Duration::from_millis(300) && took < Duration::from_secs(2),
@@ -1584,17 +1586,14 @@ async fn one_waiting_request_per_app_and_the_line_is_capped() {
     let waiting = send_job(&env, &b, plain_wav(), None);
     wait_for("b waits", || env.app.supervisor.queue().queued() == 1).await;
     let started = Instant::now();
-    assert_error(
-        &transcribe_with_token(&env, &b, &plain_wav(), None).await,
-        429,
-        "busy",
-    );
+    let again = transcribe_with_token(&env, &b, &plain_wav(), None).await;
+    assert_error(&again, 429, "busy");
+    let says = |r: &Reply| r.body["message"].as_str().expect("message").to_owned();
+    assert!(says(&again).contains("already has a request"), "{again:?}");
     env.app.supervisor.queue().set_max(1);
-    assert_error(
-        &transcribe_with_token(&env, &c, &plain_wav(), None).await,
-        429,
-        "busy",
-    );
+    let full = transcribe_with_token(&env, &c, &plain_wav(), None).await;
+    assert_error(&full, 429, "busy");
+    assert!(says(&full).contains("waiting for their turn"), "{full:?}");
     assert!(
         started.elapsed() < Duration::from_millis(800),
         "both at once"

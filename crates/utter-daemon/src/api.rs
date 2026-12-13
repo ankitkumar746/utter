@@ -654,9 +654,16 @@ fn admit(
             ErrorCode::NotReady,
             "utter is stopping",
         ))),
-        Err(crate::queue::Refused::Full | crate::queue::Refused::AlreadyWaiting) => {
-            Err(Box::new(busy(app, retry_after(&snap))))
-        }
+        Err(crate::queue::Refused::AlreadyWaiting) => Err(Box::new(busy(
+            app,
+            retry_after(&snap),
+            "this app already has a request in line; send the next one once it is answered",
+        ))),
+        Err(crate::queue::Refused::Full) => Err(Box::new(busy(
+            app,
+            retry_after(&snap),
+            "too many requests are waiting for their turn",
+        ))),
     }
 }
 
@@ -746,7 +753,7 @@ fn job_error(e: &JobError) -> (u16, ErrorCode, String, Option<u32>) {
         JobError::Busy { retry_after_s } => (
             429,
             ErrorCode::Busy,
-            "utter is working on another request".into(),
+            "utter was working on other requests and this one's wait ran out".into(),
             Some(*retry_after_s),
         ),
         JobError::NotReady(NotReadyWhy::Loading) => (503, ErrorCode::NotReady, LOADING.into(), None),
@@ -954,13 +961,8 @@ fn reject(app: &App, status: u16, code: ErrorCode, message: &str) -> Resp {
     error_response(status, code, message)
 }
 
-fn busy(app: &App, retry_after_s: u32) -> Resp {
-    let mut r = reject(
-        app,
-        429,
-        ErrorCode::Busy,
-        "utter is working on another request",
-    );
+fn busy(app: &App, retry_after_s: u32, message: &str) -> Resp {
+    let mut r = reject(app, 429, ErrorCode::Busy, message);
     r.headers_mut()
         .insert(hyper::header::RETRY_AFTER, retry_after_s.into());
     r
