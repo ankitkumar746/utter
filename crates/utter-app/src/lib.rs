@@ -6,6 +6,7 @@ pub mod dictation;
 pub mod handover;
 #[cfg(target_os = "macos")]
 mod icons;
+pub mod indicator;
 pub mod keys;
 #[cfg(target_os = "macos")]
 pub mod macos;

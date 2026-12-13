@@ -17,13 +17,15 @@ utter-daemon = { path = "../utter-daemon" }
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
 core-graphics = "0.25"
+block2 = "0.6"
 dispatch2 = "0.3"
 handy-recorder = "=0.1.2"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSRunningApplication", "NSPasteboard", "NSPasteboardItem", "NSSound"] }
-objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFDictionary"] }
-objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGSession", "CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSData", "NSArray", "NSDictionary", "NSValue"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-foundation", "objc2-core-graphics", "objc2-quartz-core", "NSApplication", "NSResponder", "NSRunningApplication", "NSPasteboard", "NSPasteboardItem", "NSSound", "NSWindow", "NSPanel", "NSGraphics", "NSScreen", "NSEvent", "NSView", "NSColor", "NSImage", "NSImageView", "NSImageCell", "NSBezierPath", "NSControl", "NSTextField", "NSFont", "NSFontDescriptor", "NSText", "NSCell", "NSWorkspace", "NSAccessibility", "NSParagraphStyle"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFDictionary", "CFCGTypes"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGSession", "CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation", "CGColor"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSData", "NSArray", "NSDictionary", "NSValue", "NSGeometry", "objc2-core-foundation"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "CATransaction", "objc2-core-foundation", "objc2-core-graphics"] }
 png = "0.18"
 tray-icon = { version = "0.28", default-features = false }
 

@@ -828,6 +828,9 @@ impl Daemon {
                 on: c.dictation,
                 sounds: c.sounds,
                 output: c.dictation_output,
+                indicator: c.dictation_indicator,
+                capturable: c.indicator_in_screen_capture,
+                message_for: std::time::Duration::from_secs(u64::from(c.indicator_message_seconds)),
             },
             ..ApiSettings::default()
         }));
