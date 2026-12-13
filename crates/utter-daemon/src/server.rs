@@ -17,7 +17,7 @@ use tokio::sync::watch;
 use utter_core::logfile::{LogEvent, LogLevel};
 
 use crate::logger::Logger;
-use crate::pools::{Arrival, Pools, Working};
+use crate::pools::{Arrival, Pools};
 
 /// Timing and identity rules for connections.
 #[derive(Debug, Clone)]
@@ -52,9 +52,9 @@ pub struct Conn {
 }
 
 impl Conn {
-    /// Leaves "arriving" for the working slot; `None` when it is taken.
-    pub fn to_working(&self) -> Option<Working> {
-        self.arrival.to_working()
+    /// Leaves "arriving": the request was admitted to the job queue.
+    pub fn admitted(&self) {
+        self.arrival.admitted();
     }
 
     /// Resolves when the client has closed its side. Call only once the request body has
@@ -266,13 +266,11 @@ mod tests {
                         .unwrap_or_default()
                 };
                 match path.as_str() {
-                    "/work" => match conn.to_working() {
-                        Some(_w) => {
-                            tokio::time::sleep(Duration::from_millis(300)).await;
-                            reply(200)
-                        }
-                        None => reply(429),
-                    },
+                    "/work" => {
+                        conn.admitted();
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        reply(200)
+                    }
                     "/big" => Response::builder()
                         .status(200)
                         .body(Full::new(Bytes::from(vec![b'x'; 8 << 20])))
@@ -445,15 +443,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn second_working_gets_429() {
-        let r = start(3, opts()).await;
+    async fn an_admitted_request_frees_its_arriving_place() {
+        let r = start(1, opts()).await;
         let first = tokio::spawn({
             let p = r.path.clone();
             async move { request(&p, "POST /work HTTP/1.1").await }
         });
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let second = request(&r.path, "POST /work HTTP/1.1").await;
-        assert!(second.starts_with("HTTP/1.1 429"), "{second}");
+        let second = request(&r.path, "GET /health HTTP/1.1").await;
+        assert!(second.starts_with("HTTP/1.1 200"), "{second}");
         assert!(first.await.expect("join").starts_with("HTTP/1.1 200"));
     }
 

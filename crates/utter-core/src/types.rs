@@ -25,6 +25,9 @@ pub struct RequestOptions {
     pub keep: bool,
     /// Trim silence for this request; `None` follows the user's setting.
     pub trim_silence: Option<bool>,
+    /// The longest this request waits for its turn, in ms; never longer than the app's
+    /// limit. `None`: the app's limit.
+    pub wait_ms: Option<u64>,
 }
 
 impl Default for RequestOptions {
@@ -35,6 +38,7 @@ impl Default for RequestOptions {
             correct: false,
             keep: true,
             trim_silence: None,
+            wait_ms: None,
         }
     }
 }
@@ -53,6 +57,7 @@ impl fmt::Debug for RequestOptions {
             .field("correct", &self.correct)
             .field("keep", &self.keep)
             .field("trim_silence", &self.trim_silence)
+            .field("wait_ms", &self.wait_ms)
             .finish()
     }
 }

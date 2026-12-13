@@ -47,8 +47,12 @@ pub enum LogEvent {
         id: TranscriptionId,
         /// Length of the audio.
         audio_ms: u64,
-        /// Time taken.
+        /// Time taken in all, from the upload read to the text (what the client sees).
         ms: u64,
+        /// Of which waiting for its turn (apps never see this split).
+        wait_ms: u64,
+        /// Of which loading the model, if this job loaded it.
+        load_ms: Option<u64>,
         /// Model ID.
         model: ModelId,
         /// The worker's highest memory footprint so far, in MB, if it could be read.
@@ -253,6 +257,8 @@ impl LogEvent {
                 id,
                 audio_ms,
                 ms,
+                wait_ms,
+                load_ms,
                 model,
                 peak_mb,
                 pressure,
@@ -261,6 +267,8 @@ impl LogEvent {
                 ("id", Value::Str(id.as_str())),
                 ("audio_ms", Value::Num(*audio_ms)),
                 ("ms", Value::Num(*ms)),
+                ("wait_ms", Value::Num(*wait_ms)),
+                ("load_ms", load_ms.map_or(Value::Null, Value::Num)),
                 ("model", Value::Str(model.as_str())),
                 ("peak_mb", peak_mb.map_or(Value::Null, Value::Num)),
                 ("pressure", Value::Str(pressure)),
@@ -560,6 +568,8 @@ mod tests {
             id: id_from_parts(0, [0; 10]),
             audio_ms: 14230,
             ms: 812,
+            wait_ms: 0,
+            load_ms: None,
             model: "parakeet-unified-en-0.6b".parse().expect("model"),
             peak_mb: Some(231),
             pressure: "warning",
@@ -722,7 +732,7 @@ mod tests {
             format!(
                 "{{\"ts\":\"2026-11-28T23:10:00.123Z\",\"level\":\"info\",\"event\":\"transcribe_done\",\
                  \"client\":\"switchboard\",\"id\":\"{}\",\"audio_ms\":14230,\"ms\":812,\
-                 \"model\":\"parakeet-unified-en-0.6b\",\"peak_mb\":231,\"pressure\":\"warning\"}}",
+                 \"wait_ms\":0,\"load_ms\":null,\"model\":\"parakeet-unified-en-0.6b\",\"peak_mb\":231,\"pressure\":\"warning\"}}",
                 "0".repeat(26)
             )
         );

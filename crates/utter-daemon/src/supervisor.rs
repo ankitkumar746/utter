@@ -22,7 +22,9 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::queue::{Missed, Permit, Queue, Who};
 use tokio::time::{Instant, sleep_until, timeout};
 use utter_core::ids::TranscriptionId;
 use utter_core::proto::{
@@ -162,6 +164,8 @@ pub enum NotReadyWhy {
     Loading,
     /// The supervisor is in `error`.
     Error(ErrorReason),
+    /// The request was waiting and was turned away: `utter cancel`, or utter is stopping.
+    TurnedAway,
 }
 
 /// Why [`Supervisor::transcribe`] did not return text.
@@ -276,12 +280,9 @@ pub enum Event {
 pub struct Supervisor {
     requests: mpsc::UnboundedSender<Request>,
     urgent: mpsc::UnboundedSender<Urgent>,
-    gate: Arc<Semaphore>,
+    /// The single job slot and the requests waiting for it.
+    queue: Queue,
     snapshot: Arc<ArcSwap<HealthSnapshot>>,
-    /// A job is waiting for a warm-up to finish (at most one; no queue).
-    waiting: Arc<std::sync::atomic::AtomicBool>,
-    /// How long a job waits for a warm-up: the load limit plus a margin.
-    warm_wait: Duration,
 }
 
 type Reply<T> = oneshot::Sender<Result<T, JobError>>;
@@ -299,11 +300,11 @@ enum Urgent {
 enum Request {
     Job {
         job: Job,
-        permit: OwnedSemaphorePermit,
+        permit: Permit,
         reply: Reply<JobResult>,
     },
     Warm {
-        permit: OwnedSemaphorePermit,
+        permit: Permit,
         reply: Reply<()>,
     },
     Unload,
@@ -314,7 +315,7 @@ enum Request {
     RetryLoad(oneshot::Sender<()>),
     SelfTest {
         jobs: Vec<Job>,
-        permit: OwnedSemaphorePermit,
+        permit: Permit,
         reply: Reply<Vec<JobResult>>,
     },
     FailSelfTest(oneshot::Sender<()>),
@@ -340,7 +341,6 @@ impl Supervisor {
             sandbox_on: cfg.sandbox.is_some(),
             sandbox_check: SandboxCheck::NotRun,
         }));
-        let warm_wait = cfg.load_limit + Duration::from_secs(5);
         let sandbox_on = cfg.sandbox.is_some();
         let owner = Owner {
             sandbox: cfg.sandbox,
@@ -377,60 +377,80 @@ impl Supervisor {
         Supervisor {
             requests,
             urgent,
-            gate: Arc::new(Semaphore::new(1)),
+            queue: Queue::new(10),
             snapshot,
-            waiting: Arc::default(),
-            warm_wait,
         }
     }
 
-    /// Transcribes one job. Returns at once with `Busy` or `NotReady` if it cannot start.
+    /// The job slot and the line of requests waiting for it.
+    pub fn queue(&self) -> &Queue {
+        &self.queue
+    }
+
+    /// Transcribes one job if the slot is free and nobody waits; otherwise `Busy` at once.
     /// Dropping the returned future (a client hanging up) ends the job and the worker,
     /// unless the model is still loading, in which case the load is kept.
     pub async fn transcribe(&self, job: Job) -> Result<JobResult, JobError> {
         check_job(&job)?;
-        let permit = self.admit_job().await?;
+        let permit = self.admit()?;
         self.run_job(job, permit).await
     }
 
-    /// Like [`Supervisor::transcribe`], but instead of `Busy` it waits for its turn, and
-    /// through a load, for up to `wait` (utter's own dictation: it waits behind another
-    /// app's job). An error state answers at once. Other callers still get `Busy` while
-    /// it waits.
+    /// Runs `job` in the slot its request waited for. The state is checked again first:
+    /// it may have changed while the request waited.
+    pub async fn run_with(&self, job: Job, permit: Permit) -> Result<JobResult, JobError> {
+        check_job(&job)?;
+        if let Some(e) = refuse(&self.snapshot.load()) {
+            return Err(e);
+        }
+        self.run_job(job, permit).await
+    }
+
+    /// utter's own dictation: goes ahead of waiting apps and waits for its turn for up to
+    /// `wait`; then `Busy`.
     pub async fn transcribe_waiting(
         &self,
         job: Job,
         wait: Duration,
     ) -> Result<JobResult, JobError> {
         check_job(&job)?;
-        let deadline = Instant::now() + wait;
-        let permit = loop {
-            match refuse(&self.snapshot.load()) {
-                None | Some(JobError::NotReady(NotReadyWhy::Loading)) => {}
-                Some(e) => return Err(e),
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(JobError::Busy {
-                    retry_after_s: retry_after(&self.snapshot.load()),
-                });
-            }
-            // In short steps, so a state change (an error, a load) is seen while waiting.
-            let step = left.min(Duration::from_millis(200));
-            match timeout(step, self.gate.clone().acquire_owned()).await {
-                Ok(Ok(permit)) => match refuse(&self.snapshot.load()) {
-                    None => break permit,
-                    Some(JobError::NotReady(NotReadyWhy::Loading)) => drop(permit),
-                    Some(e) => return Err(e),
-                },
-                Ok(Err(_)) => return Err(JobError::Failed(FailCause::Aborted)),
-                Err(_) => {}
-            }
-        };
-        self.run_job(job, permit).await
+        let permit = self
+            .dictation_turn(job.estimate.unwrap_or_default(), wait)
+            .await?;
+        self.run_with(job, permit).await
     }
 
-    async fn run_job(&self, job: Job, permit: OwnedSemaphorePermit) -> Result<JobResult, JobError> {
+    /// The slot for utter's own dictation: ahead of waiting apps, for up to `wait`.
+    pub async fn dictation_turn(
+        &self,
+        estimate: Duration,
+        wait: Duration,
+    ) -> Result<Permit, JobError> {
+        let ticket = self
+            .queue
+            .reserve(Who::Dictation)
+            .map_err(|_| JobError::NotReady(NotReadyWhy::TurnedAway))?;
+        ticket
+            .turn(estimate, tokio::time::Instant::now() + wait)
+            .await
+            .map_err(|missed| self.missed(missed))
+    }
+
+    /// The error for a request that did not get its turn.
+    pub fn missed(&self, missed: Missed) -> JobError {
+        match missed {
+            Missed::Closed => JobError::NotReady(NotReadyWhy::TurnedAway),
+            Missed::TimedOut { ahead } => {
+                let ahead = ahead.as_secs() + u64::from(ahead.subsec_nanos() > 0);
+                JobError::Busy {
+                    retry_after_s: retry_after(&self.snapshot.load())
+                        .saturating_add(u32::try_from(ahead).unwrap_or(u32::MAX)),
+                }
+            }
+        }
+    }
+
+    async fn run_job(&self, job: Job, permit: Permit) -> Result<JobResult, JobError> {
         let (reply, answer) = oneshot::channel();
         self.send(Request::Job { job, permit, reply })?;
         answer
@@ -471,6 +491,8 @@ impl Supervisor {
     /// model's memory; the job fails with [`FailCause::Stopped`]. Idle, it unloads the
     /// model. Not a crash, and the supervisor carries on (`utter cancel`).
     pub fn stop_job(&self) {
+        // Cancel stops everything: the requests waiting are turned away too (user).
+        self.queue.turn_away_all();
         let _ = self.urgent.send(Urgent::Stop);
     }
 
@@ -571,40 +593,12 @@ impl Supervisor {
         self.snapshot.load_full()
     }
 
-    /// Like [`Supervisor::admit`], but while a warm-up holds the gate one job waits for
-    /// it (a warm-up must never make a request fail that would have worked without it).
-    async fn admit_job(&self) -> Result<OwnedSemaphorePermit, JobError> {
-        use std::sync::atomic::Ordering;
-        let busy = match self.admit() {
-            Err(e @ JobError::Busy { .. }) => e,
-            other => return other,
-        };
-        if !self.snapshot.load().warming {
-            return Err(busy);
-        }
-        if self
-            .waiting
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(busy);
-        }
-        let _waiting = ClearOnDrop(&self.waiting);
-        let permit = timeout(self.warm_wait, self.gate.clone().acquire_owned())
-            .await
-            .map_err(|_| busy)?
-            .map_err(|_| JobError::Failed(FailCause::Aborted))?;
-        match refuse(&self.snapshot.load()) {
-            Some(e) => Err(e),
-            None => Ok(permit),
-        }
-    }
-
-    fn admit(&self) -> Result<OwnedSemaphorePermit, JobError> {
+    /// The slot now (free, nobody waiting), or why not.
+    fn admit(&self) -> Result<Permit, JobError> {
         if let Some(e) = refuse(&self.snapshot.load()) {
             return Err(e);
         }
-        self.gate.clone().try_acquire_owned().map_err(|_| {
+        self.queue.try_take().ok_or_else(|| {
             let snap = self.snapshot.load();
             refuse(&snap).unwrap_or(JobError::Busy {
                 retry_after_s: retry_after(&snap),
@@ -616,15 +610,6 @@ impl Supervisor {
         self.requests
             .send(request)
             .map_err(|_| JobError::Failed(FailCause::Aborted))
-    }
-}
-
-/// Clears a flag when dropped (a waiting caller that gives up).
-struct ClearOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
-
-impl Drop for ClearOnDrop<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, std::sync::atomic::Ordering::Release);
     }
 }
 

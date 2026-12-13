@@ -176,7 +176,19 @@ async fn dictate(app: &App, audio: Arc<[u8]>, engine: &str) -> Result<Dictated, 
         )),
     };
     let started = Instant::now();
-    let result = app.supervisor.transcribe_waiting(job, DICTATION_WAIT).await;
+    let estimate = job.estimate.unwrap_or_default();
+    let mut waited = Duration::ZERO;
+    let result = match app
+        .supervisor
+        .dictation_turn(estimate, DICTATION_WAIT)
+        .await
+    {
+        Ok(permit) => {
+            waited = started.elapsed();
+            app.supervisor.run_with(job, permit).await
+        }
+        Err(e) => Err(e),
+    };
     if stopping(app) {
         return Err(DictationError::ShuttingDown);
     }
@@ -210,6 +222,8 @@ async fn dictate(app: &App, audio: Arc<[u8]>, engine: &str) -> Result<Dictated, 
             id: id.clone(),
             audio_ms: info.duration_ms,
             ms,
+            wait_ms: u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+            load_ms: done.load_ms,
             model: done.model.clone(),
             peak_mb: app
                 .supervisor
@@ -257,6 +271,8 @@ fn error_of(e: JobError) -> DictationError {
         JobError::Timeout => DictationError::Timeout,
         JobError::BadAudio | JobError::BadOptions => DictationError::BadAudio,
         JobError::Failed(cause) => DictationError::Failed(cause),
+        // Turned away while waiting: `utter cancel` (utter stopping is seen separately).
+        JobError::NotReady(NotReadyWhy::TurnedAway) => DictationError::Failed(FailCause::Stopped),
     }
 }
 
