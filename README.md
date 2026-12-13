@@ -216,6 +216,7 @@ transcriptions and `utter status` says what is wrong.
 | `log_max_files`, `log_max_size_mb` | 5, 5 | Log files kept, and the size of each |
 | `memory_target_mb`, `memory_limit_mb` | 450, 1536 | The speech worker's normal ceiling, and the limit above which it is ended |
 | `max_connections` | 3 | Connections that may wait to send their request at once |
+| `max_queued` | 10 | App requests that may wait for their turn at once (1 to 10) |
 | `worker_sandbox` | true | Run the speech worker in its sandbox (see Privacy and security); keep it on |
 
 The model is chosen with `utter models use`, not `config set`.
@@ -226,13 +227,18 @@ Each app that uses utter has its own token (see [docs/integration.md](docs/integ
 
 ```sh
 utter clients add myapp      # creates ~/.utter/clients/myapp.token; the app reads it from there
-utter clients list
+utter clients list           # each app and how long its requests may wait
+utter clients set myapp --wait 30   # its requests wait up to 30 s for their turn
 utter clients rotate myapp   # a new token; the old one stops working
 utter clients revoke myapp   # the app can no longer use utter
 ```
 
-The `utter` command has its own token, `cli`, made by `utter setup`; revoking it needs
-`--force`.
+utter transcribes one recording at a time. When an app's request arrives while another
+is being transcribed (yours or another app's), it waits for its turn: up to 10 seconds
+unless you set a different time for that app (0 to 120; 0 means "answer busy at once").
+Your own dictation always goes first. `utter cancel` also turns away the requests that
+are waiting. The `utter` command has its own token, `cli`, made by `utter setup`;
+revoking it needs `--force`.
 
 ### Kept recordings and the log
 

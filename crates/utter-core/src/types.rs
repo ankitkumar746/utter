@@ -266,6 +266,41 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
+    /// Every code. Adding a variant without listing it here fails to compile (below).
+    pub const ALL: [ErrorCode; 12] = [
+        ErrorCode::BadAudio,
+        ErrorCode::BadOptions,
+        ErrorCode::TooLarge,
+        ErrorCode::BadFormat,
+        ErrorCode::Busy,
+        ErrorCode::NotReady,
+        ErrorCode::Timeout,
+        ErrorCode::Cancelled,
+        ErrorCode::Unauthorized,
+        ErrorCode::Internal,
+        ErrorCode::NotFound,
+        ErrorCode::MethodNotAllowed,
+    ];
+
+    /// Whether a client can receive this code (`cancelled` is only logged: the client
+    /// is gone).
+    pub fn sent_to_clients(self) -> bool {
+        match self {
+            ErrorCode::Cancelled => false,
+            ErrorCode::BadAudio
+            | ErrorCode::BadOptions
+            | ErrorCode::TooLarge
+            | ErrorCode::BadFormat
+            | ErrorCode::Busy
+            | ErrorCode::NotReady
+            | ErrorCode::Timeout
+            | ErrorCode::Unauthorized
+            | ErrorCode::Internal
+            | ErrorCode::NotFound
+            | ErrorCode::MethodNotAllowed => true,
+        }
+    }
+
     /// The code as written in responses and logs.
     pub fn as_str(self) -> &'static str {
         match self {

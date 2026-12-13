@@ -1696,3 +1696,111 @@ async fn transcribe_with_token(
         .await
         .expect("join")
 }
+
+// ---------- docs/openapi.json stays true ----------
+
+fn openapi() -> serde_json::Value {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/openapi.json");
+    serde_json::from_str(&std::fs::read_to_string(path).expect("openapi.json")).expect("json")
+}
+
+fn keys(v: &serde_json::Value) -> Vec<String> {
+    let mut k: Vec<String> = v.as_object().expect("object").keys().cloned().collect();
+    k.sort();
+    k
+}
+
+fn schema<'a>(spec: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+    &spec["components"]["schemas"][name]
+}
+
+fn required(spec: &serde_json::Value, name: &str) -> Vec<String> {
+    let mut r: Vec<String> = schema(spec, name)["required"]
+        .as_array()
+        .expect("required")
+        .iter()
+        .map(|v| v.as_str().expect("str").to_owned())
+        .collect();
+    r.sort();
+    r
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_openapi_file_matches_what_utter_answers() {
+    let spec = openapi();
+    // Every endpoint, with its method.
+    let mut paths = Vec::new();
+    for (path, ops) in spec["paths"].as_object().expect("paths") {
+        for method in keys(ops) {
+            paths.push(format!("{method} {path}"));
+        }
+    }
+    paths.sort();
+    assert_eq!(
+        paths,
+        [
+            "get /v1/health",
+            "get /v1/status",
+            "post /v1/transcribe",
+            "post /v1/warm"
+        ]
+    );
+    let env = start("ok.gguf").await;
+    // A transcription: every field of the reply, no more.
+    let done = transcribe(&env, &plain_wav()).await;
+    assert_eq!(done.status, 200);
+    assert_eq!(
+        keys(&done.body),
+        keys(&schema(&spec, "Transcription")["properties"])
+    );
+    assert_eq!(keys(&done.body), required(&spec, "Transcription"));
+    // Health after a load: every field but `detail` (only in `error`).
+    let h = health(&env).await.body;
+    let mut documented = keys(&schema(&spec, "Health")["properties"]);
+    documented.retain(|k| k != "detail");
+    assert_eq!(keys(&h), documented);
+    assert_eq!(keys(&h), required(&spec, "Health"));
+    assert_eq!(
+        keys(&h["models"][0]),
+        keys(&schema(&spec, "Model")["properties"])
+    );
+    // Status: what the file lists is there (status may hold more, for people).
+    let st = get(
+        &env,
+        "/v1/status",
+        &format!("Authorization: Bearer {}\r\n", env.token),
+    )
+    .await;
+    for k in required(&spec, "Status") {
+        assert!(st.body.get(&k).is_some(), "status lacks {k}");
+    }
+    // Warm.
+    let w = warm(&env, Some(&env.token)).await;
+    assert_eq!(keys(&w.body), keys(&schema(&spec, "Warm")["properties"]));
+    // Options: exactly the fields utter reads.
+    let options = serde_json::to_value(utter_core::types::RequestOptions::default()).expect("json");
+    assert_eq!(
+        keys(&options),
+        keys(&schema(&spec, "Options")["properties"])
+    );
+    // Error codes: exactly those a client can get.
+    let mut codes: Vec<String> = schema(&spec, "Error")["properties"]["error"]["enum"]
+        .as_array()
+        .expect("enum")
+        .iter()
+        .map(|v| v.as_str().expect("str").to_owned())
+        .collect();
+    codes.sort();
+    let mut sent: Vec<String> = utter_core::types::ErrorCode::ALL
+        .iter()
+        .filter(|c| c.sent_to_clients())
+        .map(|c| c.as_str().to_owned())
+        .collect();
+    sent.sort();
+    assert_eq!(codes, sent);
+    let refused = transcribe_parts(&env, &[("nothing", b"x")]).await;
+    assert_eq!(
+        keys(&refused.body),
+        keys(&schema(&spec, "Error")["properties"])
+    );
+}
