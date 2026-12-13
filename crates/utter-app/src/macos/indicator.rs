@@ -37,6 +37,18 @@ const DOT_SIZE: CGFloat = 8.0;
 const DOT_PITCH: CGFloat = 14.0;
 const FRAME: Duration = Duration::from_millis(33);
 
+/// On every desktop (Space) and over full-screen apps. `CanJoinAllApplications` is what
+/// Apple's DTS adds for a panel that must follow the user to every Space
+/// (developer.apple.com/forums/thread/826308); without it the device check saw the
+/// capsule stay on the desktop where it first appeared.
+const ALL_SPACES: NSWindowCollectionBehavior = NSWindowCollectionBehavior(
+    NSWindowCollectionBehavior::CanJoinAllSpaces.0
+        | NSWindowCollectionBehavior::CanJoinAllApplications.0
+        | NSWindowCollectionBehavior::FullScreenAuxiliary.0
+        | NSWindowCollectionBehavior::Stationary.0
+        | NSWindowCollectionBehavior::IgnoresCycle.0,
+);
+
 const CAPSULE: (u8, u8, u8, f64) = (28, 28, 32, 0.94);
 const RIM: (u8, u8, u8, f64) = (70, 70, 80, 1.0);
 const GREY: (u8, u8, u8, f64) = (150, 150, 170, 1.0);
@@ -163,12 +175,7 @@ impl Panel {
         // A panel hides when its app is not active; utter never is.
         panel.setHidesOnDeactivate(false);
         panel.setLevel(NSStatusWindowLevel);
-        panel.setCollectionBehavior(
-            NSWindowCollectionBehavior::CanJoinAllSpaces
-                | NSWindowCollectionBehavior::FullScreenAuxiliary
-                | NSWindowCollectionBehavior::Stationary
-                | NSWindowCollectionBehavior::IgnoresCycle,
-        );
+        panel.setCollectionBehavior(ALL_SPACES);
         panel.setIgnoresMouseEvents(true);
         panel.setOpaque(false);
         panel.setBackgroundColor(Some(&NSColor::clearColor()));
@@ -370,6 +377,18 @@ impl Panel {
         };
         self.resize_and_place(width, was_hidden, mtm);
         if was_hidden {
+            if !self.panel.isOnActiveSpace() {
+                // Still tied to another desktop: bring it to this one, then let it join
+                // every desktop again.
+                self.panel.setCollectionBehavior(
+                    NSWindowCollectionBehavior::MoveToActiveSpace
+                        | NSWindowCollectionBehavior::FullScreenAuxiliary
+                        | NSWindowCollectionBehavior::Stationary
+                        | NSWindowCollectionBehavior::IgnoresCycle,
+                );
+                self.panel.orderFrontRegardless();
+                self.panel.setCollectionBehavior(ALL_SPACES);
+            }
             // Shows it without activating utter or making it key.
             self.panel.orderFrontRegardless();
         }
