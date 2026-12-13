@@ -1,4 +1,5 @@
-//! `utter clients add | list | revoke | rotate`: per-app tokens (spec 13, contract).
+//! `utter clients add | list | set | revoke | rotate`: per-app tokens (spec 13, contract)
+//! and how long each app's requests may wait for their turn (job queue).
 //!
 //! Tokens are never printed: an app reads its own token file. After `revoke` or `rotate`
 //! the command waits until the running utter refuses the old token (it rereads the
@@ -7,6 +8,7 @@
 use std::time::{Duration, Instant};
 
 use utter_core::clients::{ClientName, ClientStore, Token};
+use utter_core::config::{self, MAX_WAIT_SECONDS};
 use utter_core::paths::UtterHome;
 
 use crate::client::{Client, ClientError, QUICK};
@@ -23,12 +25,50 @@ fn name(text: &str) -> Result<ClientName, CmdError> {
     })
 }
 
-/// `utter clients add <name>`.
-pub fn add(home: &UtterHome, text: &str, io: &mut Out<'_>) -> Result<(), CmdError> {
+fn check_wait(seconds: u32) -> Result<(), CmdError> {
+    if seconds > MAX_WAIT_SECONDS {
+        return Err(CmdError(format!(
+            "--wait must be 0 to {MAX_WAIT_SECONDS} seconds, got {seconds}"
+        )));
+    }
+    Ok(())
+}
+
+/// Writes `name`'s wait to the settings file.
+fn write_wait(home: &UtterHome, name: &ClientName, seconds: u32) -> Result<(), CmdError> {
+    let path = home.config_file();
+    config::set_setting(&path, &config::wait_key(name), &seconds.to_string()).map_err(|e| match e {
+        config::SetError::Invalid(problem) => CmdError(format!(
+            "{} has a problem already: {}; fix it by hand first",
+            path.display(),
+            problem.detail()
+        )),
+        other => CmdError(other.to_string()),
+    })
+}
+
+/// `utter clients add <name> [--wait N]`.
+pub fn add(
+    home: &UtterHome,
+    text: &str,
+    wait: Option<u32>,
+    io: &mut Out<'_>,
+) -> Result<(), CmdError> {
     let name = name(text)?;
+    if let Some(seconds) = wait {
+        check_wait(seconds)?;
+    }
     home.ensure()?;
     let store = ClientStore::new(home);
     let token = store.add(&name)?;
+    if let Some(seconds) = wait {
+        write_wait(home, &name, seconds).map_err(|e| {
+            CmdError(format!(
+                "client '{name}' was added, but its wait could not be set: {}; try `utter clients set {name} --wait {seconds}`",
+                e.0
+            ))
+        })?;
+    }
     writeln!(
         io.out,
         "Client '{name}' added. Its token is in {} (readable only by you).",
@@ -89,6 +129,24 @@ fn daemon_alive(home: &UtterHome) -> bool {
         .is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok())
 }
 
+/// `utter clients set <name> --wait N`.
+pub fn set(home: &UtterHome, text: &str, seconds: u32, io: &mut Out<'_>) -> Result<(), CmdError> {
+    let name = name(text)?;
+    check_wait(seconds)?;
+    if !ClientStore::new(home).token_path(&name).exists() {
+        return Err(CmdError(format!(
+            "no client named '{name}'; add it with `utter clients add {name} --wait {seconds}`"
+        )));
+    }
+    home.ensure()?;
+    write_wait(home, &name, seconds)?;
+    writeln!(
+        io.out,
+        "'{name}' requests wait up to {seconds} s for their turn. The running utter applies it within 2 seconds."
+    )?;
+    Ok(())
+}
+
 /// `utter clients list [--json]`.
 pub fn list(home: &UtterHome, io: &mut Out<'_>, json: bool) -> Result<(), CmdError> {
     let names = if home.clients_dir().is_dir() {
@@ -96,10 +154,13 @@ pub fn list(home: &UtterHome, io: &mut Out<'_>, json: bool) -> Result<(), CmdErr
     } else {
         Vec::new()
     };
+    // An unreadable or broken settings file: the waits are unknown (`utter doctor` says why).
+    let settings = config::load_config(&home.config_file()).ok();
+    let wait = |n: &ClientName| settings.as_ref().map(|c| c.wait_of(n).as_secs());
     if json {
         let items: Vec<_> = names
             .iter()
-            .map(|n| serde_json::json!({"name": n.as_str()}))
+            .map(|n| serde_json::json!({"name": n.as_str(), "wait_seconds": wait(n)}))
             .collect();
         writeln!(io.out, "{}", serde_json::json!({ "clients": items }))?;
         return Ok(());
@@ -116,7 +177,11 @@ pub fn list(home: &UtterHome, io: &mut Out<'_>, json: bool) -> Result<(), CmdErr
         } else {
             ""
         };
-        writeln!(io.out, "{n}{note}")?;
+        let waits = match wait(&n) {
+            Some(s) => format!("waits up to {s} s"),
+            None => "wait unknown (settings file has a problem)".to_owned(),
+        };
+        writeln!(io.out, "{n:<20} {waits}{note}")?;
     }
     Ok(())
 }
@@ -209,7 +274,7 @@ mod tests {
     #[test]
     fn add_prints_the_file_not_the_token() {
         let (_d, home) = home();
-        let (out, r) = run(|io| add(&home, "my-app", io));
+        let (out, r) = run(|io| add(&home, "my-app", None, io));
         r.expect("add");
         let token = ClientStore::new(&home)
             .read(&name("my-app").expect("name"))
@@ -217,22 +282,25 @@ mod tests {
         assert!(!out.contains(token.as_str()), "the token is never printed");
         assert!(out.contains("my-app.token"), "{out}");
         let (out, _) = run(|io| list(&home, io, true));
-        assert_eq!(out.trim(), r#"{"clients":[{"name":"my-app"}]}"#);
-        let (_, r) = run(|io| add(&home, "Bad Name", io));
+        assert_eq!(
+            out.trim(),
+            r#"{"clients":[{"name":"my-app","wait_seconds":10}]}"#
+        );
+        let (_, r) = run(|io| add(&home, "Bad Name", None, io));
         assert!(r.is_err_and(|e| e.0.contains("not a valid client name")));
     }
 
     #[test]
     fn adding_a_client_named_utter_is_refused() {
         let (_d, home) = home();
-        let (_, r) = run(|io| add(&home, "utter", io));
+        let (_, r) = run(|io| add(&home, "utter", None, io));
         assert!(r.is_err_and(|e| e.0.contains("reserved for utter's menu bar app")));
     }
 
     #[test]
     fn revoking_cli_needs_force() {
         let (_d, home) = home();
-        run(|io| add(&home, "cli", io)).1.expect("add");
+        run(|io| add(&home, "cli", None, io)).1.expect("add");
         let (_, r) = run(|io| revoke(&home, "cli", false, io));
         assert!(r.is_err_and(|e| e.0.contains("--force")));
         assert!(
@@ -245,7 +313,7 @@ mod tests {
     #[test]
     fn revoke_waits_until_utter_refuses_the_old_token() {
         let (_d, home) = home();
-        run(|io| add(&home, "app", io)).1.expect("add");
+        run(|io| add(&home, "app", None, io)).1.expect("add");
         // A fake utter on this home's socket that refuses the token on the third ask.
         let asked = Arc::new(AtomicUsize::new(0));
         let n = asked.clone();
@@ -265,7 +333,7 @@ mod tests {
     #[test]
     fn revoke_fails_when_utter_keeps_the_old_token() {
         let (_d, home) = home();
-        run(|io| add(&home, "app", io)).1.expect("add");
+        run(|io| add(&home, "app", None, io)).1.expect("add");
         let f = fake_utter(|_| json_reply(200, &serde_json::json!({})));
         std::os::unix::fs::symlink(&f.socket, home.socket()).expect("socket link");
         let (_, r) = run(|io| rotate(&home, "app", io));
@@ -285,7 +353,7 @@ mod tests {
             }
         });
         std::os::unix::fs::symlink(&f.socket, home.socket()).expect("socket link");
-        let (_, r) = run(|io| add(&home, "app", io));
+        let (_, r) = run(|io| add(&home, "app", None, io));
         r.expect("add");
         assert_eq!(asked.load(Ordering::SeqCst), 3);
         let token = ClientStore::new(&home)
@@ -298,7 +366,7 @@ mod tests {
     #[test]
     fn rotate_checks_the_token_it_replaced() {
         let (_d, home) = home();
-        run(|io| add(&home, "app", io)).1.expect("add");
+        run(|io| add(&home, "app", None, io)).1.expect("add");
         let old = ClientStore::new(&home)
             .read(&name("app").expect("n"))
             .expect("t");
@@ -312,7 +380,7 @@ mod tests {
     #[test]
     fn a_refused_connection_with_utter_running_is_not_taken_as_stopped() {
         let (_d, home) = home();
-        run(|io| add(&home, "app", io)).1.expect("add");
+        run(|io| add(&home, "app", None, io)).1.expect("add");
         // utter's lock file names a live process (this one), but nothing answers.
         std::fs::write(home.lock_file(), format!("{}\n", std::process::id())).expect("lock");
         let (_, r) = run(|io| revoke(&home, "app", false, io));
@@ -325,11 +393,53 @@ mod tests {
     #[test]
     fn revoke_without_a_running_utter_is_done_at_once() {
         let (_d, home) = home();
-        run(|io| add(&home, "app", io)).1.expect("add");
+        run(|io| add(&home, "app", None, io)).1.expect("add");
         let (out, r) = run(|io| revoke(&home, "app", false, io));
         r.expect("revoke");
         assert!(out.contains("revoked"));
         let (_, r) = run(|io| revoke(&home, "app", false, io));
         assert!(r.is_err_and(|e| e.0.contains("no client named")));
+    }
+
+    #[test]
+    fn an_app_can_be_added_with_a_wait() {
+        let (_d, home) = home();
+        run(|io| add(&home, "switchboard", Some(30), io))
+            .1
+            .expect("add");
+        let text = std::fs::read_to_string(home.config_file()).expect("config");
+        assert_eq!(text, "clients.switchboard.wait_seconds = 30\n");
+        let (out, _) = run(|io| list(&home, io, false));
+        assert!(out.contains("switchboard") && out.contains("30 s"), "{out}");
+    }
+
+    #[test]
+    fn an_apps_wait_can_be_changed() {
+        let (_d, home) = home();
+        run(|io| add(&home, "app", None, io)).1.expect("add");
+        let (out, r) = run(|io| set(&home, "app", 45, io));
+        r.expect("set");
+        assert!(out.contains("45"), "{out}");
+        let (out, _) = run(|io| list(&home, io, true));
+        assert_eq!(
+            out.trim(),
+            r#"{"clients":[{"name":"app","wait_seconds":45}]}"#
+        );
+        let (_, r) = run(|io| set(&home, "app", 121, io));
+        assert!(r.is_err_and(|e| e.0.contains("0 to 120")));
+        let (_, r) = run(|io| set(&home, "nobody", 5, io));
+        assert!(r.is_err_and(|e| e.0.contains("no client named")));
+    }
+
+    #[test]
+    fn a_wait_out_of_range_adds_nothing() {
+        let (_d, home) = home();
+        let (_, r) = run(|io| add(&home, "app", Some(500), io));
+        assert!(r.is_err_and(|e| e.0.contains("0 to 120")));
+        assert!(
+            ClientStore::new(&home)
+                .read(&name("app").expect("n"))
+                .is_none()
+        );
     }
 }

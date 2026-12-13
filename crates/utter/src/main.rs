@@ -219,6 +219,17 @@ enum ClientsCmd {
     Add {
         /// The app's name: lower-case letters, digits and `-`.
         name: String,
+        /// How long its requests may wait for their turn, in seconds (0 to 120; default 10).
+        #[arg(long, value_name = "SECONDS")]
+        wait: Option<u32>,
+    },
+    /// Changes how long an app's requests may wait for their turn.
+    Set {
+        /// The app's name.
+        name: String,
+        /// Seconds, 0 to 120 (0 = answer "busy" at once).
+        #[arg(long, value_name = "SECONDS")]
+        wait: u32,
     },
     /// Lists the apps.
     List {
@@ -319,7 +330,8 @@ fn main() -> ExitCode {
             }
         }),
         Some(Cmd::Clients { cmd }) => run(|home, io| match cmd {
-            ClientsCmd::Add { name } => clients_cmd::add(home, &name, io),
+            ClientsCmd::Add { name, wait } => clients_cmd::add(home, &name, wait, io),
+            ClientsCmd::Set { name, wait } => clients_cmd::set(home, &name, wait, io),
             ClientsCmd::List { json } => clients_cmd::list(home, io, json),
             ClientsCmd::Revoke { name, force } => clients_cmd::revoke(home, &name, force, io),
             ClientsCmd::Rotate { name } => clients_cmd::rotate(home, &name, io),
