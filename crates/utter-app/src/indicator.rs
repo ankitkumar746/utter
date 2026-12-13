@@ -4,7 +4,7 @@
 use std::f32::consts::TAU;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::dictation::{Failure, Phase};
 
@@ -36,7 +36,8 @@ pub enum Show {
 pub const LOADING_TEXT: &str = "loading…";
 
 /// What to show for the dictation `phase` (`None`: dictation not running);
-/// `failed_recently`: the last failure is less than [`MESSAGE_FOR`] old.
+/// `failed_recently`: the last failure is newer than the message time (setting
+/// `indicator_message_seconds`).
 pub fn show(phase: Option<Phase>, failed_recently: bool) -> Show {
     match phase {
         None | Some(Phase::Off | Phase::Idle) => Show::Hidden,
@@ -51,9 +52,6 @@ pub fn show(phase: Option<Phase>, failed_recently: bool) -> Show {
         Some(Phase::Failed(_)) => Show::Hidden,
     }
 }
-
-/// How long a message stays (user, 2026-12-12: 5 s).
-pub const MESSAGE_FOR: Duration = Duration::from_secs(5);
 
 /// The capsule's size in points: its usual width, height, and widest for a message.
 pub const WIDTH: f64 = 170.0;
@@ -192,6 +190,7 @@ pub fn bar_colour(i: usize) -> (u8, u8, u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn sine(amplitude: f32, n: usize) -> Vec<f32> {
         (0..n).map(|i| amplitude * (i as f32 * 0.3).sin()).collect()
@@ -199,6 +198,15 @@ mod tests {
 
     use crate::dictation::MicError;
     use utter_daemon::dictation::DictationError;
+
+    #[test]
+    fn messages_default_to_two_seconds() {
+        // User, 2026-12-13: 2 s by default, settable.
+        assert_eq!(
+            utter_daemon::app_status::DictationSettings::default().message_for,
+            Duration::from_secs(2)
+        );
+    }
 
     #[test]
     fn each_phase_has_its_view() {

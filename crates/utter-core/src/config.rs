@@ -54,6 +54,8 @@ pub struct Config {
     pub dictation_indicator: bool,
     /// Screenshots, recordings and screen sharing may show the capsule.
     pub indicator_in_screen_capture: bool,
+    /// How long the capsule shows a problem, in seconds (1 to 30).
+    pub indicator_message_seconds: u32,
 }
 
 impl Default for Config {
@@ -77,6 +79,7 @@ impl Default for Config {
             dictation_output: Output::Type,
             dictation_indicator: true,
             indicator_in_screen_capture: false,
+            indicator_message_seconds: 2,
         }
     }
 }
@@ -214,6 +217,7 @@ const RULES: &[(&str, &str)] = &[
     ),
     ("dictation_indicator", "must be true or false"),
     ("indicator_in_screen_capture", "must be true or false"),
+    ("indicator_message_seconds", "must be 1 to 30"),
 ];
 
 fn rule_of(key: &str) -> Option<(&'static str, &'static str)> {
@@ -324,6 +328,11 @@ pub const SETTINGS: &[Setting] = &[
         about: "let recordings and screen sharing show the capsule",
     },
     Setting {
+        key: "indicator_message_seconds",
+        kind: Kind::Number,
+        about: "seconds the capsule shows a problem, 1 to 30",
+    },
+    Setting {
         key: "sounds",
         kind: Kind::Bool,
         about: "sounds when dictation starts, stops or fails",
@@ -428,6 +437,7 @@ impl Config {
             "dictation_output" => self.dictation_output.as_str().to_owned(),
             "dictation_indicator" => self.dictation_indicator.to_string(),
             "indicator_in_screen_capture" => self.indicator_in_screen_capture.to_string(),
+            "indicator_message_seconds" => self.indicator_message_seconds.to_string(),
             _ => return None,
         })
     }
@@ -609,6 +619,12 @@ fn validate(text: &str, c: &Config) -> Result<(), ConfigError> {
         return Err(err(
             "idle_unload_minutes",
             format!("must be 0 to 1440, got {}", c.idle_unload_minutes),
+        ));
+    }
+    if !(1..=30).contains(&c.indicator_message_seconds) {
+        return Err(err(
+            "indicator_message_seconds",
+            format!("must be 1 to 30, got {}", c.indicator_message_seconds),
         ));
     }
     if !(1..=50).contains(&c.log_max_files) {
@@ -1072,6 +1088,24 @@ mod tests {
         assert!(setting("dictation_indicator").is_some());
         assert!(setting("indicator_in_screen_capture").is_some());
         assert!(parse_config("dictation_indicator = \"no\"\n").is_err());
+    }
+
+    #[test]
+    fn indicator_messages_last_two_seconds_unless_set() {
+        assert_eq!(Config::default().indicator_message_seconds, 2);
+        let set = parse_config("indicator_message_seconds = 7\n").expect("parse");
+        assert_eq!(set.indicator_message_seconds, 7);
+        assert_eq!(
+            set.value_of("indicator_message_seconds").as_deref(),
+            Some("7")
+        );
+        assert!(setting("indicator_message_seconds").is_some());
+        for bad in ["0", "31", "-1", "\"two\""] {
+            let text = format!("indicator_message_seconds = {bad}\n");
+            assert!(parse_config(&text).is_err(), "{bad}");
+        }
+        assert!(parse_config("indicator_message_seconds = 30\n").is_ok());
+        assert!(parse_config("indicator_message_seconds = 1\n").is_ok());
     }
 
     #[test]

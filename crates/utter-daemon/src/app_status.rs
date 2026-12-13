@@ -66,6 +66,8 @@ pub struct DictationSettings {
     pub indicator: bool,
     /// Captures (recordings, sharing) may show the capsule.
     pub capturable: bool,
+    /// How long the capsule shows a problem.
+    pub message_for: std::time::Duration,
 }
 
 impl Default for DictationSettings {
@@ -76,6 +78,7 @@ impl Default for DictationSettings {
             output: utter_core::config::Output::Type,
             indicator: true,
             capturable: false,
+            message_for: std::time::Duration::from_secs(2),
         }
     }
 }

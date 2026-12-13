@@ -144,20 +144,21 @@ fn handle(event: Event) {
         // Every event: the first microphone prompt is often answered after the hold
         // ended (three cheap reads; the file is rewritten only on a change).
         r.refresh_permissions();
-        // A new failure: its message ends after MESSAGE_FOR.
+        // A new failure: its message ends after the set time.
         let failed_at = r.flow.failed_at();
-        let new_message = indicator::new_message(failed_at, r.message_for);
+        let new_message =
+            indicator::new_message(failed_at, r.message_for).then_some(r.settings.message_for);
         r.message_for = failed_at;
         Some((!was_recent && r.flow.recent_failure(now), new_message))
     });
     let (failed_now, new_message) = match failed_now {
         Some((f, m)) => (Some(f), m),
-        None => (None, false),
+        None => (None, None),
     };
     super::tray::refresh();
     refresh_indicator();
-    if new_message {
-        super::indicator::after_main(indicator::MESSAGE_FOR, refresh_indicator);
+    if let Some(after) = new_message {
+        super::indicator::after_main(after, refresh_indicator);
     }
     if failed_now == Some(true) {
         // Calm the icon down once the failure is no longer recent.
@@ -173,7 +174,7 @@ fn refresh_indicator() {
         RUNNING.with(|r| match r.try_borrow().ok().as_deref() {
             Some(Some(r)) if r.settings.indicator => indicator::show(
                 Some(r.flow.phase()),
-                r.flow.failed_within(Instant::now(), indicator::MESSAGE_FOR),
+                r.flow.failed_within(Instant::now(), r.settings.message_for),
             ),
             _ => Show::Hidden,
         })
