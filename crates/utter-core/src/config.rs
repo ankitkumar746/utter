@@ -8,6 +8,10 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use crate::clients::ClientName;
 use crate::types::ModelId;
 
 /// The largest settings file utter reads.
@@ -56,6 +60,31 @@ pub struct Config {
     pub indicator_in_screen_capture: bool,
     /// How long the capsule shows a problem, in seconds (1 to 30).
     pub indicator_message_seconds: u32,
+    /// App requests that may wait for their turn at once (1 to 10).
+    pub max_queued: u32,
+    /// Per-app settings, by app name (`clients.NAME.wait_seconds = N`).
+    pub clients: BTreeMap<String, ClientSettings>,
+}
+
+/// One app's settings.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClientSettings {
+    /// The longest an app's request waits for its turn, in seconds (0 to 120).
+    pub wait_seconds: u32,
+}
+
+/// How long an app's request waits for its turn unless the user sets otherwise.
+pub const DEFAULT_WAIT_SECONDS: u32 = 10;
+/// The longest wait the user may set for an app.
+pub const MAX_WAIT_SECONDS: u32 = 120;
+
+impl Default for ClientSettings {
+    fn default() -> Self {
+        ClientSettings {
+            wait_seconds: DEFAULT_WAIT_SECONDS,
+        }
+    }
 }
 
 impl Default for Config {
@@ -80,6 +109,8 @@ impl Default for Config {
             dictation_indicator: true,
             indicator_in_screen_capture: false,
             indicator_message_seconds: 2,
+            max_queued: 10,
+            clients: BTreeMap::new(),
         }
     }
 }
@@ -218,6 +249,7 @@ const RULES: &[(&str, &str)] = &[
     ("dictation_indicator", "must be true or false"),
     ("indicator_in_screen_capture", "must be true or false"),
     ("indicator_message_seconds", "must be 1 to 30"),
+    ("max_queued", "must be 1 to 10"),
 ];
 
 fn rule_of(key: &str) -> Option<(&'static str, &'static str)> {
@@ -372,6 +404,11 @@ pub const SETTINGS: &[Setting] = &[
         kind: Kind::Number,
         about: "connections that may wait at once, 2 to 64",
     },
+    Setting {
+        key: "max_queued",
+        kind: Kind::Number,
+        about: "app requests that may wait for their turn at once, 1 to 10",
+    },
 ];
 
 /// The setting called `key`.
@@ -438,9 +475,24 @@ impl Config {
             "dictation_indicator" => self.dictation_indicator.to_string(),
             "indicator_in_screen_capture" => self.indicator_in_screen_capture.to_string(),
             "indicator_message_seconds" => self.indicator_message_seconds.to_string(),
+            "max_queued" => self.max_queued.to_string(),
             _ => return None,
         })
     }
+
+    /// The longest `client`'s requests wait for their turn.
+    pub fn wait_of(&self, client: &ClientName) -> Duration {
+        let secs = self
+            .clients
+            .get(client.as_str())
+            .map_or(DEFAULT_WAIT_SECONDS, |c| c.wait_seconds);
+        Duration::from_secs(u64::from(secs))
+    }
+}
+
+/// The settings key for `client`'s wait.
+pub fn wait_key(client: &ClientName) -> String {
+    format!("clients.{client}.wait_seconds")
 }
 
 /// `text` with `key` set to `value` (TOML value text, from [`value_text`]): an existing
@@ -448,7 +500,7 @@ impl Config {
 /// added at the top. Comments, line endings and every other line are kept. Refused when
 /// the file is not valid settings now, when the result would not be, or when anything
 /// but `key` would change.
-pub fn with_setting(text: &str, key: &'static str, value: &str) -> Result<String, SetError> {
+pub fn with_setting(text: &str, key: &str, value: &str) -> Result<String, SetError> {
     parse_config(text)?;
     // A byte order mark stays in front; the lines are edited without it.
     let (bom, text) = match text.strip_prefix('\u{feff}') {
@@ -486,19 +538,36 @@ pub fn with_setting(text: &str, key: &'static str, value: &str) -> Result<String
     out.push_str(&lines.join(eol));
     out.push_str(eol);
     parse_config(&out).map_err(SetError::WouldBreak)?;
-    let table = |t: &str| {
-        t.parse::<toml::Table>()
-            .map_err(|_| SetError::NotOnlyThis(key))
-    };
+    let not_only = || SetError::NotOnlyThis(key.to_owned());
+    let table = |t: &str| t.parse::<toml::Table>().map_err(|_| not_only());
+    // The expected result: the old file with only `key` (possibly dotted) set.
     let mut expected = table(text)?;
-    let new_value = table(&setting)?
-        .remove(key)
-        .ok_or(SetError::NotOnlyThis(key))?;
-    expected.insert(key.to_owned(), new_value);
+    let mut new = table(&setting)?;
+    let parts: Vec<&str> = key.split('.').collect();
+    let (last, path) = parts.split_last().ok_or_else(not_only)?;
+    let mut from = &mut new;
+    let mut into = &mut expected;
+    for part in path {
+        from = from
+            .get_mut(*part)
+            .and_then(toml::Value::as_table_mut)
+            .ok_or_else(not_only)?;
+        into = into
+            .entry((*part).to_owned())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()
+            .ok_or_else(not_only)?;
+    }
+    into.insert((*last).to_owned(), from.remove(*last).ok_or_else(not_only)?);
     if table(out.trim_start_matches('\u{feff}'))? != expected {
-        return Err(SetError::NotOnlyThis(key));
+        return Err(not_only());
     }
     Ok(out)
+}
+
+/// `text` with `client`'s wait set to `seconds` (see [`with_setting`]).
+pub fn with_client_wait(text: &str, client: &ClientName, seconds: u32) -> Result<String, SetError> {
+    with_setting(text, &wait_key(client), &seconds.to_string())
 }
 
 /// `text` with the `model` setting set to `id` (see [`with_setting`]).
@@ -509,7 +578,7 @@ pub fn with_model(text: &str, id: &ModelId) -> Result<String, SetError> {
 /// Sets `key` to `value` in the settings file at `path` (created if missing), one
 /// writer at a time (a lock file beside it), through a temporary file and a rename (mode
 /// 0600). The daemon picks the change up by itself.
-pub fn set_setting(path: &Path, key: &'static str, value: &str) -> Result<(), SetError> {
+pub fn set_setting(path: &Path, key: &str, value: &str) -> Result<(), SetError> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -557,7 +626,7 @@ pub enum SetError {
     Io(#[from] io::Error),
     /// The edit would have changed more than this setting; the file is left alone.
     #[error("config.toml is laid out in a way utter cannot edit safely; set `{0}` by hand")]
-    NotOnlyThis(&'static str),
+    NotOnlyThis(String),
 }
 
 /// Parses and checks settings text.
@@ -644,6 +713,37 @@ fn validate(text: &str, c: &Config) -> Result<(), ConfigError> {
             "max_connections",
             format!("must be 2 to 64, got {}", c.max_connections),
         ));
+    }
+    if !(1..=10).contains(&c.max_queued) {
+        return Err(err(
+            "max_queued",
+            format!("must be 1 to 10, got {}", c.max_queued),
+        ));
+    }
+    for (name, client) in &c.clients {
+        let key = format!("clients.{name}.wait_seconds");
+        if name.parse::<ClientName>().is_err() {
+            return Err(ConfigError {
+                line: text
+                    .lines()
+                    .position(|l| {
+                        key_of(l).is_some_and(|k| k.starts_with(&format!("clients.{name}.")))
+                    })
+                    .map(|i| i + 1),
+                key: Some(key),
+                message: format!("'{name}' is not an app name (1 to 32 of a-z, 0-9 and '-')"),
+                kind: ConfigProblem::BadValue,
+            });
+        }
+        if client.wait_seconds > MAX_WAIT_SECONDS {
+            return Err(err(
+                &key,
+                format!(
+                    "must be 0 to {MAX_WAIT_SECONDS}, got {}",
+                    client.wait_seconds
+                ),
+            ));
+        }
     }
     if c.memory_limit_mb <= c.memory_target_mb {
         return Err(err(
@@ -1122,5 +1222,76 @@ mod tests {
             Ok("\"type_and_copy\"")
         );
         assert!(value_text(s, "paste").is_err_and(|e| e.contains("type_and_copy")));
+    }
+
+    #[test]
+    fn up_to_ten_requests_wait_by_default() {
+        assert_eq!(parse_config("").expect("default").max_queued, 10);
+        for good in [1, 5, 10] {
+            let c = parse_config(&format!("max_queued = {good}\n")).expect("good");
+            assert_eq!(c.max_queued, good);
+            assert_eq!(c.value_of("max_queued"), Some(good.to_string()));
+        }
+        for bad in [0, 11] {
+            let e = parse_config(&format!("max_queued = {bad}\n")).expect_err("bad");
+            assert_eq!(e.key.as_deref(), Some("max_queued"));
+            assert_eq!(e.line, Some(1));
+        }
+        assert!(setting("max_queued").is_some());
+    }
+
+    #[test]
+    fn apps_wait_ten_seconds_unless_set() {
+        let switchboard: ClientName = "switchboard".parse().expect("name");
+        let other: ClientName = "other".parse().expect("name");
+        let c = parse_config("").expect("default");
+        assert_eq!(c.wait_of(&switchboard), std::time::Duration::from_secs(10));
+        let c = parse_config("clients.switchboard.wait_seconds = 30\n").expect("dotted");
+        assert_eq!(c.wait_of(&switchboard), std::time::Duration::from_secs(30));
+        assert_eq!(c.wait_of(&other), std::time::Duration::from_secs(10));
+        let c = parse_config("[clients.switchboard]\nwait_seconds = 0\n").expect("table");
+        assert_eq!(c.wait_of(&switchboard), std::time::Duration::ZERO);
+        assert!(parse_config("clients.switchboard.wait_seconds = 120\n").is_ok());
+    }
+
+    #[test]
+    fn a_bad_app_wait_is_reported_with_its_line() {
+        let e = parse_config("keep_recordings = 1\nclients.switchboard.wait_seconds = 121\n")
+            .expect_err("too long");
+        assert_eq!(e.key.as_deref(), Some("clients.switchboard.wait_seconds"));
+        assert_eq!(e.line, Some(2));
+        assert!(e.message.contains("0 to 120"), "{}", e.message);
+        let e = parse_config("clients.Switch_Board.wait_seconds = 5\n").expect_err("name");
+        assert_eq!(e.kind, ConfigProblem::BadValue);
+        assert!(e.message.contains("Switch_Board"), "{}", e.message);
+        assert!(
+            parse_config("clients.switchboard.wait = 5\n").is_err(),
+            "unknown key"
+        );
+    }
+
+    #[test]
+    fn an_app_wait_is_set_on_one_line_and_keeps_the_rest() {
+        let name: ClientName = "switchboard".parse().expect("name");
+        let text = "# mine\nkeep_recordings = 5\n";
+        let out = with_client_wait(text, &name, 30).expect("add");
+        assert_eq!(
+            out,
+            "clients.switchboard.wait_seconds = 30\n# mine\nkeep_recordings = 5\n"
+        );
+        let out = with_client_wait(&out, &name, 45).expect("replace");
+        assert_eq!(
+            out,
+            "clients.switchboard.wait_seconds = 45\n# mine\nkeep_recordings = 5\n"
+        );
+        assert!(matches!(
+            with_client_wait(text, &name, 121),
+            Err(SetError::WouldBreak(_))
+        ));
+        let table = "[clients.switchboard]\nwait_seconds = 5\n";
+        assert!(
+            with_client_wait(table, &name, 30).is_err(),
+            "a hand-made table is left alone"
+        );
     }
 }

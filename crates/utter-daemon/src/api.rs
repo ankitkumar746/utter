@@ -79,6 +79,22 @@ pub struct ApiSettings {
     pub notifications: bool,
     /// The menu bar app's dictation settings.
     pub dictation: crate::app_status::DictationSettings,
+    /// Apps' wait limits set by the user, by app name; others wait [`DEFAULT_WAIT`].
+    pub waits: std::collections::BTreeMap<String, Duration>,
+}
+
+/// How long an app's request waits for its turn unless the user set otherwise.
+pub const DEFAULT_WAIT: Duration =
+    Duration::from_secs(utter_core::config::DEFAULT_WAIT_SECONDS as u64);
+
+impl ApiSettings {
+    /// The longest `client`'s requests wait for their turn.
+    pub fn wait_of(&self, client: &ClientName) -> Duration {
+        self.waits
+            .get(client.as_str())
+            .copied()
+            .unwrap_or(DEFAULT_WAIT)
+    }
 }
 
 impl Default for ApiSettings {
@@ -94,6 +110,7 @@ impl Default for ApiSettings {
             limit_cap: None,
             notifications: true,
             dictation: crate::app_status::DictationSettings::default(),
+            waits: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -125,6 +142,25 @@ pub struct App {
     pub last_job: std::sync::Mutex<Option<(u64, u64, std::time::Instant)>>,
     /// A dictation from the menu bar app is running (stopping drops it at once).
     pub dictating: std::sync::atomic::AtomicBool,
+    /// App transcriptions admitted and not yet answered (uploading, waiting or running):
+    /// shutdown gives these its grace, and waits for each to write its answer.
+    pub requests: std::sync::atomic::AtomicUsize,
+}
+
+/// Counts one admitted request in [`App::requests`] until dropped.
+struct InFlight<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> InFlight<'a> {
+    fn new(count: &'a std::sync::atomic::AtomicUsize) -> Self {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        InFlight(count)
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// The request handler for the server.
@@ -190,7 +226,8 @@ pub fn health(app: &App) -> Value {
         "build": utter_core::BUILD_ID,
         "state": state,
         "models": models,
-        "busy": snap.busy || app.pools.working_busy(),
+        "busy": snap.busy,
+        "queued": app.supervisor.queue().queued(),
         "limits": {"max_audio_ms": MAX_AUDIO_MS, "max_bytes": MAX_REQUEST_BYTES},
     });
     if let Some(detail) = detail {
@@ -263,9 +300,9 @@ fn warm(app: &App, req: &Request<Incoming>) -> Resp {
 
 /// `GET /v1/status`: live numbers for `utter status`.
 fn status(app: &App, req: &Request<Incoming>) -> Resp {
-    if authorize(app, req).is_none() {
+    let Some(client) = authorize(app, req) else {
         return unauthorized(app);
-    }
+    };
     let health = health(app);
     let snap = app.supervisor.snapshot();
     let settings = app.settings.load();
@@ -289,6 +326,8 @@ fn status(app: &App, req: &Request<Incoming>) -> Resp {
         "build": utter_core::BUILD_ID,
         "model": model,
         "busy": health["busy"],
+        "queued": health["queued"],
+        "wait_ms": u64::try_from(settings.wait_of(&client).as_millis()).unwrap_or(u64::MAX),
         "sandbox": {
             "on": snap.sandbox_on,
             "check": snap.sandbox_check.as_str(),
@@ -333,13 +372,16 @@ fn status(app: &App, req: &Request<Incoming>) -> Resp {
 }
 
 async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp {
-    let (client, _working) = match admit(app, &req, &conn) {
+    let (client, ticket) = match admit(app, &req, &conn) {
         Ok(admitted) => admitted,
         Err(refusal) => {
             drain(app, req).await;
             return *refusal;
         }
     };
+    let _in_flight = InFlight::new(&app.requests);
+    // Checked again when its turn comes: the app may be revoked while it waits.
+    let req_token = bearer(&req).map(str::to_owned);
     let settings = app.settings.load_full();
     let Some(boundary) = req
         .headers()
@@ -444,18 +486,44 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
         client: client.clone(),
         id: id.clone(),
     };
+    // `ms` runs from here: the wait, any load and the job, as one number (user).
     let started = Instant::now();
+    let limit = settings.wait_of(&client);
+    let wait = opts
+        .wait_ms
+        .map_or(limit, |ms| Duration::from_millis(ms).min(limit));
+    let mut waited = Duration::ZERO;
     let fingerprint = crate::badjobs::fingerprint(&audio[info.pcm.clone()]);
     let result = if let Some(before) = app.bad.refuse(&fingerprint) {
         // Failed twice already: answered at once with the error it got (M4-c).
+        drop(ticket);
         Err(before)
     } else {
-        tokio::select! {
-            result = app.supervisor.transcribe(job) => result,
-        () = conn.hung_up() => {
-                // The client is gone; `gone` logs the cancellation when dropped.
+        let turn = tokio::select! {
+            turn = ticket.turn(expected, tokio::time::Instant::now() + wait) => turn,
+            () = conn.hung_up() => {
+                // Gone while waiting: its place and its recording are freed.
                 return close_silently();
             }
+        };
+        waited = started.elapsed();
+        // Revoked while it waited: refused like any request without a valid token. The
+        // copy of the token is not kept past this check.
+        let allowed = turn.is_ok() && still_allowed(app, req_token.as_deref(), &client);
+        drop(req_token);
+        match turn {
+            Err(missed) => Err(app.supervisor.missed(missed)),
+            Ok(_) if !allowed => {
+                gone.logger = None;
+                return unauthorized(app);
+            }
+            Ok(permit) => tokio::select! {
+                result = app.supervisor.run_with(job, permit) => result,
+                () = conn.hung_up() => {
+                    // The client is gone; `gone` logs the cancellation when dropped.
+                    return close_silently();
+                }
+            },
         }
     };
     if let Err(e) = &result {
@@ -487,6 +555,8 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
                     id: id.clone(),
                     audio_ms: info.duration_ms,
                     ms,
+                    wait_ms: u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+                    load_ms: done.load_ms,
                     model: done.model.clone(),
                     peak_mb: app
                         .supervisor
@@ -545,7 +615,7 @@ fn admit(
     app: &App,
     req: &Request<Incoming>,
     conn: &Conn,
-) -> Result<(ClientName, crate::pools::Working), Box<Resp>> {
+) -> Result<(ClientName, crate::queue::Ticket), Box<Resp>> {
     if let Some(why) = daemon_reason(&app.state.load()) {
         return Err(Box::new(reject(app, 503, ErrorCode::NotReady, &why)));
     }
@@ -565,16 +635,42 @@ fn admit(
         }
         State::Ready => {}
     }
-    if snap.busy {
-        return Err(Box::new(busy(app, retry_after(&snap))));
-    }
     if content_length(req).is_some_and(|n| n > MAX_BODY_BYTES) {
         return Err(Box::new(reject(app, 413, ErrorCode::TooLarge, TOO_LARGE)));
     }
-    match conn.to_working() {
-        Some(working) => Ok((client, working)),
-        None => Err(Box::new(busy(app, 1))),
+    // Its place in line is taken before the upload, so uploads are bounded too.
+    match app
+        .supervisor
+        .queue()
+        .reserve(crate::queue::Who::App(client.clone()))
+    {
+        Ok(ticket) => {
+            conn.admitted();
+            Ok((client, ticket))
+        }
+        Err(crate::queue::Refused::Closed) => Err(Box::new(reject(
+            app,
+            503,
+            ErrorCode::NotReady,
+            "utter is stopping",
+        ))),
+        Err(crate::queue::Refused::AlreadyWaiting) => Err(Box::new(busy(
+            app,
+            retry_after(&snap),
+            "this app already has a request in line; send the next one once it is answered",
+        ))),
+        Err(crate::queue::Refused::Full) => Err(Box::new(busy(
+            app,
+            retry_after(&snap),
+            "too many requests are waiting for their turn",
+        ))),
     }
+}
+
+/// Whether the token a request was admitted with is still valid (it may have been
+/// revoked while the request waited).
+fn still_allowed(app: &App, token: Option<&str>, client: &ClientName) -> bool {
+    token.is_some_and(|t| app.tokens.load().verify(t).as_ref() == Some(client))
 }
 
 /// How long a refused upload is read and thrown away before the refusal is sent.
@@ -657,10 +753,17 @@ fn job_error(e: &JobError) -> (u16, ErrorCode, String, Option<u32>) {
         JobError::Busy { retry_after_s } => (
             429,
             ErrorCode::Busy,
-            "utter is working on another request".into(),
+            "utter was working on other requests and this one's wait ran out".into(),
             Some(*retry_after_s),
         ),
         JobError::NotReady(NotReadyWhy::Loading) => (503, ErrorCode::NotReady, LOADING.into(), None),
+        JobError::NotReady(NotReadyWhy::TurnedAway) => (
+            503,
+            ErrorCode::NotReady,
+            "utter stopped the requests that were waiting (utter cancel, or utter is stopping)"
+                .into(),
+            None,
+        ),
         JobError::NotReady(NotReadyWhy::Error(reason)) => {
             (503, ErrorCode::NotReady, reason.detail().into(), None)
         }
@@ -858,13 +961,8 @@ fn reject(app: &App, status: u16, code: ErrorCode, message: &str) -> Resp {
     error_response(status, code, message)
 }
 
-fn busy(app: &App, retry_after_s: u32) -> Resp {
-    let mut r = reject(
-        app,
-        429,
-        ErrorCode::Busy,
-        "utter is working on another request",
-    );
+fn busy(app: &App, retry_after_s: u32, message: &str) -> Resp {
+    let mut r = reject(app, 429, ErrorCode::Busy, message);
     r.headers_mut()
         .insert(hyper::header::RETRY_AFTER, retry_after_s.into());
     r

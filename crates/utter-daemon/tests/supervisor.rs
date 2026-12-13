@@ -149,7 +149,7 @@ async fn on_demand_load_is_ready_busy_not_loading() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn warm_keeps_ready_and_one_job_waits_for_it() {
+async fn warm_keeps_ready_and_a_waiting_request_runs_after_it() {
     let (s, _) = start("slow-load-800.gguf");
     let s = Arc::new(s);
     let warm = tokio::spawn({
@@ -160,22 +160,53 @@ async fn warm_keeps_ready_and_one_job_waits_for_it() {
     let snap = s.snapshot();
     assert_eq!(snap.state, State::Ready, "a warm-up is not `loading`");
     assert!(!snap.busy, "a warm-up is not busy");
-    let first = tokio::spawn({
-        let s = s.clone();
-        async move { s.transcribe(plain()).await }
-    });
-    tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
         matches!(s.transcribe(plain()).await, Err(JobError::Busy { .. })),
-        "only one job waits; no queue"
+        "a request that will not wait is told busy"
     );
-    let done = first
+    let ticket = s
+        .queue()
+        .reserve(utter_daemon::queue::Who::App("app".parse().expect("name")))
+        .expect("ticket");
+    let permit = ticket
+        .turn(
+            Duration::from_secs(1),
+            tokio::time::Instant::now() + Duration::from_secs(10),
+        )
         .await
-        .expect("join")
-        .expect("job waited for the warm-up");
+        .expect("waited for the warm-up");
+    let done = s.run_with(plain(), permit).await.expect("job");
     assert!(done.load_ms.is_none(), "the warm-up did the load");
     warm.await.expect("join").expect("warm");
     assert!(!s.snapshot().warming);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_whose_wait_ends_behind_a_warm_up_is_told_busy() {
+    let (s, _) = start("slow-load-800.gguf");
+    let s = Arc::new(s);
+    let warm = tokio::spawn({
+        let s = s.clone();
+        async move { s.warm().await }
+    });
+    wait_for("warming", || s.snapshot().warming).await;
+    let ticket = s
+        .queue()
+        .reserve(utter_daemon::queue::Who::App("app".parse().expect("name")))
+        .expect("ticket");
+    let missed = ticket
+        .turn(
+            Duration::from_secs(1),
+            tokio::time::Instant::now() + Duration::from_millis(100),
+        )
+        .await
+        .expect_err("a load counts against the wait (user)");
+    let e = s.missed(missed);
+    assert!(
+        matches!(e, JobError::Busy { retry_after_s } if retry_after_s >= 2),
+        "Retry-After covers the load, not just 1 s: {e:?}"
+    );
+    warm.await.expect("join").expect("warm");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1452,4 +1483,50 @@ async fn an_api_job_is_still_refused_while_a_waiting_job_holds_the_turn() {
     ));
     first.await.expect("join").expect("first");
     waiting.await.expect("join").expect("the waiting job ran");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dictation_goes_ahead_of_an_app_that_was_waiting_first() {
+    let (s, _) = start("ok.gguf");
+    let s = Arc::new(s);
+    let first = tokio::spawn({
+        let s = s.clone();
+        async move { s.transcribe(command(3, 60)).await }
+    });
+    wait_for("busy", || s.snapshot().busy).await;
+    let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let app = tokio::spawn({
+        let (s, order) = (s.clone(), order.clone());
+        async move {
+            let ticket = s
+                .queue()
+                .reserve(utter_daemon::queue::Who::App("app".parse().expect("name")))
+                .expect("ticket");
+            let permit = ticket
+                .turn(
+                    Duration::from_secs(1),
+                    tokio::time::Instant::now() + Duration::from_secs(10),
+                )
+                .await
+                .expect("turn");
+            order.lock().expect("lock").push("app");
+            s.run_with(plain(), permit).await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let dictation = tokio::spawn({
+        let (s, order) = (s.clone(), order.clone());
+        async move {
+            let permit = s
+                .dictation_turn(Duration::from_secs(1), Duration::from_secs(10))
+                .await
+                .expect("turn");
+            order.lock().expect("lock").push("dictation");
+            s.run_with(plain(), permit).await
+        }
+    });
+    first.await.expect("join").expect("first");
+    dictation.await.expect("join").expect("dictation ran");
+    app.await.expect("join").expect("app ran");
+    assert_eq!(*order.lock().expect("lock"), vec!["dictation", "app"]);
 }

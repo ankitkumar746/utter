@@ -25,6 +25,9 @@ pub struct RequestOptions {
     pub keep: bool,
     /// Trim silence for this request; `None` follows the user's setting.
     pub trim_silence: Option<bool>,
+    /// The longest this request waits for its turn, in ms; never longer than the app's
+    /// limit. `None`: the app's limit.
+    pub wait_ms: Option<u64>,
 }
 
 impl Default for RequestOptions {
@@ -35,6 +38,7 @@ impl Default for RequestOptions {
             correct: false,
             keep: true,
             trim_silence: None,
+            wait_ms: None,
         }
     }
 }
@@ -53,6 +57,7 @@ impl fmt::Debug for RequestOptions {
             .field("correct", &self.correct)
             .field("keep", &self.keep)
             .field("trim_silence", &self.trim_silence)
+            .field("wait_ms", &self.wait_ms)
             .finish()
     }
 }
@@ -261,6 +266,41 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
+    /// Every code. Adding a variant without listing it here fails to compile (below).
+    pub const ALL: [ErrorCode; 12] = [
+        ErrorCode::BadAudio,
+        ErrorCode::BadOptions,
+        ErrorCode::TooLarge,
+        ErrorCode::BadFormat,
+        ErrorCode::Busy,
+        ErrorCode::NotReady,
+        ErrorCode::Timeout,
+        ErrorCode::Cancelled,
+        ErrorCode::Unauthorized,
+        ErrorCode::Internal,
+        ErrorCode::NotFound,
+        ErrorCode::MethodNotAllowed,
+    ];
+
+    /// Whether a client can receive this code (`cancelled` is only logged: the client
+    /// is gone).
+    pub fn sent_to_clients(self) -> bool {
+        match self {
+            ErrorCode::Cancelled => false,
+            ErrorCode::BadAudio
+            | ErrorCode::BadOptions
+            | ErrorCode::TooLarge
+            | ErrorCode::BadFormat
+            | ErrorCode::Busy
+            | ErrorCode::NotReady
+            | ErrorCode::Timeout
+            | ErrorCode::Unauthorized
+            | ErrorCode::Internal
+            | ErrorCode::NotFound
+            | ErrorCode::MethodNotAllowed => true,
+        }
+    }
+
     /// The code as written in responses and logs.
     pub fn as_str(self) -> &'static str {
         match self {

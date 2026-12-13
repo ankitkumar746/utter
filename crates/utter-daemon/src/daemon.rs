@@ -377,6 +377,7 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
         draining: std::sync::atomic::AtomicBool::new(false),
         last_job: Mutex::new(None),
         dictating: std::sync::atomic::AtomicBool::new(false),
+        requests: Default::default(),
     });
     tokio::spawn({
         let (supervisor, logger) = (supervisor.clone(), logger.clone());
@@ -468,6 +469,8 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
 
     // Shutdown: no new connections, then the running job gets its grace.
     daemon.set_phase(Phase::Stopping);
+    // Requests waiting for their turn are answered 503 now; nothing new starts.
+    supervisor.queue().shut();
     // Requests that arrived together with the first (two Quit clicks, Quit and
     // `utter stop`) are the same request; only a later one ends the job at once.
     while control.shutdown.try_recv().is_ok() {}
@@ -476,11 +479,11 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
     let _ = memory_stop.send(true);
     let _ = std::fs::remove_file(&sock);
     let deadline = tokio::time::Instant::now() + opts.shutdown_grace;
-    // A dictation is not waited for: it is dropped (nothing typed after Quit).
-    let job_to_finish = |app: &App| {
-        supervisor.snapshot().busy && !app.dictating.load(std::sync::atomic::Ordering::SeqCst)
-    };
-    while pools.working_busy() || job_to_finish(&app) {
+    // App requests (uploads, and a running job) get the grace. A warm-up or the
+    // self-test is not waited for, nor a dictation: it is dropped (nothing typed after
+    // Quit).
+    let requests = || app.requests.load(std::sync::atomic::Ordering::SeqCst) > 0;
+    while requests() {
         tokio::select! {
             Some(()) = control.shutdown.recv() => break,
             () = tokio::time::sleep_until(deadline) => break,
@@ -490,7 +493,7 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
     supervisor.abort().await;
     // Let a handler whose job was just ended write its 503.
     let answered = tokio::time::Instant::now() + Duration::from_secs(1);
-    while pools.working_busy() && tokio::time::Instant::now() < answered {
+    while requests() && tokio::time::Instant::now() < answered {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     // The last recording may still be on its way to disk.
@@ -832,8 +835,19 @@ impl Daemon {
                 capturable: c.indicator_in_screen_capture,
                 message_for: std::time::Duration::from_secs(u64::from(c.indicator_message_seconds)),
             },
+            waits: c
+                .clients
+                .iter()
+                .map(|(name, client)| {
+                    (
+                        name.clone(),
+                        std::time::Duration::from_secs(u64::from(client.wait_seconds)),
+                    )
+                })
+                .collect(),
             ..ApiSettings::default()
         }));
+        self.app.supervisor.queue().set_max(c.max_queued as usize);
         self.app.logger.set_level(c.log_level);
         self.app
             .logger

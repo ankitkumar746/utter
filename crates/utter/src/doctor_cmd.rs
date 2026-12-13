@@ -866,14 +866,12 @@ fn daemon_leaves_room(home: &UtterHome, never_unloads: bool) -> Result<(), CmdEr
         )));
     }
     let state = printable(health["state"].as_str().unwrap_or("unknown"));
-    if health["busy"] == true || !matches!(state.as_str(), "ready" | "error") {
+    // Between two jobs `busy` is briefly false while others still wait.
+    let working = health["busy"] == true || health["queued"].as_u64().is_some_and(|n| n > 0);
+    if working || !matches!(state.as_str(), "ready" | "error") {
         return Err(CmdError(format!(
             "the running utter is {}; run this again when `utter status` shows it idle",
-            if health["busy"] == true {
-                "busy"
-            } else {
-                state.as_str()
-            }
+            if working { "busy" } else { state.as_str() }
         )));
     }
     Ok(())
@@ -1631,6 +1629,7 @@ mod tests {
             serde_json::json!({"state": "loading", "models": [{"id": "m-small", "loaded": false}]}),
             serde_json::json!({"state": "starting"}),
             serde_json::json!({"state": "ready", "busy": true, "models": [{"id": "m-small", "loaded": false}]}),
+            serde_json::json!({"state": "ready", "busy": false, "queued": 1, "models": [{"id": "m-small", "loaded": false}]}),
         ] {
             let utter = crate::client::tests::fake_utter(move |_| {
                 crate::client::tests::json_reply(200, &body)

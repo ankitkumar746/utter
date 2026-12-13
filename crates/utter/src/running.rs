@@ -238,7 +238,11 @@ fn write_details(
     writeln!(
         w,
         "  busy       {}",
-        if s["busy"] == true { "yes" } else { "no" }
+        match (s["busy"] == true, s["queued"].as_u64().unwrap_or(0)) {
+            (false, 0) => "no".to_owned(),
+            (true, 0) => "yes".to_owned(),
+            (_, n) => format!("yes, {n} waiting"),
+        }
     )?;
     let m = &s["memory"];
     let worker = m["worker_mb"].as_u64();
@@ -385,7 +389,7 @@ pub fn transcribe(
             "{message}. utter needs WAV, 16 kHz, mono, 16-bit; convert with: afconvert -f WAVE -d LEI16@16000 -c 1 <input> <output.wav>"
         ),
         "busy" => format!(
-            "utter is busy with another recording; try again in {} s",
+            "utter is busy: {message}; try again in {} s (`utter clients set cli --wait <seconds>` sets how long `utter transcribe` waits for its turn)",
             reply.retry_after.unwrap_or(1)
         ),
         "unauthorized" => {
@@ -698,6 +702,24 @@ mod tests {
     }
 
     #[test]
+    fn status_says_how_many_wait() {
+        for (busy, queued, shown) in [
+            (false, 0, "busy       no"),
+            (true, 0, "busy       yes"),
+            (true, 2, "busy       yes, 2 waiting"),
+        ] {
+            let mut body = status_body(utter_core::BUILD_ID);
+            body["busy"] = json!(busy);
+            body["queued"] = json!(queued);
+            let mut out = Vec::new();
+            let home = UtterHome::at(std::path::PathBuf::from("/nonexistent"));
+            write_details(&home, utter_core::models::LIST, &body, &mut out).expect("print");
+            let out = String::from_utf8(out).expect("utf8");
+            assert!(out.contains(shown), "{out}");
+        }
+    }
+
+    #[test]
     fn transcribe_prints_text_or_explains_the_error() {
         let f = fake_utter(|req| {
             if req.contains("\"keep\":false") {
@@ -719,7 +741,9 @@ mod tests {
             ..TranscribeOpts::default()
         };
         let (_, _, r) = run(|io| transcribe(&c, &wav, &busy, io));
-        assert!(r.is_err_and(|e| e.0.contains("try again in 7 s")));
+        assert!(r.is_err_and(|e| {
+            e.0.contains("busy now") && e.0.contains("try again in 7 s") && e.0.contains("--wait")
+        }));
     }
 
     #[test]

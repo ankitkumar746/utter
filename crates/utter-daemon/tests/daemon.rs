@@ -53,6 +53,7 @@ fn test_models() -> Vec<Entry> {
         entry("ok", "ok.gguf", Kind::Speech),
         entry("other", "other.gguf", Kind::Speech),
         entry("x-fail-load", "x-fail-load.gguf", Kind::Speech),
+        entry("slow", "slow-load-3000.gguf", Kind::Speech),
         entry("vad", VAD, Kind::SilenceDetector),
     ]
 }
@@ -498,7 +499,7 @@ async fn shutdown_waits_for_job() {
         let token = h.token.clone();
         async move { transcribe(&home, &token, &command_wav(3, 50)).await }
     });
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_until_busy(&h.home).await;
     d.handle.shutdown();
     let (status, body) = job.await.expect("join");
     assert_eq!(status, 200, "{body}");
@@ -516,7 +517,7 @@ async fn shutdown_requests_sent_together_still_give_the_job_its_grace() {
         let token = h.token.clone();
         async move { transcribe(&home, &token, &command_wav(3, 50)).await }
     });
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_until_busy(&h.home).await;
     d.handle.shutdown();
     d.handle.shutdown();
     let (status, body) = job.await.expect("join");
@@ -1662,4 +1663,91 @@ async fn a_model_load_is_logged_with_whether_it_was_sandboxed() {
         log_count(&h.home, r#""sandboxed":false"#)
     );
     assert!(log_count(&h.home, r#""event":"model_loaded""#) >= 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_apps_wait_and_the_line_size_come_from_settings() {
+    let h = new_home(
+        "model = \"ok\"\nmax_queued = 1\nclients.cli.wait_seconds = 45\n",
+        true,
+    );
+    let d = launch(options(&h.home)).await;
+    wait_state(&h.home, "ready").await;
+    let (status, body) = http(
+        &h.home.socket(),
+        &format!(
+            "GET /v1/status HTTP/1.1\r\nHost: u\r\nAuthorization: Bearer {}\r\n\r\n",
+            h.token
+        ),
+        b"",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["wait_ms"], 45_000);
+    assert_eq!(body["queued"], 0);
+    d.handle.shutdown();
+    d.task.await.expect("join").expect("clean exit");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_answers_waiting_requests_at_once_and_lets_the_job_finish() {
+    let h = new_home(GOOD, true);
+    let other = ClientStore::new(&h.home)
+        .add(&"other".parse().expect("name"))
+        .expect("add")
+        .as_str()
+        .to_owned();
+    let d = launch(options(&h.home)).await;
+    wait_state(&h.home, "ready").await;
+    // utter rereads the clients folder every 2 s.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let job = tokio::spawn({
+        let home = h.home.clone();
+        let token = h.token.clone();
+        async move { transcribe(&home, &token, &command_wav(3, 100)).await }
+    });
+    wait_until_busy(&h.home).await;
+    let waiting = tokio::spawn({
+        let home = h.home.clone();
+        async move { transcribe(&home, &other, &wav(&[0; 1600])).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let started = Instant::now();
+    d.handle.shutdown();
+    let (status, body) = waiting.await.expect("join");
+    assert_eq!(status, 503, "{body}");
+    assert!(started.elapsed() < Duration::from_millis(500), "at once");
+    let (status, body) = job.await.expect("join");
+    assert_eq!(status, 200, "the running job keeps its grace: {body}");
+    d.task.await.expect("join").expect("clean exit");
+}
+
+async fn wait_until_busy(home: &UtterHome) {
+    let until = Instant::now() + Duration::from_secs(8);
+    while health(home).await["busy"] != true {
+        assert!(Instant::now() < until, "never busy");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quitting_during_a_warm_up_does_not_wait_for_it() {
+    let h = new_home("model = \"slow\"\nidle_unload_minutes = 0\n", false);
+    place(&h.home, "slow-load-3000.gguf");
+    let d = launch(options(&h.home)).await;
+    wait_state(&h.home, "ready").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        health(&h.home).await["models"][0]["loaded"],
+        false,
+        "still loading"
+    );
+    let started = Instant::now();
+    d.handle.shutdown();
+    d.task.await.expect("join").expect("clean exit");
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "only app requests get the grace: {:?}",
+        started.elapsed()
+    );
 }

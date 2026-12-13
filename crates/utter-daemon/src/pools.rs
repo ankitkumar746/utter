@@ -1,16 +1,16 @@
-//! The two connection pools (spec 17b).
+//! The "arriving" connection pool (spec 17b).
 //!
 //! - "Arriving": connections that have not yet been moved on, at most `max_connections`.
 //!   Health is answered here. When it is full, the oldest connection that has sent
 //!   nothing for at least the grace period is dropped to make room; otherwise the new
 //!   connection is refused. A connection that has sent its request is never dropped.
-//! - "Working": one slot, for a transcription that passed its checks. It holds the slot
-//!   while its upload is read and its job runs.
+//! - A transcription that passed its checks leaves "arriving" for its place in the job
+//!   queue ([`crate::queue`]), which bounds uploads and waiting requests.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 /// The pools. Cheap to clone.
@@ -22,7 +22,6 @@ pub struct Pools {
 #[derive(Debug)]
 struct Shared {
     state: Mutex<State>,
-    working: Arc<Semaphore>,
 }
 
 #[derive(Debug)]
@@ -51,12 +50,6 @@ pub struct Arrival {
 /// Fires if the connection is dropped to make room.
 pub type Evicted = oneshot::Receiver<()>;
 
-/// The single working slot, held until dropped.
-#[derive(Debug)]
-pub struct Working {
-    _permit: OwnedSemaphorePermit,
-}
-
 impl Pools {
     /// Pools with `arriving` places and the given grace before a silent connection may be
     /// dropped.
@@ -69,7 +62,6 @@ impl Pools {
                     next: 0,
                     slots: Vec::new(),
                 }),
-                working: Arc::new(Semaphore::new(1)),
             }),
         }
     }
@@ -121,11 +113,6 @@ impl Pools {
         self.state().slots.len()
     }
 
-    /// Whether the working slot is taken.
-    pub fn working_busy(&self) -> bool {
-        self.shared.working.available_permits() == 0
-    }
-
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.shared
             .state
@@ -152,12 +139,9 @@ impl Arrival {
         }
     }
 
-    /// Leaves "arriving" for the working slot. `None` (and the place kept) when the
-    /// working slot is taken.
-    pub fn to_working(&self) -> Option<Working> {
-        let permit = self.pools.shared.working.clone().try_acquire_owned().ok()?;
+    /// Leaves "arriving": the request was admitted and has its place in the job queue.
+    pub fn admitted(&self) {
         self.pools.leave(self.id);
-        Some(Working { _permit: permit })
     }
 }
 
@@ -209,31 +193,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn to_working_frees_arriving() {
+    async fn admitted_frees_arriving() {
         let p = Pools::new(1, GRACE);
         let (a, _) = p.arrive().expect("a");
-        let w = a.to_working().expect("working");
+        a.admitted();
         assert_eq!(p.arriving(), 0);
-        assert!(p.working_busy());
         assert!(p.arrive().is_some());
         drop(a);
         assert_eq!(
             p.arriving(),
             0,
-            "dropping a moved arrival frees nothing twice"
+            "dropping an admitted arrival frees nothing twice"
         );
-        drop(w);
-        assert!(!p.working_busy());
-    }
-
-    #[tokio::test]
-    async fn second_working_busy() {
-        let p = Pools::new(3, GRACE);
-        let (a, _) = p.arrive().expect("a");
-        let (b, _) = p.arrive().expect("b");
-        let _w = a.to_working().expect("first");
-        assert!(b.to_working().is_none());
-        assert_eq!(p.arriving(), 1, "b keeps its place");
     }
 
     #[tokio::test]

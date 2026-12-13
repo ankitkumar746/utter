@@ -99,6 +99,7 @@ async fn start_with(model: Option<&str>, settings: ApiSettings) -> Env {
         draining: Default::default(),
         last_job: Default::default(),
         dictating: std::sync::atomic::AtomicBool::new(false),
+        requests: Default::default(),
     });
     let sock = home.socket();
     let listener = server::bind(&sock).expect("bind");
@@ -290,6 +291,7 @@ fn log_text(env: &Env) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn health_keys_stay_as_pinned_after_a_load() {
     // The contract is pinned (v1): nothing new, such as the backend, appears in health.
+    // `queued` was added with the job queue (contract change, user 2026-12-13).
     let env = start("ok.gguf").await;
     transcribe(&env, &plain_wav()).await;
     let r = health(&env).await;
@@ -301,7 +303,7 @@ async fn health_keys_stay_as_pinned_after_a_load() {
     assert_eq!(
         keys(&r.body),
         [
-            "api", "build", "busy", "limits", "models", "state", "version"
+            "api", "build", "busy", "limits", "models", "queued", "state", "version"
         ],
         "{r:?}"
     );
@@ -725,7 +727,11 @@ async fn busy_429_with_retry_after() {
         }
     });
     wait_for("busy", || env.app.supervisor.snapshot().busy).await;
-    let r = transcribe(&env, &plain_wav()).await;
+    let r = transcribe_parts(
+        &env,
+        &[("audio", &plain_wav()), ("options", br#"{"wait_ms": 0}"#)],
+    )
+    .await;
     assert_error(&r, 429, "busy");
     let after: u64 = r
         .header("retry-after")
@@ -914,7 +920,7 @@ async fn client_disconnect_mid_job_cancels_and_frees_gate() {
     wait_for("busy", || env.app.supervisor.snapshot().busy).await;
     drop(s);
     wait_for("gate free", || {
-        !env.app.supervisor.snapshot().busy && !env.app.pools.working_busy()
+        !env.app.supervisor.snapshot().busy && !env.app.supervisor.queue().active()
     })
     .await;
     assert_eq!(transcribe(&env, &plain_wav()).await.status, 200);
@@ -932,9 +938,9 @@ async fn client_disconnect_mid_upload() {
     );
     s.write_all(head.as_bytes()).await.expect("head");
     s.write_all(&vec![b'x'; 100_000]).await.expect("part");
-    wait_for("upload slot taken", || env.app.pools.working_busy()).await;
+    wait_for("upload slot taken", || env.app.supervisor.queue().active()).await;
     drop(s);
-    wait_for("slot free", || !env.app.pools.working_busy()).await;
+    wait_for("slot free", || !env.app.supervisor.queue().active()).await;
     assert_eq!(transcribe(&env, &plain_wav()).await.status, 200);
 }
 
@@ -965,7 +971,7 @@ async fn stalled_upload_closed_and_others_served() {
     let r = read_reply(&mut s).await;
     assert!(started.elapsed() < Duration::from_secs(3));
     assert!(r.status == 0 || r.status == 400, "{r:?}");
-    wait_for("slot free", || !env.app.pools.working_busy()).await;
+    wait_for("slot free", || !env.app.supervisor.queue().active()).await;
 }
 
 // ---------- final review fixes ----------
@@ -1016,7 +1022,7 @@ async fn upload_finishing_during_shutdown_gets_503() {
     );
     s.write_all(head.as_bytes()).await.expect("head");
     s.write_all(&body[..100]).await.expect("part");
-    wait_for("upload slot taken", || env.app.pools.working_busy()).await;
+    wait_for("upload slot taken", || env.app.supervisor.queue().active()).await;
     env.app.state.store(Arc::new(DaemonState {
         phase: Phase::Stopping,
         settings_problem: None,
@@ -1391,6 +1397,9 @@ async fn busy_refusal_reaches_a_client_that_sends_everything() {
         async move { transcribe(&env, &command_wav(3, 150)).await }
     });
     wait_for("busy", || env.app.supervisor.snapshot().busy).await;
+    // The app already has a request waiting: a third is refused before its upload.
+    let waiting = send_job(&env, &env.token, plain_wav(), None);
+    wait_for("one waits", || env.app.supervisor.queue().queued() == 1).await;
     let body = big_upload();
     let head = post_head(
         Some(&env.token),
@@ -1402,6 +1411,7 @@ async fn busy_refusal_reaches_a_client_that_sends_everything() {
         .expect("the whole upload was accepted");
     assert_error(&r, 429, "busy");
     assert!(r.header("retry-after").is_some(), "{r:?}");
+    assert_eq!(waiting.await.expect("join").status, 200);
     assert_eq!(first.await.expect("join").status, 200);
 }
 
@@ -1455,5 +1465,342 @@ async fn a_stalled_upload_is_refused_after_the_drain_window() {
     assert!(
         waited >= Duration::from_millis(1_500) && waited < Duration::from_secs(4),
         "{waited:?}"
+    );
+}
+
+// ---------- job queue ----------
+
+/// Adds an app and makes utter accept its token at once.
+fn add_client(env: &Env, name: &str) -> String {
+    let store = ClientStore::new(&env.home);
+    let token = store
+        .add(&name.parse().expect("name"))
+        .expect("add")
+        .as_str()
+        .to_owned();
+    env.app
+        .tokens
+        .store(Arc::new(store.load_all().expect("tokens")));
+    token
+}
+
+/// Sends a transcription in the background.
+fn send_job(
+    env: &Env,
+    token: &str,
+    audio: Vec<u8>,
+    options: Option<&str>,
+) -> tokio::task::JoinHandle<Reply> {
+    let sock = env.sock.clone();
+    let token = token.to_owned();
+    let options = options.map(str::to_owned);
+    tokio::spawn(async move {
+        let mut parts: Vec<(&str, &[u8])> = vec![("audio", &audio)];
+        if let Some(o) = &options {
+            parts.push(("options", o.as_bytes()));
+        }
+        let body = multipart(&parts);
+        let mut s = UnixStream::connect(&sock).await.expect("connect");
+        let head = post_head(
+            Some(&token),
+            body.len(),
+            &format!("multipart/form-data; boundary={BOUNDARY}"),
+        );
+        s.write_all(head.as_bytes()).await.expect("head");
+        s.write_all(&body).await.expect("body");
+        read_reply(&mut s).await
+    })
+}
+
+fn set_wait(env: &Env, name: &str, wait: Duration) {
+    let mut settings = (**env.app.settings.load()).clone();
+    settings.waits.insert(name.to_owned(), wait);
+    env.app.settings.store(Arc::new(settings));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_waits_for_the_running_job_and_ms_is_the_total() {
+    let env = start("ok.gguf").await;
+    let other = add_client(&env, "other");
+    let first = send_job(&env, &env.token, command_wav(3, 150), None);
+    wait_for("busy", || env.app.supervisor.snapshot().busy).await;
+    let started = Instant::now();
+    let r = transcribe_with_token(&env, &other, &plain_wav(), None).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    assert!(started.elapsed() >= Duration::from_millis(500), "it waited");
+    let ms = r.body["ms"].as_u64().expect("ms");
+    assert!(ms >= 500, "ms counts the wait: {ms}");
+    assert!(r.body.get("waited_ms").is_none(), "no breakdown for apps");
+    assert_eq!(first.await.expect("join").status, 200);
+    let log = log_text(&env);
+    assert!(log.contains("\"wait_ms\""), "utter's log has the split");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_ms_zero_is_told_busy_at_once() {
+    let env = start("ok.gguf").await;
+    let other = add_client(&env, "other");
+    let first = send_job(&env, &env.token, command_wav(3, 150), None);
+    wait_for("busy", || env.app.supervisor.snapshot().busy).await;
+    let started = Instant::now();
+    let r = transcribe_with_token(&env, &other, &plain_wav(), Some(r#"{"wait_ms": 0}"#)).await;
+    assert_error(&r, 429, "busy");
+    assert!(started.elapsed() < Duration::from_millis(800));
+    let after: u64 = r
+        .header("retry-after")
+        .and_then(|v| v.parse().ok())
+        .expect("Retry-After");
+    assert!(after >= 1, "{after}");
+    assert_eq!(first.await.expect("join").status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_apps_limit_caps_its_wait() {
+    let env = start("ok.gguf").await;
+    let other = add_client(&env, "other");
+    set_wait(&env, "other", Duration::from_millis(300));
+    let first = send_job(&env, &env.token, command_wav(3, 300), None);
+    wait_for("busy", || env.app.supervisor.snapshot().busy).await;
+    let started = Instant::now();
+    let r = transcribe_with_token(&env, &other, &plain_wav(), Some(r#"{"wait_ms": 60000}"#)).await;
+    assert_error(&r, 429, "busy");
+    let message = r.body["message"].as_str().expect("message");
+    assert!(message.contains("wait ran out"), "{message}");
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_millis(300) && took < Duration::from_secs(2),
+        "{took:?}"
+    );
+    assert!(r.header("retry-after").is_some());
+    assert_eq!(env.app.supervisor.queue().queued(), 0, "it left the line");
+    assert_eq!(first.await.expect("join").status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_waiting_request_per_app_and_the_line_is_capped() {
+    let env = start("ok.gguf").await;
+    let b = add_client(&env, "b");
+    let c = add_client(&env, "c");
+    let first = send_job(&env, &env.token, command_wav(3, 150), None);
+    wait_for("busy", || env.app.supervisor.snapshot().busy).await;
+    let waiting = send_job(&env, &b, plain_wav(), None);
+    wait_for("b waits", || env.app.supervisor.queue().queued() == 1).await;
+    let started = Instant::now();
+    let again = transcribe_with_token(&env, &b, &plain_wav(), None).await;
+    assert_error(&again, 429, "busy");
+    let says = |r: &Reply| r.body["message"].as_str().expect("message").to_owned();
+    assert!(says(&again).contains("already has a request"), "{again:?}");
+    env.app.supervisor.queue().set_max(1);
+    let full = transcribe_with_token(&env, &c, &plain_wav(), None).await;
+    assert_error(&full, 429, "busy");
+    assert!(says(&full).contains("waiting for their turn"), "{full:?}");
+    assert!(
+        started.elapsed() < Duration::from_millis(800),
+        "both at once"
+    );
+    assert_eq!(waiting.await.expect("join").status, 200);
+    assert_eq!(first.await.expect("join").status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_and_status_show_the_line_and_stay_fast() {
+    let env = start("ok.gguf").await;
+    let b = add_client(&env, "b");
+    set_wait(&env, "b", Duration::from_secs(30));
+    let first = send_job(&env, &env.token, command_wav(3, 150), None);
+    wait_for("busy", || env.app.supervisor.snapshot().busy).await;
+    let waiting = send_job(&env, &b, plain_wav(), None);
+    wait_for("b waits", || env.app.supervisor.queue().queued() == 1).await;
+    let started = Instant::now();
+    let h = health(&env).await;
+    assert!(started.elapsed() < Duration::from_millis(100));
+    assert_eq!(h.body["queued"], 1);
+    assert_eq!(h.body["busy"], true);
+    let st = get(
+        &env,
+        "/v1/status",
+        &format!("Authorization: Bearer {b}\r\n"),
+    )
+    .await;
+    assert_eq!(st.body["queued"], 1);
+    assert_eq!(st.body["wait_ms"], 30_000, "the caller's own limit");
+    assert_eq!(waiting.await.expect("join").status, 200);
+    first.await.expect("join");
+    assert_eq!(health(&env).await.body["queued"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_turns_away_the_waiting_requests() {
+    let env = start("ok.gguf").await;
+    let b = add_client(&env, "b");
+    let first = send_job(&env, &env.token, command_wav(3, 300), None);
+    wait_for("busy", || env.app.supervisor.snapshot().busy).await;
+    let waiting = send_job(&env, &b, plain_wav(), None);
+    wait_for("b waits", || env.app.supervisor.queue().queued() == 1).await;
+    env.app.supervisor.stop_job();
+    assert_error(&waiting.await.expect("join"), 503, "not_ready");
+    assert_error(&first.await.expect("join"), 500, "internal");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_client_that_hangs_up_leaves_the_line() {
+    let env = start("ok.gguf").await;
+    let b = add_client(&env, "b");
+    let first = send_job(&env, &env.token, command_wav(3, 200), None);
+    wait_for("busy", || env.app.supervisor.snapshot().busy).await;
+    let waiting = send_job(&env, &b, plain_wav(), None);
+    wait_for("b waits", || env.app.supervisor.queue().queued() == 1).await;
+    waiting.abort();
+    wait_for("b left", || env.app.supervisor.queue().queued() == 0).await;
+    assert_eq!(first.await.expect("join").status, 200);
+    wait_for("nothing runs", || !env.app.supervisor.snapshot().busy).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_revoked_while_waiting_is_refused_at_its_turn() {
+    let env = start("ok.gguf").await;
+    let b = add_client(&env, "b");
+    let first = send_job(&env, &env.token, command_wav(3, 150), None);
+    wait_for("busy", || env.app.supervisor.snapshot().busy).await;
+    let waiting = send_job(&env, &b, plain_wav(), None);
+    wait_for("b waits", || env.app.supervisor.queue().queued() == 1).await;
+    let store = ClientStore::new(&env.home);
+    store.revoke(&"b".parse().expect("name")).expect("revoke");
+    env.app
+        .tokens
+        .store(Arc::new(store.load_all().expect("tokens")));
+    assert_error(&waiting.await.expect("join"), 401, "unauthorized");
+    assert_eq!(first.await.expect("join").status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bad_wait_ms_is_bad_options() {
+    let env = start("ok.gguf").await;
+    for options in [
+        r#"{"wait_ms": -1}"#,
+        r#"{"wait_ms": "soon"}"#,
+        r#"{"wait_ms": 1.5}"#,
+    ] {
+        let r = transcribe_with_token(&env, &env.token, &plain_wav(), Some(options)).await;
+        assert_error(&r, 400, "bad_options");
+    }
+}
+
+async fn transcribe_with_token(
+    env: &Env,
+    token: &str,
+    audio: &[u8],
+    options: Option<&str>,
+) -> Reply {
+    send_job(env, token, audio.to_vec(), options)
+        .await
+        .expect("join")
+}
+
+// ---------- docs/openapi.json stays true ----------
+
+fn openapi() -> serde_json::Value {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/openapi.json");
+    serde_json::from_str(&std::fs::read_to_string(path).expect("openapi.json")).expect("json")
+}
+
+fn keys(v: &serde_json::Value) -> Vec<String> {
+    let mut k: Vec<String> = v.as_object().expect("object").keys().cloned().collect();
+    k.sort();
+    k
+}
+
+fn schema<'a>(spec: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+    &spec["components"]["schemas"][name]
+}
+
+fn required(spec: &serde_json::Value, name: &str) -> Vec<String> {
+    let mut r: Vec<String> = schema(spec, name)["required"]
+        .as_array()
+        .expect("required")
+        .iter()
+        .map(|v| v.as_str().expect("str").to_owned())
+        .collect();
+    r.sort();
+    r
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_openapi_file_matches_what_utter_answers() {
+    let spec = openapi();
+    // Every endpoint, with its method.
+    let mut paths = Vec::new();
+    for (path, ops) in spec["paths"].as_object().expect("paths") {
+        for method in keys(ops) {
+            paths.push(format!("{method} {path}"));
+        }
+    }
+    paths.sort();
+    assert_eq!(
+        paths,
+        [
+            "get /v1/health",
+            "get /v1/status",
+            "post /v1/transcribe",
+            "post /v1/warm"
+        ]
+    );
+    let env = start("ok.gguf").await;
+    // A transcription: every field of the reply, no more.
+    let done = transcribe(&env, &plain_wav()).await;
+    assert_eq!(done.status, 200);
+    assert_eq!(
+        keys(&done.body),
+        keys(&schema(&spec, "Transcription")["properties"])
+    );
+    assert_eq!(keys(&done.body), required(&spec, "Transcription"));
+    // Health after a load: every field but `detail` (only in `error`).
+    let h = health(&env).await.body;
+    let mut documented = keys(&schema(&spec, "Health")["properties"]);
+    documented.retain(|k| k != "detail");
+    assert_eq!(keys(&h), documented);
+    assert_eq!(keys(&h), required(&spec, "Health"));
+    assert_eq!(
+        keys(&h["models"][0]),
+        keys(&schema(&spec, "Model")["properties"])
+    );
+    // Status: what the file lists is there (status may hold more, for people).
+    let st = get(
+        &env,
+        "/v1/status",
+        &format!("Authorization: Bearer {}\r\n", env.token),
+    )
+    .await;
+    for k in required(&spec, "Status") {
+        assert!(st.body.get(&k).is_some(), "status lacks {k}");
+    }
+    // Warm.
+    let w = warm(&env, Some(&env.token)).await;
+    assert_eq!(keys(&w.body), keys(&schema(&spec, "Warm")["properties"]));
+    // Options: exactly the fields utter reads.
+    let options = serde_json::to_value(utter_core::types::RequestOptions::default()).expect("json");
+    assert_eq!(
+        keys(&options),
+        keys(&schema(&spec, "Options")["properties"])
+    );
+    // Error codes: exactly those a client can get.
+    let mut codes: Vec<String> = schema(&spec, "Error")["properties"]["error"]["enum"]
+        .as_array()
+        .expect("enum")
+        .iter()
+        .map(|v| v.as_str().expect("str").to_owned())
+        .collect();
+    codes.sort();
+    let mut sent: Vec<String> = utter_core::types::ErrorCode::ALL
+        .iter()
+        .filter(|c| c.sent_to_clients())
+        .map(|c| c.as_str().to_owned())
+        .collect();
+    sent.sort();
+    assert_eq!(codes, sent);
+    let refused = transcribe_parts(&env, &[("nothing", b"x")]).await;
+    assert_eq!(
+        keys(&refused.body),
+        keys(&schema(&spec, "Error")["properties"])
     );
 }

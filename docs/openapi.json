@@ -1,0 +1,226 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "utter",
+    "version": "v1",
+    "summary": "Local speech-to-text for the Mac, over a unix socket.",
+    "description": "The machine-readable form of docs/integration.md, which is the full guide (rules, timing, what to do on each error). utter listens only on the unix socket ~/.utter/utter.sock (or $UTTER_HOME/utter.sock), for processes of the same macOS user; there is no TCP port. The server URL below is a placeholder: send HTTP/1.1 over the socket, one request per connection. Within v1, utter may add optional fields and options; clients must ignore fields they do not know."
+  },
+  "servers": [
+    {
+      "url": "http://utter",
+      "description": "Over the unix socket ~/.utter/utter.sock; the host part is ignored."
+    }
+  ],
+  "security": [{ "token": [] }],
+  "paths": {
+    "/v1/health": {
+      "get": {
+        "operationId": "health",
+        "summary": "Whether utter is available. No token needed; answers within 100 ms in every state.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "utter's state.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Health" } } }
+          }
+        }
+      }
+    },
+    "/v1/transcribe": {
+      "post": {
+        "operationId": "transcribe",
+        "summary": "Transcribes one WAV recording. Waits for its turn when another job runs (up to the app's limit or `wait_ms`).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": ["audio"],
+                "properties": {
+                  "audio": {
+                    "type": "string",
+                    "contentMediaType": "audio/wav",
+                    "description": "WAV, PCM signed 16-bit little-endian, 16 kHz, mono; at most 5 minutes and 10,485,760 bytes."
+                  },
+                  "options": { "$ref": "#/components/schemas/Options" }
+                }
+              },
+              "encoding": { "options": { "contentType": "application/json" } }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The text.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Transcription" } } }
+          },
+          "400": { "$ref": "#/components/responses/Error" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "413": { "$ref": "#/components/responses/Error" },
+          "415": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Busy" },
+          "500": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" },
+          "504": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/warm": {
+      "post": {
+        "operationId": "warm",
+        "summary": "Starts loading the model so the next transcription does not wait for it. Returns at once; no body.",
+        "responses": {
+          "200": {
+            "description": "The model is already loaded.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Warm" } } }
+          },
+          "202": {
+            "description": "A load was started, or is already under way.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Warm" } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/status": {
+      "get": {
+        "operationId": "status",
+        "summary": "Live numbers, for people and tools (what `utter status` shows). Its fields may grow; read only what you need.",
+        "responses": {
+          "200": {
+            "description": "Live numbers.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Status" } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "token": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "The app's own token: 64 hex characters read from ~/.utter/clients/<name>.token (whitespace trimmed). The user creates it with `utter clients add <name>`."
+      }
+    },
+    "responses": {
+      "Error": {
+        "description": "An error; decide what to do from the HTTP status (see the guide's error table).",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
+      "Unauthorized": {
+        "description": "Missing, wrong or revoked token. Read the token file again once.",
+        "headers": { "WWW-Authenticate": { "schema": { "type": "string", "const": "Bearer" } } },
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
+      "Busy": {
+        "description": "The request waited its limit and another job still had the turn; or this app already has a request waiting; or the line is full.",
+        "headers": {
+          "Retry-After": {
+            "description": "Seconds until the jobs ahead are expected to finish.",
+            "schema": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      }
+    },
+    "schemas": {
+      "Health": {
+        "type": "object",
+        "required": ["api", "version", "build", "state", "models", "busy", "queued", "limits"],
+        "properties": {
+          "api": { "type": "array", "items": { "type": "string" }, "description": "API versions served, e.g. [\"v1\"]." },
+          "version": { "type": "string", "description": "utter's version, x.y.z." },
+          "build": { "type": "string", "description": "The exact build; show it, don't parse it." },
+          "state": { "type": "string", "enum": ["starting", "loading", "ready", "error"], "description": "Anything but `ready` means don't send work." },
+          "detail": { "type": "string", "description": "Only in `error`: a sentence for a person." },
+          "models": { "type": "array", "items": { "$ref": "#/components/schemas/Model" } },
+          "busy": { "type": "boolean", "description": "A job is running." },
+          "queued": { "type": "integer", "minimum": 0, "description": "Requests waiting for their turn." },
+          "limits": {
+            "type": "object",
+            "required": ["max_audio_ms", "max_bytes"],
+            "properties": {
+              "max_audio_ms": { "type": "integer", "description": "Longest recording, in ms." },
+              "max_bytes": { "type": "integer", "description": "Largest audio part, in bytes." }
+            }
+          }
+        }
+      },
+      "Model": {
+        "type": "object",
+        "required": ["id", "loaded"],
+        "properties": {
+          "id": { "type": "string" },
+          "loaded": { "type": "boolean", "description": "false is normal: utter unloads an idle model and loads it on the next request." },
+          "languages": { "type": "array", "items": { "type": "string" }, "description": "Once the model has been loaded." },
+          "hints": { "type": "boolean", "description": "Once loaded: whether `hints` will be used." }
+        }
+      },
+      "Options": {
+        "type": "object",
+        "description": "Every field is optional; unknown fields are ignored. At most 64 KiB.",
+        "properties": {
+          "lang": { "type": ["string", "null"], "description": "A language code such as \"en\" or \"pt-BR\"; leave out to let the model decide." },
+          "hints": { "type": "array", "items": { "type": "string", "maxLength": 64 }, "maxItems": 200, "description": "Vocabulary hints, used only when the model supports them and the user turned hints on." },
+          "trim_silence": { "type": ["boolean", "null"], "description": "Overrides the user's setting for this request." },
+          "wait_ms": { "type": ["integer", "null"], "minimum": 0, "description": "Longest wait for this request's turn, in ms; never longer than the app's limit. 0 = 429 at once if a job runs or the model is being loaded for someone else (including a warm-up you asked for). Leave out to wait up to the app's limit." },
+          "keep": { "type": "boolean", "description": "Accepted; has no effect (apps' recordings are never kept)." },
+          "correct": { "type": "boolean", "description": "Reserved; accepted and ignored." }
+        }
+      },
+      "Transcription": {
+        "type": "object",
+        "required": ["id", "raw", "text", "model", "lang", "ms", "audio_ms", "hints_used", "trimmed", "speech_ms", "incomplete"],
+        "properties": {
+          "id": { "type": "string", "description": "Unique and opaque; names this transcription in utter's log." },
+          "raw": { "type": "string", "description": "The engine's own output." },
+          "text": { "type": "string", "description": "The text to use." },
+          "model": { "type": "string" },
+          "lang": { "type": "string" },
+          "ms": { "type": "integer", "description": "Wall time from the whole upload read to the text: wait, any model load and transcription, as one number." },
+          "audio_ms": { "type": "integer", "description": "Length of the recording." },
+          "hints_used": { "type": "boolean" },
+          "trimmed": { "type": "boolean", "description": "Whether silence was trimmed." },
+          "speech_ms": { "type": ["integer", "null"], "description": "Audio left after trimming; null when not trimmed; 0 = no speech found." },
+          "incomplete": { "type": "boolean", "description": "The engine stopped early; `text` is what it had." }
+        }
+      },
+      "Warm": {
+        "type": "object",
+        "required": ["state"],
+        "properties": { "state": { "type": "string", "enum": ["loading", "ready"] } }
+      },
+      "Status": {
+        "type": "object",
+        "description": "Only the fields an app may rely on are listed; there are more, for people.",
+        "required": ["state", "version", "build", "model", "busy", "queued", "wait_ms"],
+        "properties": {
+          "state": { "type": "string", "enum": ["starting", "loading", "ready", "error"] },
+          "version": { "type": "string" },
+          "build": { "type": "string" },
+          "model": { "type": ["object", "null"] },
+          "busy": { "type": "boolean", "description": "A job is running." },
+          "queued": { "type": "integer", "minimum": 0, "description": "Requests waiting for their turn." },
+          "wait_ms": { "type": "integer", "minimum": 0, "description": "The calling app's wait limit, set by the user (default 10000)." }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "required": ["error", "message"],
+        "properties": {
+          "error": {
+            "type": "string",
+            "enum": ["bad_audio", "bad_options", "too_large", "bad_format", "busy", "not_ready", "timeout", "unauthorized", "internal", "not_found", "method_not_allowed"],
+            "description": "Treat a code you don't know by its HTTP status."
+          },
+          "message": { "type": "string", "description": "For people; don't parse it." }
+        }
+      }
+    }
+  }
+}
