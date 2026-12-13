@@ -201,7 +201,11 @@ async fn a_request_whose_wait_ends_behind_a_warm_up_is_told_busy() {
         )
         .await
         .expect_err("a load counts against the wait (user)");
-    assert!(matches!(s.missed(missed), JobError::Busy { retry_after_s } if retry_after_s >= 1));
+    let e = s.missed(missed);
+    assert!(
+        matches!(e, JobError::Busy { retry_after_s } if retry_after_s >= 2),
+        "Retry-After covers the load, not just 1 s: {e:?}"
+    );
     warm.await.expect("join").expect("warm");
 }
 

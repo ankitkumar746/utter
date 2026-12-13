@@ -168,7 +168,7 @@
           "lang": { "type": ["string", "null"], "description": "A language code such as \"en\" or \"pt-BR\"; leave out to let the model decide." },
           "hints": { "type": "array", "items": { "type": "string", "maxLength": 64 }, "maxItems": 200, "description": "Vocabulary hints, used only when the model supports them and the user turned hints on." },
           "trim_silence": { "type": ["boolean", "null"], "description": "Overrides the user's setting for this request." },
-          "wait_ms": { "type": ["integer", "null"], "minimum": 0, "description": "Longest wait for this request's turn, in ms; never longer than the app's limit. 0 = 429 at once if a job runs. Leave out to wait up to the app's limit." },
+          "wait_ms": { "type": ["integer", "null"], "minimum": 0, "description": "Longest wait for this request's turn, in ms; never longer than the app's limit. 0 = 429 at once if a job runs or the model is being loaded for someone else (including a warm-up you asked for). Leave out to wait up to the app's limit." },
           "keep": { "type": "boolean", "description": "Accepted; has no effect (apps' recordings are never kept)." },
           "correct": { "type": "boolean", "description": "Reserved; accepted and ignored." }
         }

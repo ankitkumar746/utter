@@ -37,8 +37,8 @@ worse than it could). Each line links to the section that explains it.
    available](#checking-whether-utter-is-available))
 2. After 429, wait `Retry-After` seconds before trying again; give up after about 2
    minutes and tell the user utter is busy. ([Waiting your turn](#waiting-your-turn))
-3. Send `wait_ms: 0` when your user would rather see "busy" at once than wait.
-   ([Waiting your turn](#waiting-your-turn))
+3. Send `wait_ms: 0` only when your user would rather see "busy" at once than wait (and
+   then don't also call `POST /v1/warm`). ([Waiting your turn](#waiting-your-turn))
 4. Call `POST /v1/warm` when the user starts recording, so the model is loaded by the
    time the audio arrives. ([Loading ahead](#loading-ahead-post-v1warm))
 5. Send `Content-Length` (and ideally `Expect: 100-continue`), so a refusal reaches you
@@ -191,8 +191,9 @@ The body is `multipart/form-data` with:
     said a recording *may* be kept.
   - `wait_ms`: the longest this request waits for its turn, in milliseconds (a whole
     number, 0 or more). Never longer than the limit the user set for your app. `0` means
-    "don't wait": 429 at once if another job is running. Leave it out to wait up to your
-    app's limit.
+    "don't wait": 429 at once if another job is running or the model is being loaded
+    for someone else (including your own `POST /v1/warm`). Leave it out to wait up to
+    your app's limit.
   - `correct`: reserved for post-correction; accepted and ignored for now.
   - Unknown options are ignored.
 
@@ -343,7 +344,7 @@ way), `200 {"state": "ready"}` when the model is already loaded, 503 `not_ready`
 
 While a warm-up loads, health stays `ready` (`loaded: false`). A transcription sent
 meanwhile waits in line for the load (the time counts toward its wait) and is then
-served. A warm-up never jumps the line: it is skipped when requests are already waiting.
+served; one sent with `wait_ms: 0` gets 429, so don't combine the two. A warm-up never jumps the line: it is skipped when requests are already waiting.
 
 ## Live numbers: `GET /v1/status`
 

@@ -377,6 +377,7 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
         draining: std::sync::atomic::AtomicBool::new(false),
         last_job: Mutex::new(None),
         dictating: std::sync::atomic::AtomicBool::new(false),
+        requests: Default::default(),
     });
     tokio::spawn({
         let (supervisor, logger) = (supervisor.clone(), logger.clone());
@@ -478,9 +479,11 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
     let _ = memory_stop.send(true);
     let _ = std::fs::remove_file(&sock);
     let deadline = tokio::time::Instant::now() + opts.shutdown_grace;
-    // Uploads, and the running job, get the grace. A dictation is not waited for: it is
-    // dropped (nothing typed after Quit), which frees the slot at once.
-    while supervisor.queue().active() {
+    // App requests (uploads, and a running job) get the grace. A warm-up or the
+    // self-test is not waited for, nor a dictation: it is dropped (nothing typed after
+    // Quit).
+    let requests = || app.requests.load(std::sync::atomic::Ordering::SeqCst) > 0;
+    while requests() {
         tokio::select! {
             Some(()) = control.shutdown.recv() => break,
             () = tokio::time::sleep_until(deadline) => break,
@@ -490,7 +493,7 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
     supervisor.abort().await;
     // Let a handler whose job was just ended write its 503.
     let answered = tokio::time::Instant::now() + Duration::from_secs(1);
-    while supervisor.queue().active() && tokio::time::Instant::now() < answered {
+    while requests() && tokio::time::Instant::now() < answered {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     // The last recording may still be on its way to disk.

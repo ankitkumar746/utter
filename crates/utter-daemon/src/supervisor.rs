@@ -1165,11 +1165,14 @@ impl Owner {
         if self.is_loaded() {
             return Ok(());
         }
-        // Still `ready`: a job that arrives waits for this load (see `admit_job`).
+        // Still `ready`: a request that arrives waits in line for this load, and is
+        // told when it should be done if its wait runs out (`Retry-After`).
         self.warming = true;
+        self.busy_until = Some(std::time::Instant::now() + crate::limit::DEFAULT_LOAD_ESTIMATE);
         self.publish();
         let result = self.start_and_load().await.map(|_| ());
         self.warming = false;
+        self.busy_until = None;
         self.publish();
         result
     }

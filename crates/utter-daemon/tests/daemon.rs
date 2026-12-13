@@ -53,6 +53,7 @@ fn test_models() -> Vec<Entry> {
         entry("ok", "ok.gguf", Kind::Speech),
         entry("other", "other.gguf", Kind::Speech),
         entry("x-fail-load", "x-fail-load.gguf", Kind::Speech),
+        entry("slow", "slow-load-3000.gguf", Kind::Speech),
         entry("vad", VAD, Kind::SilenceDetector),
     ]
 }
@@ -498,7 +499,7 @@ async fn shutdown_waits_for_job() {
         let token = h.token.clone();
         async move { transcribe(&home, &token, &command_wav(3, 50)).await }
     });
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_until_busy(&h.home).await;
     d.handle.shutdown();
     let (status, body) = job.await.expect("join");
     assert_eq!(status, 200, "{body}");
@@ -516,7 +517,7 @@ async fn shutdown_requests_sent_together_still_give_the_job_its_grace() {
         let token = h.token.clone();
         async move { transcribe(&home, &token, &command_wav(3, 50)).await }
     });
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_until_busy(&h.home).await;
     d.handle.shutdown();
     d.handle.shutdown();
     let (status, body) = job.await.expect("join");
@@ -1727,4 +1728,26 @@ async fn wait_until_busy(home: &UtterHome) {
         assert!(Instant::now() < until, "never busy");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quitting_during_a_warm_up_does_not_wait_for_it() {
+    let h = new_home("model = \"slow\"\nidle_unload_minutes = 0\n", false);
+    place(&h.home, "slow-load-3000.gguf");
+    let d = launch(options(&h.home)).await;
+    wait_state(&h.home, "ready").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        health(&h.home).await["models"][0]["loaded"],
+        false,
+        "still loading"
+    );
+    let started = Instant::now();
+    d.handle.shutdown();
+    d.task.await.expect("join").expect("clean exit");
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "only app requests get the grace: {:?}",
+        started.elapsed()
+    );
 }

@@ -142,6 +142,25 @@ pub struct App {
     pub last_job: std::sync::Mutex<Option<(u64, u64, std::time::Instant)>>,
     /// A dictation from the menu bar app is running (stopping drops it at once).
     pub dictating: std::sync::atomic::AtomicBool,
+    /// App transcriptions admitted and not yet answered (uploading, waiting or running):
+    /// shutdown gives these its grace, and waits for each to write its answer.
+    pub requests: std::sync::atomic::AtomicUsize,
+}
+
+/// Counts one admitted request in [`App::requests`] until dropped.
+struct InFlight<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> InFlight<'a> {
+    fn new(count: &'a std::sync::atomic::AtomicUsize) -> Self {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        InFlight(count)
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// The request handler for the server.
@@ -360,6 +379,7 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
             return *refusal;
         }
     };
+    let _in_flight = InFlight::new(&app.requests);
     // Checked again when its turn comes: the app may be revoked while it waits.
     let req_token = bearer(&req).map(str::to_owned);
     let settings = app.settings.load_full();
@@ -487,10 +507,13 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
             }
         };
         waited = started.elapsed();
+        // Revoked while it waited: refused like any request without a valid token. The
+        // copy of the token is not kept past this check.
+        let allowed = turn.is_ok() && still_allowed(app, req_token.as_deref(), &client);
+        drop(req_token);
         match turn {
             Err(missed) => Err(app.supervisor.missed(missed)),
-            // Revoked while it waited: refused like any request without a valid token.
-            Ok(_) if !still_allowed(app, req_token.as_deref(), &client) => {
+            Ok(_) if !allowed => {
                 gone.logger = None;
                 return unauthorized(app);
             }

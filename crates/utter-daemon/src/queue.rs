@@ -59,7 +59,9 @@ struct Inner {
     held: bool,
     shut: bool,
     next: u64,
-    tickets: usize,
+    /// Every ticket still alive (uploading, waiting, or turned away but not yet
+    /// answered): the limits count these, so `utter cancel` cannot let more in.
+    live: Vec<(u64, Who)>,
     waiters: Vec<Waiter>,
 }
 
@@ -108,7 +110,7 @@ impl Queue {
                 held: false,
                 shut: false,
                 next: 0,
-                tickets: 0,
+                live: Vec::new(),
                 waiters: Vec::new(),
             })),
         }
@@ -128,16 +130,16 @@ impl Queue {
         }
         if let Who::App(client) = &who {
             if inner
-                .waiters
+                .live
                 .iter()
-                .any(|w| matches!(&w.who, Who::App(c) if c == client))
+                .any(|(_, w)| matches!(w, Who::App(c) if c == client))
             {
                 return Err(Refused::AlreadyWaiting);
             }
             let apps = inner
-                .waiters
+                .live
                 .iter()
-                .filter(|w| matches!(w.who, Who::App(_)))
+                .filter(|(_, w)| matches!(w, Who::App(_)))
                 .count();
             if apps >= inner.max {
                 return Err(Refused::Full);
@@ -145,7 +147,7 @@ impl Queue {
         }
         let id = inner.next;
         inner.next += 1;
-        inner.tickets += 1;
+        inner.live.push((id, who.clone()));
         let (grant, rx) = oneshot::channel();
         inner.waiters.push(Waiter {
             id,
@@ -196,7 +198,7 @@ impl Queue {
     /// Whether any request holds a ticket or the slot (for shutdown to wait on).
     pub fn active(&self) -> bool {
         let inner = self.lock();
-        inner.held || inner.tickets > 0
+        inner.held || !inner.live.is_empty()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -277,7 +279,7 @@ impl Drop for Ticket {
     fn drop(&mut self) {
         let mut inner = self.queue.lock();
         inner.waiters.retain(|w| w.id != self.id);
-        inner.tickets -= 1;
+        inner.live.retain(|(id, _)| *id != self.id);
     }
 }
 
@@ -478,5 +480,20 @@ mod tests {
         assert!(q.active(), "running");
         drop(p);
         assert!(!q.active());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_turned_away_request_still_uploading_keeps_counting() {
+        let q = Queue::new(1);
+        let _running = q.try_take().expect("slot");
+        let uploading = q.reserve(app("a")).expect("a");
+        q.turn_away_all();
+        assert_eq!(q.reserve(app("a")).err(), Some(Refused::AlreadyWaiting));
+        assert_eq!(q.reserve(app("b")).err(), Some(Refused::Full));
+        drop(uploading);
+        assert!(
+            q.reserve(app("a")).is_ok(),
+            "freed once its handler is done"
+        );
     }
 }

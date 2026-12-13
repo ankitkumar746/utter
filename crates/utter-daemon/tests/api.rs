@@ -99,6 +99,7 @@ async fn start_with(model: Option<&str>, settings: ApiSettings) -> Env {
         draining: Default::default(),
         last_job: Default::default(),
         dictating: std::sync::atomic::AtomicBool::new(false),
+        requests: Default::default(),
     });
     let sock = home.socket();
     let listener = server::bind(&sock).expect("bind");
