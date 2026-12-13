@@ -116,7 +116,8 @@ enum Cmd {
         /// Do not trim silence for this file.
         #[arg(long)]
         no_trim: bool,
-        /// Do not keep this recording in utter's history.
+        /// Accepted for older scripts; changes nothing (utter never keeps recordings sent by
+        /// `utter transcribe`).
         #[arg(long)]
         no_keep: bool,
         /// Print the whole reply as JSON.
@@ -1111,7 +1112,12 @@ mod docs_tests {
         use clap::Parser;
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
         let mut bad = Vec::new();
-        for doc in ["README.md", "docs/integration.md", "docs/development.md"] {
+        for doc in [
+            "README.md",
+            "docs/guide.md",
+            "docs/integration.md",
+            "docs/development.md",
+        ] {
             let text = std::fs::read_to_string(format!("{root}/{doc}")).expect(doc);
             let commands = quoted_commands(&text);
             assert!(!commands.is_empty(), "{doc}");
