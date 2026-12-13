@@ -155,7 +155,14 @@ See [docs/development.md](docs/development.md).
 
 ## Licence
 
-utter is licensed under the [GNU Affero General Public License v3.0 or later](LICENSE).
+Copyright (C) 2026 Ankit Kumar
+
+utter is free software: you can redistribute it and/or modify it under the terms of the
+[GNU Affero General Public License](LICENSE) as published by the Free Software Foundation,
+either version 3 of the License, or (at your option) any later version. It is distributed
+in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied
+warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General
+Public License for more details.
 If you run a modified version of utter for others over a network, you must offer them its
 source code.
 
@@ -164,3 +171,7 @@ utter is built from open-source libraries under their own licences:
 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) (data and models). Each speech model
 comes from its maker under its own licence, which utter shows and asks you to accept
 before downloading.
+
+The LibriSpeech audio clips in `tests/golden/public/` and `crates/utter/assets/selftest/`
+are not under the AGPL: they are CC BY 4.0 (see
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)).

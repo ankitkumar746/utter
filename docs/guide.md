@@ -335,7 +335,10 @@ is the same.
   crash its cache folder is emptied, so nothing it wrote is reused.
 
 **What it cannot protect against:** other software already running as your user (it can
-read the token files and kept recordings), and the administrator (root). Time Machine
+read the token files and kept recordings), and the administrator (root). One speech worker serves
+every app and your own dictation in turn: an app able to break into the speech engine with
+crafted audio would stay inside the sandbox (no network, no files), but could affect later
+transcriptions until the worker restarts. Give tokens only to apps you trust. Time Machine
 and other backups copy `~/.utter` like any folder, tokens and kept recordings included,
 and the golden recordings in `~/Library/Application Support/utter/golden/` if you made
 any (see [development.md](development.md)). A crash report from macOS can hold file

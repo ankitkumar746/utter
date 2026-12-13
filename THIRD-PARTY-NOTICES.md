@@ -18,8 +18,9 @@ into the `utter` program for its self-test:
   audiobooks. Taken from the `hf-internal-testing/librispeech_asr_dummy` sample.
 - Licence: Creative Commons Attribution 4.0 International (CC BY 4.0),
   <https://creativecommons.org/licenses/by/4.0/>.
-- Changes: utterances joined (with 0.3 s of silence between them) into one clip;
-  transcripts kept as published.
+- Changes: converted from FLAC to 16-bit WAV (same 16 kHz rate); `long.wav` joins its
+  utterances with 0.3 s of silence between them; transcripts kept as published.
+- Provided without warranties; see the licence.
 
 ## LibriSpeech (golden test clips)
 
@@ -41,8 +42,19 @@ part, used only by the golden accuracy test (not built into the program):
 - Licence: Creative Commons Attribution 4.0 International (CC BY 4.0),
   <https://creativecommons.org/licenses/by/4.0/>.
 - Changes: converted from FLAC to 16-bit WAV (same 16 kHz rate); the long clip joins its
-  utterances with 0.3 s of silence; transcripts kept as published (in
-  `tests/golden/public/clips.toml`).
+  utterances with 0.3 s of silence; transcripts as published, with `{a|b}` spelling
+  alternatives added in `tests/golden/public/clips.toml`.
+- Provided without warranties; see the licence.
+
+## Parakeet (not shipped; downloaded by the user)
+
+The speech models `parakeet-unified-en-0.6b-Q8_0.gguf` and `parakeet-unified-en-0.6b-Q4_K_M.gguf`
+are not part of this repository. They are GGUF conversions by handy-computer
+(<https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf>) of
+`nvidia/parakeet-unified-en-0.6b`, licensed by NVIDIA Corporation under the NVIDIA Open
+Model License
+(<https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/>).
+utter shows the licence and asks you to accept it before downloading.
 
 ## Silero VAD (not shipped; downloaded by the user)
 
