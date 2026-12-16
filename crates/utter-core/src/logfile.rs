@@ -115,6 +115,11 @@ pub enum LogEvent {
         /// Whether the worker ran in its sandbox (doctor compares these loads).
         sandboxed: bool,
     },
+    /// The idle unload was put off once because the person is at the Mac.
+    ModelUnloadExtended {
+        /// Time until the new unload deadline.
+        after_ms: u64,
+    },
     /// The worker program could not be started.
     SpawnFailed {
         /// The system's error kind, as a fixed name from code.
@@ -214,6 +219,7 @@ impl LogEvent {
             LogEvent::PressureChanged { .. } => "pressure_changed",
             LogEvent::MemoryOverTarget { .. } => "memory_over_target",
             LogEvent::ModelLoaded { .. } => "model_loaded",
+            LogEvent::ModelUnloadExtended { .. } => "model_unload_extended",
             LogEvent::SpawnFailed { .. } => "spawn_failed",
             LogEvent::EnteredError { .. } => "entered_error",
             LogEvent::LeftError => "left_error",
@@ -297,6 +303,7 @@ impl LogEvent {
                 ("code", opt_num(*code)),
                 ("signal", opt_num(*signal)),
             ],
+            LogEvent::ModelUnloadExtended { after_ms } => vec![("after_ms", Value::Num(*after_ms))],
             LogEvent::ModelLoaded { load_ms, sandboxed } => vec![
                 ("load_ms", Value::Num(*load_ms)),
                 ("sandboxed", Value::Bool(*sandboxed)),
@@ -578,6 +585,7 @@ mod tests {
 
     fn all_events() -> Vec<LogEvent> {
         vec![
+            LogEvent::ModelUnloadExtended { after_ms: 150_000 },
             LogEvent::DaemonStarted {
                 version: "0.1.0",
                 build: "0123456789ab",
@@ -693,6 +701,7 @@ mod tests {
             LogEvent::HistoryCleared { .. } => 25,
             LogEvent::SandboxChecked { .. } => 26,
             LogEvent::DictationFailed { .. } => 27,
+            LogEvent::ModelUnloadExtended { .. } => 28,
         }
     }
 
@@ -701,7 +710,7 @@ mod tests {
         let mut seen: Vec<usize> = all_events().iter().map(kind).collect();
         seen.sort_unstable();
         seen.dedup();
-        assert_eq!(seen, (0..28).collect::<Vec<_>>());
+        assert_eq!(seen, (0..29).collect::<Vec<_>>());
     }
 
     #[test]

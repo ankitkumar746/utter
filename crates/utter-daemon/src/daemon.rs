@@ -75,6 +75,9 @@ pub struct DaemonOptions {
     /// How to start the worker in its sandbox (the `worker_sandbox` setting turns it on
     /// and off); `None` never sandboxes it (tests with the fake worker).
     pub sandbox: Option<crate::sandbox::Setup>,
+    /// Whether the person is at the Mac, which puts the idle unload off once
+    /// (`idle_unload_active_percent`); `None`: never put off (tests, no desktop).
+    pub presence: Option<crate::supervisor::PresenceProbe>,
 }
 
 impl DaemonOptions {
@@ -100,6 +103,7 @@ impl DaemonOptions {
             engine: utter_engine::ENGINE_VERSION,
             notifier: crate::notify::Notifier::Osascript,
             notify_every: Duration::from_secs(1),
+            presence: None,
             sandbox: None,
         }
     }
@@ -346,6 +350,7 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
         spawn_lock: Some(spawn_lock.clone()),
         changed: Some(changed.clone()),
         sandbox: opts.sandbox.clone(),
+        presence: opts.presence.clone(),
     }));
     let keep_warm = Arc::new(AtomicBool::new(false));
     tokio::spawn(pump_events(
@@ -871,6 +876,7 @@ impl Daemon {
         }
         self.app.supervisor.set_idle_unload(
             (c.idle_unload_minutes > 0).then(|| self.opts.idle_minute * c.idle_unload_minutes),
+            c.idle_unload_active_percent,
         );
         self.set_state(|s| s.settings_problem = None);
         self.keep_warm
@@ -1270,6 +1276,9 @@ async fn pump_events(
                 },
             ),
             Event::LeftError => (LogLevel::Info, LogEvent::LeftError),
+            Event::UnloadExtended { after_ms } => {
+                (LogLevel::Info, LogEvent::ModelUnloadExtended { after_ms })
+            }
             Event::SandboxChecked { result, first } => (
                 if result == "passed" {
                     LogLevel::Info
