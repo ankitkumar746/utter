@@ -61,7 +61,6 @@ fn kill_group(pid: Option<u32>) {
     let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
 }
 
-/// Settings for a [`Supervisor`].
 /// Answers "is the person at the Mac right now?" (screen unlocked, input in the last
 /// two minutes). Must be quick: it is called on the supervisor's task.
 #[derive(Clone)]
@@ -73,6 +72,7 @@ impl fmt::Debug for PresenceProbe {
     }
 }
 
+/// Settings for a [`Supervisor`].
 #[derive(Debug)]
 pub struct SupervisorConfig {
     /// How to start a worker.

@@ -208,7 +208,8 @@ pub fn unload_choices(current: u32) -> Vec<(String, u32, bool)> {
         .map(|&(label, minutes)| (label.to_owned(), minutes, minutes == current))
         .collect();
     if !FIXED.iter().any(|&(_, minutes)| minutes == current) {
-        out.push((format!("{current} minutes (set by command)"), current, true));
+        let unit = if current == 1 { "minute" } else { "minutes" };
+        out.push((format!("{current} {unit} (set by command)"), current, true));
     }
     out
 }
@@ -295,6 +296,14 @@ mod tests {
         let checked: Vec<_> = c.iter().filter(|x| x.2).map(|x| x.1).collect();
         assert_eq!(checked, vec![15]);
         assert_eq!(c[2], ("15 minutes".to_owned(), 15, true));
+    }
+
+    #[test]
+    fn menu_custom_one_minute_is_singular() {
+        assert_eq!(
+            unload_choices(1)[6].0,
+            "1 minute (set by command)".to_owned()
+        );
     }
 
     #[test]

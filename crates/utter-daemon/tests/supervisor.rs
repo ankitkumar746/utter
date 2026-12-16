@@ -1659,7 +1659,16 @@ async fn snapshot_unload_at_moves_when_extended() {
     let s = start_present(Some(flag(true)));
     s.set_idle_unload(Some(Duration::from_millis(300)), 200);
     s.transcribe(plain()).await.expect("job");
-    let before = s.snapshot().unload_at.expect("deadline before");
+    // The snapshot with the new idle time is published just after the reply.
+    let mut before = None;
+    for _ in 0..50 {
+        before = s.snapshot().unload_at;
+        if before.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let before = before.expect("deadline before");
     tokio::time::sleep(Duration::from_millis(400)).await;
     let after = s.snapshot().unload_at.expect("deadline in the extension");
     assert!(
