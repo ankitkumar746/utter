@@ -137,6 +137,16 @@ pub fn build(
                     &minutes.to_string(),
                 ) {
                     eprintln!("utter: could not save idle_unload_minutes ({e})");
+                    // Put the tick back on the value still in use.
+                    dispatch2::DispatchQueue::main().exec_async(|| {
+                        UI.with(|ui| {
+                            if let Some(ui) = ui.borrow().as_ref() {
+                                for (item, m) in &ui.unload_items {
+                                    item.set_checked(*m == ui.last.idle_unload_minutes);
+                                }
+                            }
+                        });
+                    });
                 }
             });
         } else if e.id == copy_id {
