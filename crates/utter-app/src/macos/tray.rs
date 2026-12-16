@@ -6,12 +6,12 @@ use std::path::PathBuf;
 
 use objc2_app_kit::NSPasteboard;
 use objc2_foundation::NSString;
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{TrayIcon, TrayIconBuilder};
 use utter_daemon::app_status::{AppStatus, DaemonPhase};
 use utter_daemon::daemon::ControlHandle;
 
-use crate::menu::{Change, Icon, MenuView, Pane, changes, view};
+use crate::menu::{Change, Icon, MenuView, Pane, changes, unload_choices, view};
 
 /// AppKit's `NSPasteboardTypeString`. Reading the AppKit constant is an unsafe extern
 /// static, so the value is written out (the M0 spike checked it matches).
@@ -27,6 +27,11 @@ struct Ui {
     fix_pane: Option<Pane>,
     copy: MenuItem,
     quit: MenuItem,
+    /// "Unload after": its items and the minutes each one sets.
+    unload: Submenu,
+    unload_items: Vec<(CheckMenuItem, u32)>,
+    /// The `idle_unload_minutes` the submenu shows.
+    unload_shown: u32,
     /// The last daemon status, so a dictation change can redraw.
     last: AppStatus,
     shown: MenuView,
@@ -61,7 +66,12 @@ fn icon(which: Icon) -> Option<tray_icon::Icon> {
 /// Builds the icon and menu for the first status. Main thread, once the run loop
 /// runs. `Err` leaves utter running without a menu (never a crash: launchd would
 /// restart utter again and again, taking the API down with it).
-pub fn build(first: &AppStatus, handle: ControlHandle, history: PathBuf) -> Result<(), String> {
+pub fn build(
+    first: &AppStatus,
+    handle: ControlHandle,
+    history: PathBuf,
+    config_file: PathBuf,
+) -> Result<(), String> {
     // Before dictation starts: the menu shows its line once it does.
     let shown = view(first, &crate::macos::dictation::menu_state());
     let status = MenuItem::new(shown.status, false, None);
@@ -69,11 +79,14 @@ pub fn build(first: &AppStatus, handle: ControlHandle, history: PathBuf) -> Resu
     let fix = MenuItem::new("", true, None);
     let copy = MenuItem::new("Copy last transcript", shown.copy_enabled, None);
     let quit = MenuItem::new("Quit utter", shown.quit_enabled, None);
+    let unload = Submenu::new("Unload after", true);
+    let unload_items = fill_unload(&unload, first.idle_unload_minutes);
     let menu = Menu::new();
     menu.append_items(&[
         &status,
         &dictation,
         &PredefinedMenuItem::separator(),
+        &unload,
         &copy,
         &PredefinedMenuItem::separator(),
         &quit,
@@ -106,6 +119,26 @@ pub fn build(first: &AppStatus, handle: ControlHandle, history: PathBuf) -> Resu
             if let Some(pane) = pane {
                 open_pane(pane);
             }
+        } else if let Some(minutes) = unload_clicked(&e) {
+            // Show the choice at once; the daemon applies the file within about 2 s.
+            UI.with(|ui| {
+                if let Some(ui) = ui.borrow().as_ref() {
+                    for (item, m) in &ui.unload_items {
+                        item.set_checked(*m == minutes);
+                    }
+                }
+            });
+            let file = config_file.clone();
+            // Writing the settings file is file work: not on the main thread.
+            std::thread::spawn(move || {
+                if let Err(e) = utter_core::config::set_setting(
+                    &file,
+                    "idle_unload_minutes",
+                    &minutes.to_string(),
+                ) {
+                    eprintln!("utter: could not save idle_unload_minutes ({e})");
+                }
+            });
         } else if e.id == copy_id {
             // Text that could not be pasted comes first (it may not be in history).
             if let Some(text) = crate::macos::dictation::unsent() {
@@ -131,6 +164,9 @@ pub fn build(first: &AppStatus, handle: ControlHandle, history: PathBuf) -> Resu
             fix_pane: None,
             copy,
             quit,
+            unload,
+            unload_items,
+            unload_shown: first.idle_unload_minutes,
             last: first.clone(),
             shown: MenuView {
                 fix: None,
@@ -178,7 +214,41 @@ pub fn refresh() {
             }
         }
         ui.shown = wanted;
+        if ui.last.idle_unload_minutes != ui.unload_shown {
+            for (item, _) in ui.unload_items.drain(..) {
+                let _ = ui.unload.remove(&item);
+            }
+            ui.unload_items = fill_unload(&ui.unload, ui.last.idle_unload_minutes);
+            ui.unload_shown = ui.last.idle_unload_minutes;
+        }
     });
+}
+
+/// Adds the "Unload after" choices for `current` minutes to `submenu`. A value set by
+/// command that is not a choice is shown checked but cannot be clicked.
+fn fill_unload(submenu: &Submenu, current: u32) -> Vec<(CheckMenuItem, u32)> {
+    let fixed = unload_choices(0).len() - 1;
+    unload_choices(current)
+        .into_iter()
+        .enumerate()
+        .map(|(i, (label, minutes, checked))| {
+            let item = CheckMenuItem::new(label, i <= fixed, checked, None);
+            let _ = submenu.append(&item);
+            (item, minutes)
+        })
+        .collect()
+}
+
+/// The minutes of the "Unload after" choice `e` clicked, if it was one.
+fn unload_clicked(e: &MenuEvent) -> Option<u32> {
+    UI.with(|ui| {
+        ui.borrow().as_ref().and_then(|ui| {
+            ui.unload_items
+                .iter()
+                .find(|(item, _)| item.id() == &e.id)
+                .map(|(_, minutes)| *minutes)
+        })
+    })
 }
 
 /// A plain copy, as the user asked for it (not marked temporary).

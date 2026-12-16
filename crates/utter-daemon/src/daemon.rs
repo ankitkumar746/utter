@@ -538,6 +538,7 @@ async fn feed_status(
             warming: snap.warming,
             sandbox_on: snap.sandbox_on,
             dictation: app.settings.load().dictation,
+            idle_unload_minutes: app.settings.load().idle_unload_minutes,
         };
         status.send_if_modified(|now| {
             let differs = now.as_ref() != Some(&next);
@@ -840,6 +841,7 @@ impl Daemon {
                 capturable: c.indicator_in_screen_capture,
                 message_for: std::time::Duration::from_secs(u64::from(c.indicator_message_seconds)),
             },
+            idle_unload_minutes: c.idle_unload_minutes,
             waits: c
                 .clients
                 .iter()

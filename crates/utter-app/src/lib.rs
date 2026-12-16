@@ -16,7 +16,7 @@ pub mod permissions;
 pub mod ptt;
 
 #[cfg(target_os = "macos")]
-pub use run::{exit_process, run_menu};
+pub use run::{MenuFiles, exit_process, run_menu};
 
 #[cfg(target_os = "macos")]
 mod run {
@@ -29,6 +29,17 @@ mod run {
 
     use crate::macos::tray;
 
+    /// The files the menu bar app reads and writes.
+    #[derive(Debug, Clone)]
+    pub struct MenuFiles {
+        /// The history folder ("Copy last transcript").
+        pub history: PathBuf,
+        /// The state folder (crash guard, dictation state).
+        pub state_dir: PathBuf,
+        /// The settings file ("Unload after" writes `idle_unload_minutes` to it).
+        pub config_file: PathBuf,
+    }
+
     /// Runs AppKit on this thread, which must be the main one, with the menu for
     /// `first` and every later state from `status` (sent from the daemon's runtime
     /// `rt`). Returns only if this is not the main thread; otherwise the process ends
@@ -38,8 +49,7 @@ mod run {
         mut status: watch::Receiver<Option<AppStatus>>,
         rt: &tokio::runtime::Handle,
         handle: ControlHandle,
-        history: PathBuf,
-        state_dir: PathBuf,
+        files: MenuFiles,
         dictation: tokio::sync::mpsc::Sender<utter_daemon::dictation::DictationMsg>,
     ) -> Result<(), String> {
         use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
@@ -48,9 +58,14 @@ mod run {
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
         // tray-icon builds the status item once the run loop is running.
         let dictation_rt = rt.clone();
+        let MenuFiles {
+            history,
+            state_dir,
+            config_file,
+        } = files;
         dispatch2::DispatchQueue::main().exec_async(move || {
             crate::crash_guard::begin(&state_dir);
-            match tray::build(&first, handle, history) {
+            match tray::build(&first, handle, history, config_file) {
                 // Dictation only with the icon (user call): the menu is where it explains
                 // itself. A crash while starting it counts as a menu crash.
                 Ok(()) => {

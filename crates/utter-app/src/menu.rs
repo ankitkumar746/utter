@@ -192,6 +192,27 @@ fn fix(d: &Dictation) -> Option<(&'static str, Pane)> {
     }
 }
 
+/// The "Unload after" submenu: (label, minutes, checked) for each choice; 0 is never.
+/// A value set by command that is not a choice is added, checked, at the end.
+pub fn unload_choices(current: u32) -> Vec<(String, u32, bool)> {
+    const FIXED: [(&str, u32); 6] = [
+        ("5 minutes", 5),
+        ("10 minutes", 10),
+        ("15 minutes", 15),
+        ("30 minutes", 30),
+        ("1 hour", 60),
+        ("Never", 0),
+    ];
+    let mut out: Vec<_> = FIXED
+        .iter()
+        .map(|&(label, minutes)| (label.to_owned(), minutes, minutes == current))
+        .collect();
+    if !FIXED.iter().any(|&(_, minutes)| minutes == current) {
+        out.push((format!("{current} minutes (set by command)"), current, true));
+    }
+    out
+}
+
 /// One change to make to the menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {
@@ -266,6 +287,30 @@ fn error_text(fault: Fault) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_checks_the_current_choice() {
+        let c = unload_choices(15);
+        assert_eq!(c.len(), 6);
+        let checked: Vec<_> = c.iter().filter(|x| x.2).map(|x| x.1).collect();
+        assert_eq!(checked, vec![15]);
+        assert_eq!(c[2], ("15 minutes".to_owned(), 15, true));
+    }
+
+    #[test]
+    fn menu_never_is_zero() {
+        let c = unload_choices(0);
+        assert_eq!(c[5], ("Never".to_owned(), 0, true));
+        assert_eq!(c.iter().filter(|x| x.2).count(), 1);
+    }
+
+    #[test]
+    fn menu_shows_custom_value() {
+        let c = unload_choices(7);
+        assert_eq!(c.len(), 7);
+        assert_eq!(c[6], ("7 minutes (set by command)".to_owned(), 7, true));
+        assert_eq!(c.iter().filter(|x| x.2).count(), 1);
+    }
     use crate::dictation::{Failure, MicError};
     use crate::output::Reason;
     use utter_daemon::dictation::DictationError;
@@ -278,6 +323,7 @@ mod tests {
             warming: false,
             sandbox_on: true,
             dictation: Default::default(),
+            idle_unload_minutes: 5,
         }
     }
 
