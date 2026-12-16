@@ -194,7 +194,8 @@ transcriptions and `utter status` says what is wrong.
 
 | Setting | Default | What it does |
 |---|---|---|
-| `idle_unload_minutes` | 5 | Minutes without use before the model is unloaded; 0 = never (keeps about 1 GB in use) |
+| `idle_unload_minutes` | 5 | Minutes without use before the model is unloaded if you are away from the Mac; 0 = never (keeps about 1 GB in use) |
+| `idle_unload_active_percent` | 150 | While you are at the Mac (a key or pointer used in the last 2 minutes, screen unlocked), the model stays loaded this much longer: 150 = 1.5 × `idle_unload_minutes`. 100 to 400; 100 = no extra time |
 | `keep_recordings` | 3 | Recent dictations kept, with their text (0 to 10) |
 | `trim_silence` | true | Cut silence before transcribing |
 | `use_hints` | false | Pass apps' vocabulary hints to the model |
