@@ -841,6 +841,12 @@ fn run_daemon_here(launchd: bool, menu: bool) -> ExitCode {
         sandbox_exe,
         sandbox_models,
     ));
+    // At the Mac (screen unlocked, input in the last 2 minutes): the idle unload waits
+    // longer. Without a login session the probe answers "away".
+    #[cfg(target_os = "macos")]
+    {
+        opts.presence = Some(utter_app::macos::presence::probe());
+    }
     let daemon = async move {
         let result = utter_daemon::daemon::run(opts, ctl).await;
         daemon_exit(result, launchd, &config_file).await
