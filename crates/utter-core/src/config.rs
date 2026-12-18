@@ -25,6 +25,9 @@ pub struct Config {
     pub model: Option<ModelId>,
     /// Minutes of idleness before the model is unloaded; 0 = never.
     pub idle_unload_minutes: u32,
+    /// While the person is at the Mac, the model stays loaded this much longer, as a
+    /// percent of `idle_unload_minutes` (150 = 1.5 times); 100 = no extra time.
+    pub idle_unload_active_percent: u32,
     /// How many recent recordings to keep, 0 to 10.
     pub keep_recordings: u8,
     /// Whether silence is trimmed before transcribing.
@@ -92,6 +95,7 @@ impl Default for Config {
         Config {
             model: None,
             idle_unload_minutes: 5,
+            idle_unload_active_percent: 150,
             keep_recordings: 3,
             trim_silence: true,
             use_hints: false,
@@ -229,6 +233,7 @@ const RULES: &[(&str, &str)] = &[
         "must be a model ID (letters, digits, '.', '_', '-')",
     ),
     ("idle_unload_minutes", "must be 0 to 1440"),
+    ("idle_unload_active_percent", "must be 100 to 400"),
     ("keep_recordings", "must be 0 to 10"),
     ("trim_silence", "must be true or false"),
     ("use_hints", "must be true or false"),
@@ -318,6 +323,11 @@ pub const SETTINGS: &[Setting] = &[
         key: "idle_unload_minutes",
         kind: Kind::Number,
         about: "minutes idle before the model is unloaded, 0 to 1440; 0 = never",
+    },
+    Setting {
+        key: "idle_unload_active_percent",
+        kind: Kind::Number,
+        about: "how much longer the model stays loaded while you are at the Mac, as a percent of idle_unload_minutes, 100 to 400; 100 = no extra time",
     },
     Setting {
         key: "keep_recordings",
@@ -458,6 +468,7 @@ impl Config {
         Some(match key {
             "model" => return self.model.as_ref().map(ToString::to_string),
             "idle_unload_minutes" => self.idle_unload_minutes.to_string(),
+            "idle_unload_active_percent" => self.idle_unload_active_percent.to_string(),
             "keep_recordings" => self.keep_recordings.to_string(),
             "trim_silence" => self.trim_silence.to_string(),
             "use_hints" => self.use_hints.to_string(),
@@ -688,6 +699,12 @@ fn validate(text: &str, c: &Config) -> Result<(), ConfigError> {
         return Err(err(
             "idle_unload_minutes",
             format!("must be 0 to 1440, got {}", c.idle_unload_minutes),
+        ));
+    }
+    if !(100..=400).contains(&c.idle_unload_active_percent) {
+        return Err(err(
+            "idle_unload_active_percent",
+            format!("must be 100 to 400, got {}", c.idle_unload_active_percent),
         ));
     }
     if !(1..=30).contains(&c.indicator_message_seconds) {
@@ -1064,6 +1081,39 @@ mod tests {
         ] {
             assert!(parse_config(good).is_ok(), "{good} should be accepted");
         }
+    }
+
+    #[test]
+    fn active_percent_defaults_to_150() {
+        assert_eq!(Config::default().idle_unload_active_percent, 150);
+    }
+
+    #[test]
+    fn active_percent_range_is_checked() {
+        for bad in [
+            "idle_unload_active_percent = 99",
+            "idle_unload_active_percent = 401",
+        ] {
+            let e = parse_config(bad).expect_err(bad);
+            assert!(e.to_string().contains("must be 100 to 400"), "{bad}: {e}");
+        }
+        for good in [
+            "idle_unload_active_percent = 100",
+            "idle_unload_active_percent = 400",
+        ] {
+            assert!(parse_config(good).is_ok(), "{good} should be accepted");
+        }
+    }
+
+    #[test]
+    fn active_percent_can_be_set_and_shown() {
+        let text = with_setting("", "idle_unload_active_percent", "200").expect("set");
+        let c = parse_config(&text).expect("parse");
+        assert_eq!(
+            c.value_of("idle_unload_active_percent").as_deref(),
+            Some("200")
+        );
+        assert!(setting("idle_unload_active_percent").is_some());
     }
 
     #[test]

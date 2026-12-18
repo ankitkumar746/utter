@@ -61,6 +61,17 @@ fn kill_group(pid: Option<u32>) {
     let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
 }
 
+/// Answers "is the person at the Mac right now?" (screen unlocked, input in the last
+/// two minutes). Must be quick: it is called on the supervisor's task.
+#[derive(Clone)]
+pub struct PresenceProbe(pub Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl fmt::Debug for PresenceProbe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PresenceProbe")
+    }
+}
+
 /// Settings for a [`Supervisor`].
 #[derive(Debug)]
 pub struct SupervisorConfig {
@@ -86,6 +97,9 @@ pub struct SupervisorConfig {
     /// How to start the worker inside its sandbox; `None` never sandboxes it (tests with
     /// the fake worker). With a setup, the sandbox is on until [`Supervisor::set_sandbox`].
     pub sandbox: Option<crate::sandbox::Setup>,
+    /// Whether the person is at the Mac, for the longer idle unload; `None`: never
+    /// extended.
+    pub presence: Option<PresenceProbe>,
 }
 
 /// One transcription. Its `Debug` shows the audio's size, never the audio.
@@ -257,6 +271,11 @@ pub enum Event {
         /// How, if known.
         status: Option<ExitInfo>,
     },
+    /// The idle unload was put off once because the person is at the Mac.
+    UnloadExtended {
+        /// Time from now until the new unload deadline.
+        after_ms: u64,
+    },
     /// The supervisor entered `error`.
     EnteredError(ErrorReason),
     /// The supervisor left `error`.
@@ -308,7 +327,7 @@ enum Request {
         reply: Reply<()>,
     },
     Unload,
-    SetIdle(Option<Duration>),
+    SetIdle(Option<Duration>, u32),
     SetModel(Option<LoadSpec>, Option<oneshot::Sender<()>>),
     SetSandbox(bool, oneshot::Sender<()>),
     Reset(oneshot::Sender<()>),
@@ -371,6 +390,9 @@ impl Supervisor {
             warming: false,
             info: None,
             idle_after: None,
+            idle_active_percent: 100,
+            idle_extended: false,
+            presence: cfg.presence,
             idle_since: None,
         };
         tokio::spawn(owner.run());
@@ -476,8 +498,10 @@ impl Supervisor {
 
     /// Unloads the model once it has been idle (no job, load or warm-up) this long;
     /// `None` keeps it loaded. Takes effect from the next idle moment.
-    pub fn set_idle_unload(&self, after: Option<Duration>) {
-        let _ = self.requests.send(Request::SetIdle(after));
+    /// While the person is at the Mac (the presence probe), the first deadline is put off
+    /// once, to `active_percent` % of `after` (100: never).
+    pub fn set_idle_unload(&self, after: Option<Duration>, active_percent: u32) {
+        let _ = self.requests.send(Request::SetIdle(after, active_percent));
     }
 
     /// Ends the worker with process ID `pid` at once, even mid-job or mid-load (the hard
@@ -684,6 +708,11 @@ struct Owner {
     info: Option<EngineInfo>,
     /// Unload after this much idle time; `None` = never.
     idle_after: Option<Duration>,
+    /// While at the Mac, the idle time as a percent of `idle_after` (100: no extension).
+    idle_active_percent: u32,
+    /// Whether this idle period's deadline was already put off.
+    idle_extended: bool,
+    presence: Option<PresenceProbe>,
     /// When the worker last finished something.
     idle_since: Option<Instant>,
     requests: mpsc::UnboundedReceiver<Request>,
@@ -791,9 +820,14 @@ impl Owner {
                     }
                     // Whatever the request was, the idle time counts from now.
                     self.idle_since = Some(Instant::now());
+                    self.idle_extended = false;
                 }
                 Wake::IdleOver => {
+                    if self.extend_idle() {
+                        continue;
+                    }
                     self.idle_since = None;
+                    self.idle_extended = false;
                     self.stop_worker().await;
                 }
                 Wake::Request(None) | Wake::Urgent(None) => {
@@ -859,7 +893,10 @@ impl Owner {
                 let _ = reply.send(result);
             }
             Request::Unload => self.stop_worker().await,
-            Request::SetIdle(after) => self.idle_after = after,
+            Request::SetIdle(after, percent) => {
+                self.idle_after = after;
+                self.idle_active_percent = percent;
+            }
             Request::SetSandbox(on, ack) => {
                 let on = on && self.sandbox.is_some();
                 if on != self.sandbox_on {
@@ -1444,7 +1481,32 @@ impl Owner {
         if !self.is_loaded() || self.busy {
             return None;
         }
-        Some(self.idle_since? + self.idle_after?)
+        let after = self.idle_after?;
+        let after = if self.idle_extended {
+            after * self.idle_active_percent / 100
+        } else {
+            after
+        };
+        Some(self.idle_since? + after)
+    }
+
+    /// At the first idle deadline: if the person is at the Mac, puts the unload off once
+    /// (to `idle_active_percent` % of the idle time) and returns true.
+    fn extend_idle(&mut self) -> bool {
+        if self.idle_extended
+            || self.idle_active_percent <= 100
+            || !self.presence.as_ref().is_some_and(|at_mac| (at_mac.0)())
+        {
+            return false;
+        }
+        self.idle_extended = true;
+        let after_ms = self.idle_deadline().map_or(0, |d| {
+            d.saturating_duration_since(Instant::now()).as_millis()
+        });
+        self.event(Event::UnloadExtended {
+            after_ms: u64::try_from(after_ms).unwrap_or(u64::MAX),
+        });
+        true
     }
 
     fn is_loaded(&self) -> bool {

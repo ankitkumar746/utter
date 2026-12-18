@@ -79,6 +79,8 @@ pub struct ApiSettings {
     pub notifications: bool,
     /// The menu bar app's dictation settings.
     pub dictation: crate::app_status::DictationSettings,
+    /// `idle_unload_minutes`, for the menu.
+    pub idle_unload_minutes: u32,
     /// Apps' wait limits set by the user, by app name; others wait [`DEFAULT_WAIT`].
     pub waits: std::collections::BTreeMap<String, Duration>,
 }
@@ -110,6 +112,7 @@ impl Default for ApiSettings {
             limit_cap: None,
             notifications: true,
             dictation: crate::app_status::DictationSettings::default(),
+            idle_unload_minutes: 5,
             waits: std::collections::BTreeMap::new(),
         }
     }

@@ -66,6 +66,8 @@ While utter runs, its icon sits in the menu bar. Click it for:
   the last dictation failed (until the next one);
 - when a permission dictation needs is missing, a line that opens the right page of
   System Settings;
+- **Unload after**: how long the model stays in memory after you last used it
+  (5, 10, 15, 30 minutes, 1 hour, or Never); the same as `idle_unload_minutes`;
 - **Copy last transcript**: copies your last dictation (greyed out until there is one);
 - **Quit utter**: stops utter, the same as `utter stop`. It starts again at your next
   login (if login start is on), with `utter start`, or by opening utter.app.
@@ -194,7 +196,8 @@ transcriptions and `utter status` says what is wrong.
 
 | Setting | Default | What it does |
 |---|---|---|
-| `idle_unload_minutes` | 5 | Minutes without use before the model is unloaded; 0 = never (keeps about 1 GB in use) |
+| `idle_unload_minutes` | 5 | Minutes without use before the model is unloaded if you are away from the Mac; 0 = never (keeps about 1 GB in use) |
+| `idle_unload_active_percent` | 150 | While you are at the Mac (a key or pointer used in the last 2 minutes, screen unlocked), the model stays loaded this much longer: 150 = 1.5 × `idle_unload_minutes`. 100 to 400; 100 = no extra time |
 | `keep_recordings` | 3 | Recent dictations kept, with their text (0 to 10) |
 | `trim_silence` | true | Cut silence before transcribing |
 | `use_hints` | false | Pass apps' vocabulary hints to the model |
@@ -213,6 +216,14 @@ transcriptions and `utter status` says what is wrong.
 | `worker_sandbox` | true | Run the speech worker in its sandbox (see [Privacy and security](#privacy-and-security)); keep it on |
 
 The model is chosen with `utter models use`, not `config set`.
+
+**When the model is unloaded.** If you are away from the Mac (no key or pointer use for
+2 minutes, or the screen is locked), the model is unloaded `idle_unload_minutes` after
+utter was last used. If you are at the Mac then, it stays loaded longer, once: up to
+`idle_unload_active_percent` of that time (150 % = 1.5 ×, so 7.5 minutes by default).
+utter reads only how many seconds ago a key or the pointer was used, never which key or
+where. When macOS is critically short of memory, the model is unloaded at once.
+`utter status` shows when the next unload is due (the later time, once it has been put off).
 
 ## Apps
 

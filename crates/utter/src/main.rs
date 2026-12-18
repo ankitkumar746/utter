@@ -816,6 +816,7 @@ fn run_daemon_here(launchd: bool, menu: bool) -> ExitCode {
         }
     }
     let config_file = home.config_file();
+    let menu_config = config_file.clone();
     let history = home.history_dir();
     let state_dir = home.state_dir();
     let menu = menu
@@ -841,6 +842,12 @@ fn run_daemon_here(launchd: bool, menu: bool) -> ExitCode {
         sandbox_exe,
         sandbox_models,
     ));
+    // At the Mac (screen unlocked, input in the last 2 minutes): the idle unload waits
+    // longer. Without a login session the probe answers "away".
+    #[cfg(target_os = "macos")]
+    {
+        opts.presence = Some(utter_app::macos::presence::probe());
+    }
     let daemon = async move {
         let result = utter_daemon::daemon::run(opts, ctl).await;
         daemon_exit(result, launchd, &config_file).await
@@ -848,7 +855,15 @@ fn run_daemon_here(launchd: bool, menu: bool) -> ExitCode {
     if !menu {
         return ExitCode::from(runtime.block_on(daemon));
     }
-    menu_and_daemon(runtime, daemon, link, handle, history, state_dir)
+    menu_and_daemon(
+        runtime,
+        daemon,
+        link,
+        handle,
+        history,
+        state_dir,
+        menu_config,
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -859,6 +874,7 @@ fn menu_and_daemon(
     handle: utter_daemon::daemon::ControlHandle,
     history: std::path::PathBuf,
     state_dir: std::path::PathBuf,
+    config_file: std::path::PathBuf,
 ) -> ExitCode {
     let rt = runtime.handle().clone();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -888,8 +904,11 @@ fn menu_and_daemon(
         link.status,
         &rt,
         handle,
-        history,
-        state_dir,
+        utter_app::MenuFiles {
+            history,
+            state_dir,
+            config_file,
+        },
         link.dictation,
     ) {
         eprintln!("utter: no menu bar icon ({e})");
@@ -908,6 +927,7 @@ fn menu_and_daemon(
     _handle: utter_daemon::daemon::ControlHandle,
     _history: std::path::PathBuf,
     _state_dir: std::path::PathBuf,
+    _config_file: std::path::PathBuf,
 ) -> ExitCode {
     ExitCode::from(runtime.block_on(daemon))
 }

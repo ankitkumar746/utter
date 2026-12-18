@@ -51,6 +51,8 @@ pub struct AppStatus {
     pub sandbox_on: bool,
     /// The dictation settings, as applied.
     pub dictation: DictationSettings,
+    /// `idle_unload_minutes`, as applied (the "Unload after" submenu).
+    pub idle_unload_minutes: u32,
 }
 
 /// The settings the menu bar app's dictation follows.

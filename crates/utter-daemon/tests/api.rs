@@ -70,6 +70,7 @@ async fn start_with(model: Option<&str>, settings: ApiSettings) -> Env {
         spawn_lock: Some(lock.clone()),
         changed: None,
         sandbox: None,
+        presence: None,
     }));
     let logger = Logger::start(
         LogWriter::open(&home.logs_dir(), 2, 5_000_000, LogLevel::Debug).expect("log"),
@@ -1320,7 +1321,7 @@ async fn status_shows_memory_speed_and_model() {
     );
     env.app
         .supervisor
-        .set_idle_unload(Some(Duration::from_secs(300)));
+        .set_idle_unload(Some(Duration::from_secs(300)), 100);
     transcribe(&env, &plain_wav()).await;
     let b = get(&env, "/v1/status", &auth).await.body;
     assert!(

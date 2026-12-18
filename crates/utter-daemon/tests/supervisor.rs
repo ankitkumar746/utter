@@ -42,6 +42,7 @@ fn config(model: Option<LoadSpec>) -> (SupervisorConfig, UnboundedReceiver<Event
             spawn_lock: None,
             changed: None,
             sandbox: None,
+            presence: None,
         },
         rx,
     )
@@ -956,7 +957,7 @@ async fn worker_from_another_build_is_updated_error() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_model_is_unloaded_after_the_idle_time() {
     let (s, _) = start("ok.gguf");
-    s.set_idle_unload(Some(Duration::from_millis(300)));
+    s.set_idle_unload(Some(Duration::from_millis(300)), 100);
     s.transcribe(plain()).await.expect("job");
     assert!(s.snapshot().loaded);
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -976,7 +977,7 @@ async fn idle_model_is_unloaded_after_the_idle_time() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_job_restarts_the_idle_time() {
     let (s, _) = start("ok.gguf");
-    s.set_idle_unload(Some(Duration::from_millis(400)));
+    s.set_idle_unload(Some(Duration::from_millis(400)), 100);
     for _ in 0..4 {
         s.transcribe(plain()).await.expect("job");
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -990,7 +991,7 @@ async fn each_job_restarts_the_idle_time() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn warm_without_a_job_is_still_unloaded_when_idle() {
     let (s, _) = start("ok.gguf");
-    s.set_idle_unload(Some(Duration::from_millis(300)));
+    s.set_idle_unload(Some(Duration::from_millis(300)), 100);
     s.warm().await.expect("warm");
     assert!(s.snapshot().loaded);
     wait_for("unloaded", || !s.snapshot().loaded).await;
@@ -999,8 +1000,8 @@ async fn warm_without_a_job_is_still_unloaded_when_idle() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_idle_time_keeps_the_model_loaded() {
     let (s, _) = start("ok.gguf");
-    s.set_idle_unload(Some(Duration::from_millis(200)));
-    s.set_idle_unload(None);
+    s.set_idle_unload(Some(Duration::from_millis(200)), 100);
+    s.set_idle_unload(None, 100);
     s.transcribe(plain()).await.expect("job");
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(s.snapshot().loaded);
@@ -1529,4 +1530,149 @@ async fn dictation_goes_ahead_of_an_app_that_was_waiting_first() {
     dictation.await.expect("join").expect("dictation ran");
     app.await.expect("join").expect("app ran");
     assert_eq!(*order.lock().expect("lock"), vec!["dictation", "app"]);
+}
+
+// ---- Activity-aware idle unload (spec 2026-12-16) ----
+
+fn start_present(present: Option<Arc<std::sync::atomic::AtomicBool>>) -> Supervisor {
+    let (mut cfg, _rx) = config(Some(spec("ok.gguf", "m-1")));
+    cfg.presence = present.map(|flag| -> utter_daemon::supervisor::PresenceProbe {
+        utter_daemon::supervisor::PresenceProbe(Arc::new(move || {
+            flag.load(std::sync::atomic::Ordering::SeqCst)
+        }))
+    });
+    Supervisor::new(cfg)
+}
+
+fn flag(at_mac: bool) -> Arc<std::sync::atomic::AtomicBool> {
+    Arc::new(std::sync::atomic::AtomicBool::new(at_mac))
+}
+
+async fn unloaded_within(s: &Supervisor, ms: u64) -> bool {
+    let end = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < end {
+        if !s.snapshot().loaded && s.snapshot().worker_pid.is_none() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_unload_waits_longer_while_user_at_mac() {
+    let s = start_present(Some(flag(true)));
+    s.set_idle_unload(Some(Duration::from_millis(300)), 200);
+    s.transcribe(plain()).await.expect("job");
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert!(
+        s.snapshot().loaded,
+        "kept past the idle time while at the Mac"
+    );
+    assert!(
+        unloaded_within(&s, 400).await,
+        "unloaded at twice the idle time"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_unload_on_time_when_user_away() {
+    let s = start_present(Some(flag(false)));
+    s.set_idle_unload(Some(Duration::from_millis(300)), 200);
+    s.transcribe(plain()).await.expect("job");
+    assert!(
+        unloaded_within(&s, 450).await,
+        "away: unloaded at the idle time"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extension_happens_only_once() {
+    let s = start_present(Some(flag(true)));
+    s.set_idle_unload(Some(Duration::from_millis(300)), 150);
+    s.transcribe(plain()).await.expect("job");
+    assert!(
+        unloaded_within(&s, 650).await,
+        "unloaded at 1.5 times the idle time although still at the Mac"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn percent_100_means_no_extension() {
+    let s = start_present(Some(flag(true)));
+    s.set_idle_unload(Some(Duration::from_millis(300)), 100);
+    s.transcribe(plain()).await.expect("job");
+    assert!(unloaded_within(&s, 450).await, "100 % adds no time");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_probe_unloads_on_time() {
+    let s = start_present(None);
+    s.set_idle_unload(Some(Duration::from_millis(300)), 200);
+    s.transcribe(plain()).await.expect("job");
+    assert!(unloaded_within(&s, 450).await, "no probe: as before");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn job_during_extension_restarts_idle_time() {
+    let s = start_present(Some(flag(true)));
+    s.set_idle_unload(Some(Duration::from_millis(300)), 200);
+    s.transcribe(plain()).await.expect("job");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(s.snapshot().loaded, "in the extension");
+    s.transcribe(plain()).await.expect("second job");
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert!(
+        s.snapshot().loaded,
+        "a job in the extension starts a new full cycle (with its own extension)"
+    );
+    assert!(unloaded_within(&s, 400).await, "then unloads");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pressure_unload_ignores_extension() {
+    let s = start_present(Some(flag(true)));
+    s.set_idle_unload(Some(Duration::from_millis(300)), 400);
+    s.transcribe(plain()).await.expect("job");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(s.snapshot().loaded, "in the extension");
+    s.request_unload();
+    assert!(
+        unloaded_within(&s, 200).await,
+        "an unload request wins at once"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changing_idle_settings_during_extension_still_unloads() {
+    let s = start_present(Some(flag(true)));
+    s.set_idle_unload(Some(Duration::from_millis(300)), 400);
+    s.transcribe(plain()).await.expect("job");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(s.snapshot().loaded, "in the extension");
+    s.set_idle_unload(Some(Duration::from_millis(100)), 100);
+    assert!(unloaded_within(&s, 300).await, "new settings apply");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshot_unload_at_moves_when_extended() {
+    let s = start_present(Some(flag(true)));
+    s.set_idle_unload(Some(Duration::from_millis(300)), 200);
+    s.transcribe(plain()).await.expect("job");
+    // The snapshot with the new idle time is published just after the reply.
+    let mut before = None;
+    for _ in 0..50 {
+        before = s.snapshot().unload_at;
+        if before.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let before = before.expect("deadline before");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let after = s.snapshot().unload_at.expect("deadline in the extension");
+    assert!(
+        after >= before + Duration::from_millis(250),
+        "extended deadline is later"
+    );
 }

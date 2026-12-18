@@ -196,6 +196,7 @@ fn status(loaded: bool) -> AppStatus {
         warming: false,
         sandbox_on: true,
         dictation: DictationSettings::default(),
+        idle_unload_minutes: 5,
     }
 }
 
