@@ -4,7 +4,7 @@ use utter_daemon::app_status::{DaemonPhase, DictationSettings};
 
 use super::*;
 use crate::output::{Item, Snapshot};
-use crate::ptt::{GRACE, TAP};
+use crate::ptt::{Counts, GRACE, TAP};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Call {
@@ -31,6 +31,8 @@ struct Fake {
     big: bool,
     clip: String,
     count: Cell<i64>,
+    /// The microphone opens but is not ready until the test says so.
+    slow_mic: bool,
 }
 
 impl Default for Fake {
@@ -47,6 +49,7 @@ impl Default for Fake {
             big: false,
             clip: "user's".into(),
             count: Cell::new(1),
+            slow_mic: false,
         }
     }
 }
@@ -213,10 +216,15 @@ impl T {
         t
     }
     fn ev(&mut self, e: Event) {
+        let opens = |env: &Fake| env.calls.iter().filter(|c| **c == Call::MicOpen).count();
+        let before = opens(&self.env);
         self.flow.handle(&mut self.env, e, self.now);
+        if opens(&self.env) > before && !self.env.slow_mic {
+            self.flow.handle(&mut self.env, Event::MicReady, self.now);
+        }
     }
     fn key(&mut self, i: Input) {
-        self.ev(Event::Key(i, 0));
+        self.ev(Event::Key(i, Counts::default()));
     }
     fn wait(&mut self, d: Duration) {
         self.now += d;
@@ -758,14 +766,61 @@ fn a_tap_refused_by_a_password_field_does_not_leave_a_recording_on() {
 }
 
 #[test]
-fn a_microphone_lost_in_tap_mode_ends_the_recording() {
+fn a_microphone_lost_in_tap_mode_ends_the_recording_and_types_what_was_said() {
     let mut t = tapping();
     tap(&mut t);
     t.ev(Event::MicFailed(MicError::Lost));
     assert!(!t.flow.key_active());
     assert_eq!(t.env.sounds(), vec![Sound::Start, Sound::Fail]);
+    assert!(t.env.has(&Call::Send(1, 44 + 32_000)));
+    t.answer(1, "four minutes of talk");
+    assert_eq!(t.env.pasted(), vec!["four minutes of talk"]);
     tap(&mut t);
     assert_eq!(t.flow.phase(), Phase::Listening);
+}
+
+#[test]
+fn a_microphone_lost_with_nothing_captured_only_fails() {
+    let mut t = tapping();
+    tap(&mut t);
+    t.env.samples = Err(MicError::Lost);
+    t.ev(Event::MicFailed(MicError::Lost));
+    assert_eq!(t.env.sounds(), vec![Sound::Start, Sound::Fail], "once");
+    assert!(!t.env.calls.iter().any(|c| matches!(c, Call::Send(..))));
+}
+
+#[test]
+fn the_start_sound_waits_for_the_microphone() {
+    for mut t in [tapping(), T::new(true)] {
+        t.env.slow_mic = true;
+        tap(&mut t);
+        if !t.flow.key_active() {
+            // Hold mode: that was too short; hold it.
+            t.key(Input::TriggerDown);
+            t.wait(TAP);
+        }
+        assert!(t.env.sounds().is_empty());
+        assert_eq!(t.flow.phase(), Phase::Loading);
+        t.ev(Event::MicReady);
+        assert_eq!(t.env.sounds(), vec![Sound::Start]);
+        assert_eq!(t.flow.phase(), Phase::Listening);
+    }
+}
+
+#[test]
+fn a_password_field_taking_focus_ends_a_tap_recording() {
+    let mut t = tapping();
+    tap(&mut t);
+    t.env.secure = true;
+    t.wait(Duration::from_millis(50));
+    assert!(!t.flow.key_active(), "not recorded");
+    assert!(
+        t.env.has(&Call::Send(1, 44 + 32_000)),
+        "what came before is kept"
+    );
+    t.answer(1, "before the password");
+    assert!(t.env.pasted().is_empty());
+    assert_eq!(t.flow.unsent(), Some("before the password"));
 }
 
 #[test]

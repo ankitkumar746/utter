@@ -1,6 +1,6 @@
 //! The key tap: listen-only, for modifier changes, on its own thread for utter's whole
 //! life. utter has no tap for ordinary keys: whether one was pressed comes from macOS's
-//! count of key presses (`session::key_presses`), which says nothing about which.
+//! counts of key presses and clicks (`session::counts`), never which.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -16,14 +16,14 @@ use core_graphics::event::{
 use utter_core::config::DictationKey;
 
 use crate::keys::{TapEvent, classify};
-use crate::ptt::Input;
+use crate::ptt::{Counts, Input};
 
 /// Re-creations of a disabled tap before giving up.
 const MAX_RESTARTS: u32 = 20;
 /// A tap that ran this long is healthy: its re-creation count starts again.
 const HEALTHY: Duration = Duration::from_secs(60);
-/// Where inputs go, with the count of key presses (called on the tap's thread).
-pub type Sink = Arc<dyn Fn(Input, u32) + Send + Sync>;
+/// Where inputs go, with macOS's counts then (called on the tap's thread).
+pub type Sink = Arc<dyn Fn(Input, Counts) + Send + Sync>;
 
 /// The trigger key in use, shared with the tap's and the watch's threads.
 #[derive(Debug, Clone)]
@@ -111,7 +111,7 @@ fn flags_thread(
             vec![CGEventType::FlagsChanged],
             |_proxy, ty, event| {
                 if let Some(input) = tap_event(ty, event).and_then(|e| classify(e, key.get())) {
-                    sink(input, super::session::key_presses());
+                    sink(input, super::session::counts());
                     if input == Input::TapDisabled {
                         // Ends this run loop; the loop below makes a fresh tap.
                         CFRunLoop::get_current().stop();

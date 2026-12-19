@@ -94,18 +94,20 @@ Hold **Right Option** and speak; let go and utter types the text where your curs
   dropped.
 - With `fn`, macOS may also open the emoji picker or switch the keyboard language: set
   System Settings > Keyboard > "Press 🌐 key to" to "Do Nothing".
-- utter records from the moment the key goes down. A short sound (Tink) says it is
-  listening; if the model is not loaded yet the sound waits for it, but nothing you say
-  is lost. Pop when you let go; Basso when something went wrong, and the menu says what.
+- When you hold the key, utter records from the moment it goes down. A short sound (Tink)
+  says it is listening; if the model is not loaded yet the sound waits for it, but nothing
+  you say is lost. Pop when the recording ends; Basso when something went wrong, and the menu says what.
 - A dictation can be up to 5 minutes long. New lines become spaces.
 
 **Tap instead of hold.** For long dictations choose **Hold or tap** > **Tap to start, tap
 to stop** in the menu (`utter config set dictation_mode tap`). Tap the key, wait for the
 Tink, speak, and tap it again to have the text typed.
 
-- A tap is under half a second, with no other key. An accidental tap starts a recording:
-  you hear the Tink and see the capsule; another tap ends it and types what was heard.
+- A tap is under half a second, with no other key or click. An accidental tap starts a
+  recording: you hear the Tink and see the capsule; another tap ends it and types what was heard.
 - You can type, click and use shortcuts while it records, also with the trigger key.
+- If a password field takes focus, or the microphone is unplugged, the recording ends there.
+  After a password field, use Copy last transcript for the text.
 - It stops by itself after 5 minutes and types what you said.
 
 **Typing the text**
@@ -140,7 +142,7 @@ by macOS at first use, or switched on in System Settings):
 
 | Permission | Why | Without it |
 |---|---|---|
-| Input Monitoring | to notice the trigger key (utter asks macOS for modifier keys only; for other keys it reads just how many were pressed, never which) | no dictation; the menu offers to open Settings |
+| Input Monitoring | to notice the trigger key (utter asks macOS for modifier keys only; for other keys and clicks it reads just how many there were, never which) | no dictation; the menu offers to open Settings |
 | Microphone | to record while you dictate | no dictation |
 | Accessibility | to press ⌘V | the text is left on the clipboard for you to paste |
 
@@ -348,8 +350,8 @@ is the same.
 - The microphone is open only while you hold the trigger key or, in tap mode, between your
   two taps (the orange dot shows it).
 - utter never sees which keys you type. macOS tells it about modifier keys only; to tell a
-  shortcut from a dictation, utter reads macOS's count of key presses, a number that says
-  nothing about which keys. Modifier keys sent by other programs are ignored.
+  shortcut from a dictation, utter reads macOS's counts of key presses and clicks, numbers
+  that say nothing about which keys or where. Modifier keys sent by other programs are ignored.
 - Your clipboard is saved in memory for half a second while utter types, then put back;
   a password manager's concealed password is never saved or put back.
 - utter keeps your last 3 dictations and their text in `~/.utter/history/` so you can

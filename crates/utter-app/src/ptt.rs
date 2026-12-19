@@ -9,7 +9,7 @@
 //!                   |                                  |  MAX_HOLD: Stop, then wait for up
 //!   any: SessionLost / TapDisabled -> Discard;  KeyNotHeld -> Stop (Held) / CancelQuiet
 //!
-//! Tap (a clean tap: down and up within TAP_MAX, no other key):
+//! Tap (a clean tap: down and up within TAP_MAX, no other key or click):
 //!   Idle --clean tap--> Latched --clean tap--> Idle (Stop)
 //!                         |  MAX_HOLD: Stop;  SessionLost: Discard
 //!                         |  TapDisabled: keeps recording;  TapGone: Stop
@@ -52,6 +52,16 @@ pub enum Input {
     Tick,
 }
 
+/// macOS's running counts, read when an input happened. Numbers only: never which key, nor
+/// where a click was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Counts {
+    /// Ordinary keys pressed.
+    pub keys: u32,
+    /// Mouse buttons pressed.
+    pub clicks: u32,
+}
+
 /// What to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -67,11 +77,11 @@ pub enum Action {
     Discard,
 }
 
-/// A press being watched for other keys: when it began and the count of key presses then.
+/// A press being watched for other keys: when it began and the counts then.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Press {
     down: Instant,
-    presses: u32,
+    counts: Counts,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,9 +157,8 @@ impl Ptt {
         self.state = State::Idle;
     }
 
-    /// Feeds one input with macOS's count of key presses when it happened; returns the
-    /// actions, in order.
-    pub fn on(&mut self, input: Input, presses: u32, now: Instant) -> Vec<Action> {
+    /// Feeds one input with macOS's counts when it happened; returns the actions, in order.
+    pub fn on(&mut self, input: Input, counts: Counts, now: Instant) -> Vec<Action> {
         let watched = match self.state {
             State::Pending(press)
             | State::Held { press, grace: true }
@@ -165,16 +174,24 @@ impl Ptt {
             Input::SessionLost | Input::TapDisabled | Input::TapGone
         );
         let input = match watched {
-            Some(press) if presses != press.presses && !lost => Input::OtherKey,
+            Some(press) if !lost && self.disturbed(press.counts, counts) => Input::OtherKey,
             _ => input,
         };
-        let press = Press { down: now, presses };
+        let press = Press { down: now, counts };
         let (next, actions) = match self.mode {
             Mode::Hold => hold(self.state, input, press),
             Mode::Tap => tap(self.state, input, press),
         };
         self.state = next;
         actions
+    }
+}
+
+impl Ptt {
+    /// Whether something else was pressed since. Clicks matter only to a tap (⌘-click): a
+    /// hold may begin with a click into the text field.
+    fn disturbed(&self, then: Counts, now: Counts) -> bool {
+        then.keys != now.keys || (self.mode == Mode::Tap && then.clicks != now.clicks)
     }
 }
 
@@ -273,7 +290,7 @@ mod tests {
         let mut p = Ptt::default();
         let out = steps
             .iter()
-            .map(|&(i, ms)| p.on(i, 0, t0 + MS(ms)))
+            .map(|&(i, ms)| p.on(i, Counts::default(), t0 + MS(ms)))
             .collect();
         (p, out)
     }
@@ -317,13 +334,35 @@ mod tests {
         assert!(p.recording());
     }
 
+    fn keys(keys: u32) -> Counts {
+        Counts { keys, clicks: 0 }
+    }
+
+    #[test]
+    fn a_click_with_the_key_is_not_a_tap_but_does_not_cancel_a_hold() {
+        let t0 = Instant::now();
+        let c = |clicks| Counts { keys: 0, clicks };
+        let mut p = Ptt::new(Mode::Tap);
+        p.on(TriggerDown, c(1), t0);
+        assert_eq!(p.on(TriggerUp, c(2), t0 + MS(200)), [], "⌘-click");
+        assert!(!p.active());
+        p.on(TriggerDown, c(2), t0 + MS(1000));
+        p.on(TriggerUp, c(2), t0 + MS(1100));
+        p.on(TriggerDown, c(5), t0 + MS(9000));
+        assert_eq!(p.on(TriggerUp, c(6), t0 + MS(9200)), []);
+        assert!(p.recording(), "⌘-click while recording");
+        let mut p = Ptt::new(Mode::Hold);
+        p.on(TriggerDown, c(1), t0);
+        assert_eq!(p.on(Tick, c(2), t0 + MS(300)), [Confirm]);
+    }
+
     /// Like [`run`], with macOS's count of key presses at each step.
     fn run_counted(mode: Mode, steps: &[(Input, u32, u64)]) -> (Ptt, Vec<Vec<Action>>) {
         let t0 = Instant::now();
         let mut p = Ptt::new(mode);
         let out = steps
             .iter()
-            .map(|&(i, n, ms)| p.on(i, n, t0 + MS(ms)))
+            .map(|&(i, n, ms)| p.on(i, keys(n), t0 + MS(ms)))
             .collect();
         (p, out)
     }
@@ -478,13 +517,17 @@ mod tests {
     fn the_mode_changes_only_between_dictations() {
         let t0 = Instant::now();
         let mut p = Ptt::new(Mode::Tap);
-        p.on(TriggerDown, 0, t0);
-        p.on(TriggerUp, 0, t0 + MS(100));
+        p.on(TriggerDown, keys(0), t0);
+        p.on(TriggerUp, keys(0), t0 + MS(100));
         p.set_mode(Mode::Hold);
-        p.on(TriggerDown, 0, t0 + MS(5000));
-        assert_eq!(p.on(TriggerUp, 0, t0 + MS(5100)), [Stop], "still tap mode");
+        p.on(TriggerDown, keys(0), t0 + MS(5000));
+        assert_eq!(
+            p.on(TriggerUp, keys(0), t0 + MS(5100)),
+            [Stop],
+            "still tap mode"
+        );
         p.set_mode(Mode::Hold);
-        assert_eq!(p.on(TriggerDown, 0, t0 + MS(9000)), [OpenMic]);
+        assert_eq!(p.on(TriggerDown, keys(0), t0 + MS(9000)), [OpenMic]);
     }
 
     #[test]

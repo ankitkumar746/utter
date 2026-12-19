@@ -67,8 +67,8 @@ daemon reply ───────────┘                               
   `output.rs` (typing and the clipboard), `menu.rs`. `macos/` only does the calls.
 - Threads: `utter-keytap` runs a listen-only FlagsChanged tap for utter's whole life
   (re-created up to 20 times if macOS switches it off); there is no tap for ordinary keys:
-  each event carries macOS's count of key presses, and a count that moved in the first
-  second means a shortcut; `utter-watch` checks every 50 ms while the key or a recording is
+  each event carries macOS's counts of key presses and clicks. A key count that moved in
+  the first second means a shortcut; either count moving during a tap means it was not one; `utter-watch` checks every 50 ms while the key or a recording is
   on (1 s otherwise) the trigger key, the count, the screen lock and that the Mac is awake;
   `utter-mic` opens the microphone per hold through handy-recorder; `utter-clipboard`
   reads the clipboard with a 500 ms limit.

@@ -15,7 +15,7 @@ use utter_daemon::app_status::AppStatus;
 use utter_daemon::dictation::{Dictated, DictationError};
 
 use crate::output::{Output, Pasteboard, Pasted, Poster, RESTORE_DELAY, Reason, Restored, clean};
-use crate::ptt::{Action, Input, Ptt};
+use crate::ptt::{Action, Counts, Input, Ptt};
 
 /// How long the menu bar icon shows a failure (the reason stays in the menu until the
 /// next hold), so it is seen with sounds off.
@@ -70,7 +70,7 @@ pub enum Phase {
     Off,
     /// Waiting for the trigger key.
     Idle,
-    /// Recording, waiting for the model (no start sound yet).
+    /// Recording, waiting for the model or the microphone (no start sound yet).
     Loading,
     /// Recording, start sound played.
     Listening,
@@ -83,12 +83,14 @@ pub enum Phase {
 /// What happened, besides keys.
 #[derive(Debug)]
 pub enum Event {
-    /// A trigger key input, with macOS's count of key presses when it happened.
-    Key(Input, u32),
+    /// A trigger key input, with macOS's counts when it happened.
+    Key(Input, Counts),
     /// The daemon's status changed.
     Status(AppStatus),
     /// The daemon answered dictation `seq`.
     Transcribed(u64, Result<Dictated, DictationError>),
+    /// The microphone is open and recording.
+    MicReady,
     /// The microphone could not open, or failed during a recording.
     MicFailed(MicError),
     /// The time of [`Env::restore_after`]'s timer `n` has come.
@@ -128,7 +130,14 @@ enum Hold {
     /// Not recording; the reason shows once the hold is confirmed.
     Refused(Failure),
     /// Recording.
-    Recording { confirmed: bool, started: bool },
+    Recording {
+        /// It is a dictation.
+        confirmed: bool,
+        /// The microphone is open.
+        ready: bool,
+        /// The start sound played.
+        started: bool,
+    },
 }
 
 /// The flow's state. Its `Debug` shows no text.
@@ -202,6 +211,7 @@ impl Flow {
             Hold::Recording {
                 confirmed: true,
                 started,
+                ..
             } => {
                 return if started {
                     Phase::Listening
@@ -244,6 +254,11 @@ impl Flow {
     /// Whether the key or a recording is on (the key watch runs fast only then).
     pub fn key_active(&self) -> bool {
         self.ptt.active()
+    }
+
+    /// Whether a tap started this recording (another tap ends it).
+    pub fn latched(&self) -> bool {
+        self.ptt.latched()
     }
 
     fn on(&self) -> bool {
@@ -300,11 +315,20 @@ impl Flow {
 
     fn step(&mut self, env: &mut dyn Env, event: Event, now: Instant) {
         match event {
-            Event::Key(input, presses) => {
+            Event::Key(input, counts) => {
                 if (!self.on() || self.stopping()) && self.hold == Hold::None {
                     return;
                 }
-                for action in self.ptt.on(input, presses, now) {
+                // A password field took focus during a tap's recording: end it here, so
+                // what is said into that field is not recorded.
+                if self.ptt.latched()
+                    && matches!(self.hold, Hold::Recording { .. })
+                    && env.secure_input()
+                {
+                    self.ptt.reset();
+                    return self.act(env, Action::Stop);
+                }
+                for action in self.ptt.on(input, counts, now) {
                     self.act(env, action);
                 }
             }
@@ -322,6 +346,23 @@ impl Flow {
                     return;
                 }
                 self.deliver(env, result);
+            }
+            Event::MicReady => {
+                if let Hold::Recording { ready, .. } = &mut self.hold {
+                    *ready = true;
+                }
+                self.maybe_start(env);
+            }
+            // Minutes may have been said hands-free: type what was captured.
+            Event::MicFailed(e) if self.ptt.latched() => {
+                if let Hold::Recording { .. } = self.hold {
+                    self.hold = Hold::None;
+                    let samples = env.mic_stop().unwrap_or_default();
+                    self.fail(env, Failure::Mic(e));
+                    if !samples.is_empty() {
+                        self.send(env, samples);
+                    }
+                }
             }
             Event::MicFailed(e) => {
                 if let Hold::Recording { confirmed, .. } = self.hold {
@@ -374,6 +415,7 @@ impl Flow {
                     match env.mic_open() {
                         Ok(()) => Hold::Recording {
                             confirmed: false,
+                            ready: false,
                             started: false,
                         },
                         Err(e) => Hold::Refused(Failure::Mic(e)),
@@ -382,10 +424,11 @@ impl Flow {
             }
             Action::Confirm => match self.hold {
                 Hold::Refused(f) => self.fail(env, f),
-                Hold::Recording { .. } => {
+                Hold::Recording { ready, .. } => {
                     self.unsent = None;
                     self.hold = Hold::Recording {
                         confirmed: true,
+                        ready,
                         started: false,
                     };
                     // A dictation in flight already loads the model, and a Warm would
@@ -427,10 +470,7 @@ impl Flow {
                     let samples = env.mic_stop();
                     self.play(env, Sound::Stop);
                     match samples {
-                        Ok(mut samples) => {
-                            samples.truncate(MAX_SAMPLES);
-                            self.send(env, &samples);
-                        }
+                        Ok(samples) => self.send(env, samples),
                         Err(e) => self.fail(env, Failure::Mic(e)),
                     }
                 }
@@ -441,25 +481,28 @@ impl Flow {
     fn maybe_start(&mut self, env: &mut dyn Env) {
         if let Hold::Recording {
             confirmed: true,
+            ready: true,
             started: false,
         } = self.hold
             && self.loaded()
         {
             self.hold = Hold::Recording {
                 confirmed: true,
+                ready: true,
                 started: true,
             };
             self.play(env, Sound::Start);
         }
     }
 
-    fn send(&mut self, env: &mut dyn Env, samples: &[i16]) {
+    fn send(&mut self, env: &mut dyn Env, mut samples: Vec<i16>) {
+        samples.truncate(MAX_SAMPLES);
         if samples.is_empty() {
             self.fail(env, Failure::Daemon(DictationError::Empty));
             return;
         }
         self.seq += 1;
-        if env.transcribe(self.seq, utter_core::wav::wav_bytes(samples)) {
+        if env.transcribe(self.seq, utter_core::wav::wav_bytes(&samples)) {
             self.waiting += 1;
         } else {
             self.fail(env, Failure::Daemon(DictationError::Busy));

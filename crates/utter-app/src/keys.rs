@@ -19,10 +19,8 @@ const MODIFIERS: [(i64, u64); 9] = [
     (62, 0x2000), // Right Control
     (63, FN_BIT), // Fn
 ];
-/// Fn's bit. macOS also sets it while an arrow key is down, with [`ARROW_BIT`].
+/// Fn's bit. macOS also sets it while an arrow key is down.
 const FN_BIT: u64 = 0x80_0000;
-/// Set for keypad and arrow keys.
-const ARROW_BIT: u64 = 0x20_0000;
 
 /// The trigger key's code and flags bit.
 fn code_and_bit(key: DictationKey) -> (i64, u64) {
@@ -73,10 +71,12 @@ pub fn classify(event: TapEvent, key: DictationKey) -> Option<Input> {
         .then_some(Input::OtherKey)
 }
 
-/// Whether the session's flags say the trigger `key` is held (the watchdog's check).
+/// Whether the session's flags say the trigger `key` is held (the watchdog's check). An
+/// arrow key also reads as Fn held: better to notice a missed release late than to cut a
+/// dictation short.
 pub fn held(flags: u64, key: DictationKey) -> bool {
     let (_, bit) = code_and_bit(key);
-    flags & bit != 0 && !(key == DictationKey::Fn && flags & ARROW_BIT != 0)
+    flags & bit != 0
 }
 
 #[cfg(test)]
@@ -181,8 +181,8 @@ mod tests {
     }
 
     #[test]
-    fn an_arrow_key_is_not_fn() {
-        // Measured: arrow keys set 0xa00100.
-        assert!(!held(0xa0_0100, DictationKey::Fn));
+    fn an_arrow_key_pressed_while_fn_is_held_does_not_end_the_hold() {
+        // Measured: arrow keys set 0xa00100, so Fn's state is unknown then.
+        assert!(held(0xa0_0100, DictationKey::Fn));
     }
 }

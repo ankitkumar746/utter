@@ -13,7 +13,7 @@ use objc2_foundation::{NSDictionary, NSNumber, NSString};
 
 use super::keytap::TriggerKey;
 use crate::keys::held;
-use crate::ptt::Input;
+use crate::ptt::{Counts, Input};
 
 /// The watch's period during a hold.
 const HELD_PERIOD: Duration = Duration::from_millis(50);
@@ -76,13 +76,15 @@ fn key_held(key: &TriggerKey) -> bool {
     held(flags, key.get())
 }
 
-/// macOS's running count of key presses on the keyboard: a number only, never which key.
-/// Modifier keys do not count. It needs no permission.
-pub fn key_presses() -> u32 {
-    CGEventSource::counter_for_event_type(
-        CGEventSourceStateID::HIDSystemState,
-        CGEventType::KeyDown,
-    )
+/// macOS's running counts of key presses (modifier keys left out) and mouse button
+/// presses: numbers only, never which key or where. They need no permission.
+pub fn counts() -> Counts {
+    let count =
+        |ty| CGEventSource::counter_for_event_type(CGEventSourceStateID::HIDSystemState, ty);
+    Counts {
+        keys: count(CGEventType::KeyDown),
+        clicks: count(CGEventType::LeftMouseDown).wrapping_add(count(CGEventType::RightMouseDown)),
+    }
 }
 
 /// Starts the watch. While `active` (a hold is on) it sends `Tick` every 50 ms, and
@@ -93,7 +95,7 @@ pub fn key_presses() -> u32 {
 pub fn watch(
     active: Arc<AtomicBool>,
     key: TriggerKey,
-    sink: impl Fn(Input, u32) + Send + 'static,
+    sink: impl Fn(Input, Counts) + Send + 'static,
 ) -> Option<std::thread::Thread> {
     std::thread::Builder::new()
         .name("utter-watch".into())
@@ -111,13 +113,13 @@ pub fn watch(
                     continue;
                 }
                 let s = session();
-                let presses = key_presses();
+                let counts = counts();
                 if slept || s.locked || !s.on_console {
-                    sink(Input::SessionLost, presses);
+                    sink(Input::SessionLost, counts);
                 } else if !key_held(&key) {
-                    sink(Input::KeyNotHeld, presses);
+                    sink(Input::KeyNotHeld, counts);
                 }
-                sink(Input::Tick, presses);
+                sink(Input::Tick, counts);
             }
         })
         .ok()

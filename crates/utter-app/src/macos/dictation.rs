@@ -23,7 +23,7 @@ use crate::indicator::{self, Show};
 use crate::menu::Dictation as MenuDictation;
 use crate::output::{Pasteboard, Poster};
 use crate::permissions::{self, Grant, Permissions};
-use crate::ptt::Input;
+use crate::ptt::{Counts, Input};
 
 struct MacEnv {
     mic: Mic,
@@ -105,8 +105,8 @@ thread_local! {
 /// The key tap gave up (macOS switched it off too often, or access was taken away).
 static TAP_STOPPED: AtomicBool = AtomicBool::new(false);
 
-/// A microphone failure for hold `id`, ignored when that hold is already over.
-fn mic_failed(id: u64, e: MicError) {
+/// What the microphone did in recording `id`, ignored when that one is already over.
+fn mic_event(id: u64, event: Event) {
     DispatchQueue::main().exec_async(move || {
         let current = RUNNING.with(|r| {
             r.borrow()
@@ -114,7 +114,7 @@ fn mic_failed(id: u64, e: MicError) {
                 .is_some_and(|r| r.env.mic.is_current(id))
         });
         if current {
-            handle(Event::MicFailed(e));
+            handle(event);
         }
     });
 }
@@ -125,6 +125,12 @@ fn send(event: Event) {
 }
 
 fn handle(event: Event) {
+    // A modifier pressed for something else, with no key or recording on: nothing to do.
+    if matches!(event, Event::Key(Input::OtherKey, _))
+        && RUNNING.with(|r| r.borrow().as_ref().is_some_and(|r| !r.flow.key_active()))
+    {
+        return;
+    }
     let failed_now = RUNNING.with(|r| {
         let mut r = r.borrow_mut();
         let r = r.as_mut()?;
@@ -197,6 +203,7 @@ pub fn menu_state() -> MenuDictation {
     RUNNING.with(|r| match r.borrow().as_ref() {
         Some(r) => MenuDictation {
             phase: Some(r.flow.phase()),
+            latched: r.flow.latched(),
             recent_failure: r.flow.recent_failure(Instant::now()),
             unsent: r.flow.unsent().is_some(),
             keys: true,
@@ -261,15 +268,18 @@ pub fn start(
     let key = TriggerKey::new(first.dictation.key);
     keytap::start(
         key.clone(),
-        Arc::new(|input, presses| send(Event::Key(input, presses))),
+        Arc::new(|input, counts| send(Event::Key(input, counts))),
         |_why| {
             // The key no longer works; the menu says dictation needs access or a restart.
             // A hold is dropped; a tap's recording is typed.
             TAP_STOPPED.store(true, Ordering::SeqCst);
-            send(Event::Key(Input::TapGone, 0));
+            send(Event::Key(Input::TapGone, Counts::default()));
         },
     )?;
-    let mic = Mic::start(Arc::new(mic_failed));
+    let mic = Mic::start(
+        Arc::new(|id| mic_event(id, Event::MicReady)),
+        Arc::new(|id, e| mic_event(id, Event::MicFailed(e))),
+    );
     // Built now, hidden, inside the menu's crash guard (a crash here turns the menu bar
     // app off for the next start, rather than at every dictation).
     if let Some(mtm) = objc2::MainThreadMarker::new() {
@@ -277,8 +287,8 @@ pub fn start(
         super::indicator::set_capturable(first.dictation.capturable);
     }
     let active = Arc::new(AtomicBool::new(false));
-    let watch = session::watch(active.clone(), key.clone(), |input, presses| {
-        send(Event::Key(input, presses));
+    let watch = session::watch(active.clone(), key.clone(), |input, counts| {
+        send(Event::Key(input, counts));
     });
     let mut running = Running {
         flow: Flow::default(),

@@ -93,7 +93,8 @@ Hold **Right Option** and speak; let go and utter types the text.
   dictations, choose tap to start, tap to stop instead of holding.
 - A quick tap while in hold mode, or the key used in a shortcut (⌥←), does nothing.
 - Sounds say when it is listening, when it stops, and when something went wrong.
-- Password fields are never recorded.
+- Password fields are never recorded: utter does not start in one, and stops if one takes
+  focus.
 - To type, utter pastes the text and puts your clipboard back half a second later.
   `utter config set dictation_output clipboard` only copies it instead.
 
@@ -105,7 +106,7 @@ Dictation needs three macOS permissions, which `utter setup` asks for:
 | Input Monitoring | to notice the trigger key (never which other keys you type) |
 | Accessibility | to press ⌘V once per dictation; without it the text is left on the clipboard |
 
-**Right Option does nothing?** Switch utter on under System Settings › Privacy &
+**The trigger key does nothing?** Switch utter on under System Settings › Privacy &
 Security › Input Monitoring, then run `utter restart`. More in
 [troubleshooting](docs/guide.md#when-something-is-wrong).
 

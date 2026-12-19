@@ -24,6 +24,9 @@ enum Cmd {
 /// Where failures go: the hold's number and why.
 pub type OnFail = Arc<dyn Fn(u64, MicError) + Send + Sync>;
 
+/// Told when a recording's microphone is open: the hold's number.
+pub type OnReady = Arc<dyn Fn(u64) + Send + Sync>;
+
 /// The microphone thread.
 pub struct Mic {
     cmds: mpsc::Sender<Cmd>,
@@ -72,8 +75,8 @@ impl Sink for LevelSink {
 }
 
 impl Mic {
-    /// Starts the thread; `on_fail` hears failures of the current hold only.
-    pub fn start(on_fail: OnFail) -> Mic {
+    /// Starts the thread; both callbacks hear of the current hold only.
+    pub fn start(on_ready: OnReady, on_fail: OnFail) -> Mic {
         let (cmds, rx) = mpsc::channel();
         let hold = Arc::new(AtomicU64::new(0));
         let thread_hold = hold.clone();
@@ -81,7 +84,7 @@ impl Mic {
         let thread_level = level.clone();
         let _ = std::thread::Builder::new()
             .name("utter-mic".into())
-            .spawn(move || run(rx, thread_hold, on_fail, thread_level));
+            .spawn(move || run(rx, thread_hold, on_ready, on_fail, thread_level));
         Mic { cmds, hold, level }
     }
 
@@ -117,7 +120,13 @@ impl Mic {
     }
 }
 
-fn run(rx: mpsc::Receiver<Cmd>, hold: Arc<AtomicU64>, on_fail: OnFail, level: Level) {
+fn run(
+    rx: mpsc::Receiver<Cmd>,
+    hold: Arc<AtomicU64>,
+    on_ready: OnReady,
+    on_fail: OnFail,
+    level: Level,
+) {
     let mut open: Option<Recorder<LevelSink>> = None;
     for cmd in rx {
         match cmd {
@@ -146,7 +155,10 @@ fn run(rx: mpsc::Receiver<Cmd>, hold: Arc<AtomicU64>, on_fail: OnFail, level: Le
                     .map_err(Into::into)
                 }) {
                     // Discarded while it opened: close it again at once.
-                    Ok(r) if hold.load(Ordering::SeqCst) == id => open = Some(r),
+                    Ok(r) if hold.load(Ordering::SeqCst) == id => {
+                        open = Some(r);
+                        on_ready(id);
+                    }
                     Ok(_) => {}
                     Err(e) => {
                         if hold.load(Ordering::SeqCst) == id {

@@ -16,6 +16,8 @@ pub struct Dictation {
     pub phase: Option<Phase>,
     /// A failure happened in the last few seconds (the icon shows it).
     pub recent_failure: bool,
+    /// A tap started this recording, and another tap ends it.
+    pub latched: bool,
     /// Text that could not be pasted is kept for "Copy last transcript".
     pub unsent: bool,
     /// Input Monitoring granted.
@@ -30,6 +32,7 @@ impl Default for Dictation {
     fn default() -> Self {
         Dictation {
             phase: Some(Phase::Idle),
+            latched: false,
             recent_failure: false,
             unsent: false,
             keys: true,
@@ -140,7 +143,7 @@ fn dictation_line(d: &Dictation, s: &DictationSettings) -> (&'static str, Option
         Some(Phase::Off) => ("Dictation: off", None),
         Some(Phase::Idle) => (how_to(s.key, s.mode), None),
         Some(Phase::Loading) => ("Loading the model…", Some(Icon::Listening)),
-        Some(Phase::Listening) if s.mode == DictationMode::Tap => (
+        Some(Phase::Listening) if d.latched => (
             "Listening… tap the key again to stop",
             Some(Icon::Listening),
         ),
@@ -455,6 +458,7 @@ mod tests {
             s.dictation.mode = mode;
             let d = Dictation {
                 phase: Some(phase),
+                latched: true,
                 ..Dictation::default()
             };
             view(&s, &d).dictation
@@ -467,8 +471,9 @@ mod tests {
             "Tap left ⌥ to dictate"
         );
         assert_eq!(
-            line(DictationKey::RightCommand, Tap, Phase::Listening),
-            "Listening… tap the key again to stop"
+            line(DictationKey::RightCommand, Hold, Phase::Listening),
+            "Listening… tap the key again to stop",
+            "what ends this recording, not the setting changed meanwhile"
         );
     }
 

@@ -206,6 +206,12 @@ pub fn update(next: &AppStatus) {
     UI.with(|ui| {
         if let Some(ui) = ui.borrow_mut().as_mut() {
             ui.last = next.clone();
+            for (menu, wanted) in ui.settings.iter_mut().zip(setting_menus(&ui.last)) {
+                if menu.shown != wanted {
+                    menu.shown = wanted;
+                    menu.fill();
+                }
+            }
         }
     });
     refresh();
@@ -238,12 +244,6 @@ pub fn refresh() {
             }
         }
         ui.shown = wanted;
-        for (menu, wanted) in ui.settings.iter_mut().zip(setting_menus(&ui.last)) {
-            if menu.shown != wanted {
-                menu.shown = wanted;
-                menu.fill();
-            }
-        }
     });
 }
 
