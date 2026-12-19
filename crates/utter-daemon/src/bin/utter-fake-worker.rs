@@ -11,6 +11,11 @@
 //!   10 sleep `arg * 10` ms, then answer "word" once per second of audio, 11 answer the
 //!   wrong words),
 //!   where `arg` is the third sample;
+//! - live jobs: the text is "N samples", N growing with the audio fed so far, and the
+//!   final transcript is the same. A fed chunk that starts with `0x7FAE` runs a command
+//!   like the audio does: 1 exit, 2 hang, 3 sleep `arg * 10` ms (then go on), 4 fail the
+//!   job with bad audio. A model file name containing `streaming` reports that it
+//!   supports streaming (the fake runs live jobs with any model);
 //! - a load spec with a `vad_path` acts as if a silence detector were installed;
 //! - `--hello-proto N` announces another protocol version, `--hello-build B` another build;
 //! - `--print-on-start` prints to stdout while the engine is constructed;
@@ -20,7 +25,10 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use utter_daemon::worker::{PROTO_VERSION, worker_main_as};
-use utter_engine::{Engine, EngineError, EngineInfo, JobOptions, LoadSpec, Transcript, WorkerText};
+use utter_engine::{
+    Engine, EngineError, EngineInfo, JobOptions, LiveEnd, LiveInput, LiveIo, LoadSpec, Transcript,
+    WorkerText,
+};
 
 /// First sample of an audio command.
 const MAGIC: i16 = 0x7FAE;
@@ -75,7 +83,7 @@ impl Engine for FakeEngine {
             model_id: spec.model_id.clone(),
             languages: vec!["en".into()],
             supports_hints: true,
-            supports_streaming: false,
+            supports_streaming: name.contains("streaming"),
             backend: if name.contains("no-backend") {
                 None
             } else if name.contains("cpu-backend") {
@@ -143,6 +151,34 @@ impl Engine for FakeEngine {
         })
     }
 
+    fn live(&mut self, _: &JobOptions, io: &mut dyn LiveIo) -> Result<LiveEnd, EngineError> {
+        let mut fed = 0usize;
+        loop {
+            match io.next()? {
+                LiveInput::Audio(samples) => {
+                    if let [MAGIC, command, rest @ ..] = samples.as_slice() {
+                        let arg = u64::try_from(rest.first().copied().unwrap_or(0)).unwrap_or(0);
+                        match command {
+                            1 => std::process::exit(CRASH_EXIT),
+                            2 => std::thread::sleep(HANG),
+                            3 => std::thread::sleep(Duration::from_millis(arg * 10)),
+                            4 => {
+                                return Err(EngineError::BadAudio(WorkerText::new(
+                                    "fake live failure",
+                                )));
+                            }
+                            _ => {}
+                        }
+                    }
+                    fed += samples.len();
+                    io.text(&format!("{fed} samples"));
+                }
+                LiveInput::Finish => return Ok(LiveEnd::Finished(text(format!("{fed} samples")))),
+                LiveInput::Cancel => return Ok(LiveEnd::Cancelled),
+            }
+        }
+    }
+
     fn unload(&mut self) {
         self.model = None;
         self.held.clear();
@@ -208,6 +244,68 @@ mod tests {
             run(&mut e, &[0; 16_000]).expect("ok").raw,
             "fake transcript of 1000 ms"
         );
+    }
+
+    /// Feeds the fake a fixed list of inputs; collects the texts it reports.
+    struct Script {
+        inputs: std::vec::IntoIter<LiveInput>,
+        texts: Vec<String>,
+    }
+
+    impl LiveIo for Script {
+        fn next(&mut self) -> Result<LiveInput, EngineError> {
+            Ok(self.inputs.next().unwrap_or(LiveInput::Cancel))
+        }
+        fn text(&mut self, text: &str) {
+            self.texts.push(text.to_owned());
+        }
+    }
+
+    fn live(inputs: Vec<LiveInput>) -> (Result<LiveEnd, EngineError>, Vec<String>) {
+        let mut io = Script {
+            inputs: inputs.into_iter(),
+            texts: Vec::new(),
+        };
+        let r = FakeEngine::default().live(&JobOptions::default(), &mut io);
+        (r, io.texts)
+    }
+
+    #[test]
+    fn live_text_grows_and_finish_returns_it() {
+        let (r, texts) = live(vec![
+            LiveInput::Audio(vec![0; 1600]),
+            LiveInput::Audio(vec![0; 1600]),
+            LiveInput::Finish,
+        ]);
+        assert_eq!(texts, ["1600 samples", "3200 samples"]);
+        assert_eq!(
+            r.expect("ok"),
+            LiveEnd::Finished(text("3200 samples".into()))
+        );
+    }
+
+    #[test]
+    fn live_cancel_and_failure_command() {
+        let (r, _) = live(vec![LiveInput::Audio(vec![0; 4]), LiveInput::Cancel]);
+        assert_eq!(r.expect("ok"), LiveEnd::Cancelled);
+        let (r, texts) = live(vec![
+            LiveInput::Audio(vec![0; 4]),
+            LiveInput::Audio(vec![MAGIC, 4]),
+            LiveInput::Audio(vec![0; 4]),
+        ]);
+        assert!(matches!(r, Err(EngineError::BadAudio(_))));
+        assert_eq!(texts, ["4 samples"]);
+    }
+
+    #[test]
+    fn streaming_model_name_reports_streaming() {
+        let mut e = FakeEngine::default();
+        assert!(
+            e.load(&spec("a-streaming.gguf"))
+                .expect("l")
+                .supports_streaming
+        );
+        assert!(!e.load(&spec("a.gguf")).expect("l").supports_streaming);
     }
 
     #[test]

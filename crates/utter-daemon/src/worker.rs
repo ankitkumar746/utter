@@ -5,11 +5,12 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use utter_core::ids::TranscriptionId;
 pub use utter_core::proto::PROTO_VERSION;
 use utter_core::proto::{
     FrameError, FromWorker, ToWorker, WorkerText, bytes_to_samples, read_frame, write_frame,
 };
-use utter_engine::{Engine, ErrorCode};
+use utter_engine::{Engine, EngineError, ErrorCode, LiveEnd, LiveInput, LiveIo};
 
 /// Why the worker loop stopped with an error. The process then exits non-zero and the
 /// daemon treats it as a crash.
@@ -24,6 +25,16 @@ pub enum WorkerError {
 }
 
 /// Serves requests until `Shutdown` or the end of the input.
+///
+/// Live (streaming) jobs: `LiveBegin` runs the whole job inside one engine call that
+/// reads `LiveFeed`, `LiveFinish` and `LiveCancel` frames for its job as it goes. Live
+/// frames for any other job, or outside a live job (for example the leftovers of one
+/// that failed), are read and ignored without a reply. While a live job runs the worker
+/// serves nothing else: a `Load`, `Transcribe`, `Shutdown` or another `LiveBegin`
+/// arriving then cancels the live job (`LiveCancelled`) and is served right after. The
+/// daemon is expected to hold the worker for the whole recording, so this is a safety
+/// net, not a feature. The end of the input mid-stream ends the worker cleanly, with no
+/// reply; a broken frame is an error as at any other time.
 pub fn run_worker<E: Engine, R: Read, W: Write>(
     engine: E,
     input: R,
@@ -51,14 +62,19 @@ pub fn run_worker_as<E: Engine, R: Read, W: Write>(
         },
     )?;
     let mut loaded = false;
+    // A request that interrupted a live job, to be served next.
+    let mut pending: Option<(ToWorker, Vec<u8>)> = None;
     loop {
-        let (request, payload) = match read_frame::<_, ToWorker>(&mut input) {
-            Ok(frame) => frame,
-            Err(FrameError::Eof) => break,
-            Err(e) => {
-                engine.unload();
-                return Err(e.into());
-            }
+        let (request, payload) = match pending.take() {
+            Some(frame) => frame,
+            None => match read_frame::<_, ToWorker>(&mut input) {
+                Ok(frame) => frame,
+                Err(FrameError::Eof) => break,
+                Err(e) => {
+                    engine.unload();
+                    return Err(e.into());
+                }
+            },
         };
         let reply = match request {
             ToWorker::Load(spec) => {
@@ -107,12 +123,153 @@ pub fn run_worker_as<E: Engine, R: Read, W: Write>(
                     }
                 }
             }
+            ToWorker::LiveBegin { job_id, opts } => {
+                if !loaded {
+                    FromWorker::Failed {
+                        job_id: Some(job_id),
+                        code: ErrorCode::NotReady,
+                        message: WorkerText::new("no model loaded"),
+                    }
+                } else {
+                    let mut io = WorkerLiveIo {
+                        input: &mut input,
+                        output: &mut output,
+                        job_id: job_id.clone(),
+                        last_text: None,
+                        finish_at: None,
+                        stop: None,
+                    };
+                    let outcome = engine.live(&opts, &mut io);
+                    let WorkerLiveIo {
+                        finish_at, stop, ..
+                    } = io;
+                    match stop {
+                        Some(Stop::Eof) => break,
+                        Some(Stop::Failed(e)) => {
+                            engine.unload();
+                            return Err(e);
+                        }
+                        Some(Stop::Request(frame)) => pending = Some(frame),
+                        None => {}
+                    }
+                    live_reply(job_id, outcome, finish_at)
+                }
+            }
+            // Leftovers of a live job that ended (or failed), or frames for another job.
+            ToWorker::LiveFeed { .. }
+            | ToWorker::LiveFinish { .. }
+            | ToWorker::LiveCancel { .. } => continue,
             ToWorker::Shutdown => break,
         };
         send(&mut output, &reply)?;
     }
     engine.unload();
     Ok(())
+}
+
+/// Why a live job's input stopped before its own `LiveFinish` or `LiveCancel`.
+enum Stop {
+    /// The daemon closed the pipe.
+    Eof,
+    /// A frame could not be read or a reply could not be written.
+    Failed(WorkerError),
+    /// Another request arrived; it is served after the live job is cancelled.
+    Request((ToWorker, Vec<u8>)),
+}
+
+/// The pipe as one live job sees it.
+struct WorkerLiveIo<'a, R: Read, W: Write> {
+    input: &'a mut BufReader<R>,
+    output: &'a mut W,
+    job_id: TranscriptionId,
+    /// The last text sent, so a repeat is dropped.
+    last_text: Option<String>,
+    /// When `LiveFinish` arrived.
+    finish_at: Option<Instant>,
+    stop: Option<Stop>,
+}
+
+impl<R: Read, W: Write> LiveIo for WorkerLiveIo<'_, R, W> {
+    fn next(&mut self) -> Result<LiveInput, EngineError> {
+        loop {
+            if self.stop.is_some() {
+                return Ok(LiveInput::Cancel);
+            }
+            let (request, payload) = match read_frame::<_, ToWorker>(&mut *self.input) {
+                Ok(frame) => frame,
+                Err(FrameError::Eof) => {
+                    self.stop = Some(Stop::Eof);
+                    continue;
+                }
+                Err(e) => {
+                    self.stop = Some(Stop::Failed(e.into()));
+                    continue;
+                }
+            };
+            match request {
+                ToWorker::LiveFeed { job_id, .. } if job_id == self.job_id => {
+                    return match bytes_to_samples(&payload) {
+                        Some(samples) => Ok(LiveInput::Audio(samples)),
+                        None => Err(EngineError::BadAudio(WorkerText::new(
+                            "odd number of audio bytes",
+                        ))),
+                    };
+                }
+                ToWorker::LiveFinish { job_id } if job_id == self.job_id => {
+                    self.finish_at = Some(Instant::now());
+                    return Ok(LiveInput::Finish);
+                }
+                ToWorker::LiveCancel { job_id } if job_id == self.job_id => {
+                    return Ok(LiveInput::Cancel);
+                }
+                ToWorker::LiveFeed { .. }
+                | ToWorker::LiveFinish { .. }
+                | ToWorker::LiveCancel { .. } => {}
+                other @ (ToWorker::Load(_)
+                | ToWorker::Transcribe { .. }
+                | ToWorker::LiveBegin { .. }
+                | ToWorker::Shutdown) => {
+                    self.stop = Some(Stop::Request((other, payload)));
+                }
+            }
+        }
+    }
+
+    fn text(&mut self, text: &str) {
+        if self.stop.is_some() || self.last_text.as_deref() == Some(text) {
+            return;
+        }
+        let frame = FromWorker::LiveText {
+            job_id: self.job_id.clone(),
+            text: WorkerText::new(text),
+        };
+        match send(self.output, &frame) {
+            Ok(()) => self.last_text = Some(text.to_owned()),
+            Err(e) => self.stop = Some(Stop::Failed(e)),
+        }
+    }
+}
+
+/// The reply that ends a live job. `compute_ms` is the time from `LiveFinish` arriving
+/// to the final transcript (0 if the job ended without one).
+fn live_reply(
+    job_id: TranscriptionId,
+    outcome: Result<LiveEnd, EngineError>,
+    finish_at: Option<Instant>,
+) -> FromWorker {
+    match outcome {
+        Ok(LiveEnd::Finished(transcript)) => FromWorker::Done {
+            job_id,
+            transcript,
+            compute_ms: finish_at.map_or(0, elapsed_ms),
+        },
+        Ok(LiveEnd::Cancelled) => FromWorker::LiveCancelled { job_id },
+        Err(e) => FromWorker::Failed {
+            job_id: Some(job_id),
+            code: e.code(),
+            message: e.text().clone(),
+        },
+    }
 }
 
 /// The worker process's entry point.
@@ -186,7 +343,10 @@ mod tests {
     use std::io::Cursor;
     use utter_core::ids::id_from_parts;
     use utter_core::proto::{FromWorker, ToWorker, read_frame, samples_to_bytes, write_frame};
-    use utter_engine::{EngineError, EngineInfo, JobOptions, LoadSpec, Transcript, WorkerText};
+    use utter_engine::{
+        EngineError, EngineInfo, JobOptions, LiveEnd, LiveInput, LiveIo, LoadSpec, Transcript,
+        WorkerText,
+    };
 
     #[derive(Debug, Default)]
     struct TestEngine {
@@ -219,6 +379,30 @@ mod tests {
                 hints_used: false,
                 ..Default::default()
             })
+        }
+        /// Text "N samples" with N growing; a first sample of -1 fails the job. It
+        /// reports the text after every chunk, even an empty one that changes nothing.
+        fn live(&mut self, _: &JobOptions, io: &mut dyn LiveIo) -> Result<LiveEnd, EngineError> {
+            let mut n = 0;
+            loop {
+                match io.next()? {
+                    LiveInput::Audio(samples) => {
+                        if samples.first() == Some(&-1) {
+                            return Err(EngineError::BadAudio(WorkerText::new("nope")));
+                        }
+                        n += samples.len();
+                        io.text(&format!("{n} samples"));
+                    }
+                    LiveInput::Finish => {
+                        return Ok(LiveEnd::Finished(Transcript {
+                            raw: format!("{n} samples"),
+                            lang: "en".into(),
+                            ..Default::default()
+                        }));
+                    }
+                    LiveInput::Cancel => return Ok(LiveEnd::Cancelled),
+                }
+            }
         }
         fn unload(&mut self) {
             self.unloaded = true;
@@ -363,5 +547,252 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    fn jid(n: u64) -> utter_core::ids::TranscriptionId {
+        id_from_parts(n, [0; 10])
+    }
+
+    fn begin(n: u64) -> (ToWorker, Vec<u8>) {
+        (
+            ToWorker::LiveBegin {
+                job_id: jid(n),
+                opts: JobOptions::default(),
+            },
+            vec![],
+        )
+    }
+
+    fn feed(n: u64, samples: &[i16]) -> (ToWorker, Vec<u8>) {
+        let payload = samples_to_bytes(samples);
+        (
+            ToWorker::LiveFeed {
+                job_id: jid(n),
+                payload_len: payload.len() as u64,
+            },
+            payload,
+        )
+    }
+
+    fn finish(n: u64) -> (ToWorker, Vec<u8>) {
+        (ToWorker::LiveFinish { job_id: jid(n) }, vec![])
+    }
+
+    fn cancel(n: u64) -> (ToWorker, Vec<u8>) {
+        (ToWorker::LiveCancel { job_id: jid(n) }, vec![])
+    }
+
+    fn live_text(n: u64, text: &str) -> FromWorker {
+        FromWorker::LiveText {
+            job_id: jid(n),
+            text: WorkerText::new(text),
+        }
+    }
+
+    fn load() -> (ToWorker, Vec<u8>) {
+        (ToWorker::Load(spec()), vec![])
+    }
+
+    #[test]
+    fn live_text_is_sent_only_when_it_changes_and_finish_answers_done() {
+        let (result, replies) = run(&[
+            load(),
+            begin(1),
+            feed(1, &[1, 2]),
+            feed(1, &[]),
+            feed(1, &[3]),
+            finish(1),
+        ]);
+        assert!(result.is_ok());
+        assert_eq!(replies[2], live_text(1, "2 samples"));
+        assert_eq!(replies[3], live_text(1, "3 samples"));
+        match &replies[4] {
+            FromWorker::Done {
+                job_id, transcript, ..
+            } => {
+                assert_eq!(*job_id, jid(1));
+                assert_eq!(transcript.raw, "3 samples");
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+        assert_eq!(replies.len(), 5, "{replies:?}");
+    }
+
+    #[test]
+    fn live_cancel_answers_cancelled_and_the_worker_goes_on() {
+        let (result, replies) = run(&[load(), begin(1), feed(1, &[1]), cancel(1), job(&[1, 2])]);
+        assert!(result.is_ok());
+        assert_eq!(replies[2], live_text(1, "1 samples"));
+        assert_eq!(replies[3], FromWorker::LiveCancelled { job_id: jid(1) });
+        assert!(
+            matches!(&replies[4], FromWorker::Done { transcript, .. } if transcript.raw == "2 samples")
+        );
+    }
+
+    #[test]
+    fn live_failure_midway_then_leftover_frames_are_ignored_and_transcribe_works() {
+        let (result, replies) = run(&[
+            load(),
+            begin(1),
+            feed(1, &[1]),
+            feed(1, &[-1]),
+            feed(1, &[2, 3]),
+            finish(1),
+            cancel(1),
+            job(&[1, 2, 3]),
+        ]);
+        assert!(result.is_ok());
+        assert_eq!(replies[2], live_text(1, "1 samples"));
+        assert!(matches!(
+            &replies[3],
+            FromWorker::Failed {
+                job_id: Some(id),
+                code: ErrorCode::BadAudio,
+                ..
+            } if *id == jid(1)
+        ));
+        assert!(
+            matches!(&replies[4], FromWorker::Done { transcript, .. } if transcript.raw == "3 samples")
+        );
+        assert_eq!(replies.len(), 5, "{replies:?}");
+    }
+
+    #[test]
+    fn odd_live_payload_is_bad_audio() {
+        let (result, replies) = run(&[
+            load(),
+            begin(1),
+            (
+                ToWorker::LiveFeed {
+                    job_id: jid(1),
+                    payload_len: 3,
+                },
+                vec![1, 2, 3],
+            ),
+            finish(1),
+        ]);
+        assert!(result.is_ok());
+        assert!(matches!(
+            &replies[2],
+            FromWorker::Failed {
+                job_id: Some(_),
+                code: ErrorCode::BadAudio,
+                ..
+            }
+        ));
+        assert_eq!(replies.len(), 3, "{replies:?}");
+    }
+
+    #[test]
+    fn live_begin_without_a_model_is_not_ready() {
+        let (result, replies) = run(&[begin(1), feed(1, &[1]), finish(1)]);
+        assert!(result.is_ok());
+        assert!(matches!(
+            &replies[1],
+            FromWorker::Failed {
+                job_id: Some(id),
+                code: ErrorCode::NotReady,
+                ..
+            } if *id == jid(1)
+        ));
+        assert_eq!(replies.len(), 2, "{replies:?}");
+    }
+
+    #[test]
+    fn end_of_input_mid_stream_ends_cleanly() {
+        let (result, replies) = run(&[load(), begin(1), feed(1, &[1, 2])]);
+        assert!(result.is_ok());
+        assert_eq!(
+            replies.len(),
+            3,
+            "no reply to a daemon that is gone: {replies:?}"
+        );
+        assert_eq!(replies[2], live_text(1, "2 samples"));
+    }
+
+    #[test]
+    fn a_broken_frame_mid_stream_is_an_error() {
+        let mut input = Vec::new();
+        for (h, p) in [load(), begin(1), feed(1, &[1])] {
+            write_frame(&mut input, &h, &p).expect("frame");
+        }
+        input.extend_from_slice(&3u32.to_le_bytes());
+        input.extend_from_slice(b"xyz");
+        let result = run_worker(TestEngine::default(), Cursor::new(input), Vec::new());
+        assert!(matches!(result, Err(WorkerError::Frame(_))));
+    }
+
+    #[test]
+    fn live_frames_for_an_unknown_job_get_no_reply() {
+        let (result, replies) = run(&[
+            load(),
+            feed(9, &[1]),
+            finish(9),
+            cancel(9),
+            begin(1),
+            feed(2, &[1, 1, 1]),
+            finish(2),
+            cancel(2),
+            feed(1, &[1]),
+            finish(1),
+        ]);
+        assert!(result.is_ok());
+        assert_eq!(replies[2], live_text(1, "1 samples"));
+        assert!(
+            matches!(&replies[3], FromWorker::Done { job_id, transcript, .. }
+            if *job_id == jid(1) && transcript.raw == "1 samples")
+        );
+        assert_eq!(replies.len(), 4, "{replies:?}");
+    }
+
+    #[test]
+    fn a_transcribe_mid_stream_cancels_the_live_job_and_is_served() {
+        let (result, replies) = run(&[load(), begin(1), feed(1, &[1]), job(&[1, 2, 3, 4])]);
+        assert!(result.is_ok());
+        assert_eq!(replies[3], FromWorker::LiveCancelled { job_id: jid(1) });
+        assert!(
+            matches!(&replies[4], FromWorker::Done { transcript, .. } if transcript.raw == "4 samples")
+        );
+    }
+
+    #[test]
+    fn a_load_mid_stream_cancels_the_live_job_and_is_served() {
+        let (_, replies) = run(&[load(), begin(1), load()]);
+        assert_eq!(replies[2], FromWorker::LiveCancelled { job_id: jid(1) });
+        assert!(matches!(&replies[3], FromWorker::Loaded { .. }));
+    }
+
+    #[test]
+    fn a_shutdown_mid_stream_cancels_the_live_job_then_stops() {
+        let (result, replies) = run(&[load(), begin(1), (ToWorker::Shutdown, vec![]), job(&[1])]);
+        assert!(result.is_ok());
+        assert_eq!(
+            replies.last(),
+            Some(&FromWorker::LiveCancelled { job_id: jid(1) })
+        );
+        assert_eq!(replies.len(), 3, "{replies:?}");
+    }
+
+    #[test]
+    fn a_second_live_begin_cancels_the_first_and_starts() {
+        let (_, replies) = run(&[
+            load(),
+            begin(1),
+            feed(1, &[1]),
+            begin(2),
+            feed(2, &[1, 2]),
+            finish(2),
+        ]);
+        assert_eq!(replies[3], FromWorker::LiveCancelled { job_id: jid(1) });
+        assert_eq!(replies[4], live_text(2, "2 samples"));
+        assert!(matches!(&replies[5], FromWorker::Done { job_id, .. } if *job_id == jid(2)));
+    }
+
+    #[test]
+    fn live_replies_never_show_text_in_debug() {
+        let (_, replies) = run(&[load(), begin(1), feed(1, &[1, 2, 3]), finish(1)]);
+        let shown = format!("{replies:?}");
+        assert!(!shown.contains("3 samples"), "{shown}");
+        assert!(shown.contains("WorkerText([9 chars])"), "{shown}");
     }
 }

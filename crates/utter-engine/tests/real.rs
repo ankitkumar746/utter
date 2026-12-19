@@ -280,3 +280,87 @@ fn a_checked_model_loads_only_while_it_matches_the_record() {
         "a file that no longer matches is refused"
     );
 }
+
+/// Feeds a recording to a live job in 100 ms pieces, as the microphone would, and keeps
+/// every text the engine reports.
+struct Replay {
+    pieces: std::vec::IntoIter<Vec<i16>>,
+    texts: Vec<String>,
+}
+
+impl utter_engine::LiveIo for Replay {
+    fn next(&mut self) -> Result<utter_engine::LiveInput, EngineError> {
+        Ok(match self.pieces.next() {
+            Some(piece) => utter_engine::LiveInput::Audio(piece),
+            None => utter_engine::LiveInput::Finish,
+        })
+    }
+    fn text(&mut self, text: &str) {
+        self.texts.push(text.to_owned());
+    }
+}
+
+#[test]
+#[ignore = "needs the installed model; run with `just test-model`"]
+fn live_transcription_streams_a_public_clip_in_100_ms_pieces() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/golden/public");
+    let wav = std::fs::read(dir.join("121-127105-0000.wav")).expect("golden clip");
+    let range = utter_core::wav::parse_wav_range(&wav).expect("wav").pcm;
+    let samples: Vec<i16> = wav[range]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| i16::from_le_bytes(*b))
+        .collect();
+    let reference = utter_core::wer::Reference::parse(
+        "IT WAS THIS OBSERVATION THAT DREW FROM DOUGLAS NOT IMMEDIATELY BUT LATER IN THE \
+         EVENING A REPLY THAT HAD THE INTERESTING CONSEQUENCE TO WHICH I CALL ATTENTION",
+    )
+    .expect("reference");
+
+    let mut engine = TranscribeCpp::new();
+    let info = load(&mut engine, &spec(None));
+    assert!(info.supports_streaming, "this model streams");
+    let mut io = Replay {
+        pieces: samples
+            .chunks(1600)
+            .map(<[i16]>::to_vec)
+            .collect::<Vec<_>>()
+            .into_iter(),
+        texts: Vec::new(),
+    };
+    let job = JobOptions {
+        hints: vec!["ignored while streaming".into()],
+        trim_silence: true,
+        ..JobOptions::default()
+    };
+    let end = engine.live(&job, &mut io).expect("live");
+    let utter_engine::LiveEnd::Finished(t) = end else {
+        panic!("expected a finished job");
+    };
+
+    assert!(
+        !io.texts.is_empty(),
+        "text appeared while the audio was fed"
+    );
+    for pair in io.texts.windows(2) {
+        assert_ne!(pair[0], pair[1], "a repeat is not reported");
+        assert!(
+            pair[1].starts_with(&pair[0]),
+            "the text only grows: {:?} then {:?}",
+            pair[0].len(),
+            pair[1].len()
+        );
+    }
+    let score = reference.score(&t.raw);
+    assert!(
+        score.errors <= 2,
+        "{} errors in {} words: {:?}",
+        score.errors,
+        score.words,
+        t.raw
+    );
+    assert!(!t.hints_used, "hints are not used while streaming");
+    assert_eq!(t.speech_ms, None, "silence is not trimmed while streaming");
+    assert_eq!(t.lang, "en");
+}

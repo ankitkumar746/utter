@@ -5,12 +5,15 @@
 //! drop without swapping.
 
 use transcribe_cpp::{
-    ErrorKind, Feature, Model, ModelOptions, RunOptions, Session, TimestampKind, VadOptions,
-    VadSession,
+    ErrorKind, Feature, Model, ModelOptions, ParakeetBufferedStreamOptions, RunOptions, Session,
+    StreamExtension, StreamOptions, TimestampKind, VadOptions, VadSession,
 };
 
 use crate::prep::{pick_language, reply_language, trim};
-use crate::{Engine, EngineError, EngineInfo, JobOptions, LoadSpec, Transcript, WorkerText};
+use crate::{
+    Engine, EngineError, EngineInfo, JobOptions, LiveEnd, LiveInput, LiveIo, LoadSpec, Transcript,
+    WorkerText,
+};
 use utter_core::verified::FileCheck;
 
 /// Samples per millisecond at 16 kHz.
@@ -21,6 +24,11 @@ const MIN_SILENCE_MS: i32 = 500;
 const SPEECH_PAD_MS: i32 = 200;
 /// A longer pause is shortened to this.
 const MAX_GAP_MS: usize = 400;
+
+/// Live transcription: audio per model step, and how far ahead of a word the model
+/// looks before it commits it (the first words show after about 1.7 s of speech).
+const LIVE_CHUNK_MS: i32 = 560;
+const LIVE_RIGHT_MS: i32 = 560;
 
 /// The transcribe.cpp engine.
 #[derive(Default)]
@@ -33,6 +41,7 @@ struct Loaded {
     vad: Option<VadSession>,
     languages: Vec<String>,
     vocabulary: bool,
+    streaming: bool,
     backend: String,
 }
 
@@ -116,6 +125,7 @@ impl Engine for TranscribeCpp {
             vad,
             languages: caps.languages,
             vocabulary,
+            streaming: caps.supports_streaming,
             backend: model.backend(),
         });
         Ok(info)
@@ -206,6 +216,76 @@ impl Engine for TranscribeCpp {
             speech_ms,
             incomplete,
         })
+    }
+
+    fn live(&mut self, opts: &JobOptions, io: &mut dyn LiveIo) -> Result<LiveEnd, EngineError> {
+        let Some(loaded) = self.loaded.as_mut() else {
+            return Err(EngineError::Internal(WorkerText::new("no model loaded")));
+        };
+        if !loaded.streaming {
+            return Err(EngineError::Internal(WorkerText::new(
+                "the model does not support streaming",
+            )));
+        }
+        let language = pick_language(opts.lang.as_deref(), &loaded.languages);
+        // No hints: the library ignores them while streaming. No silence trimming: the
+        // audio is not all there yet.
+        let run = RunOptions {
+            language: language.clone(),
+            timestamps: TimestampKind::None,
+            ..RunOptions::default()
+        };
+        let stream_opts = StreamOptions {
+            family: Some(StreamExtension::ParakeetBuffered(
+                ParakeetBufferedStreamOptions {
+                    left_ms: None,
+                    chunk_ms: Some(LIVE_CHUNK_MS),
+                    right_ms: Some(LIVE_RIGHT_MS),
+                },
+            )),
+            ..StreamOptions::default()
+        };
+        let mut stream = loaded
+            .session
+            .stream(&run, &stream_opts)
+            .map_err(|e| EngineError::Internal(text(&e)))?;
+        let mut shown = String::new();
+        loop {
+            match io.next()? {
+                LiveInput::Audio(samples) => {
+                    if samples.is_empty() {
+                        continue;
+                    }
+                    let pcm: Vec<f32> = samples.iter().map(|&s| f32::from(s) / 32768.0).collect();
+                    let update = stream
+                        .feed(&pcm)
+                        .map_err(|e| EngineError::Internal(text(&e)))?;
+                    if update.result_changed {
+                        let full = stream.text().full;
+                        if full != shown {
+                            io.text(&full);
+                            shown = full;
+                        }
+                    }
+                }
+                LiveInput::Finish => {
+                    stream
+                        .finalize()
+                        .map_err(|e| EngineError::Internal(text(&e)))?;
+                    return Ok(LiveEnd::Finished(Transcript {
+                        raw: stream.text().full,
+                        lang: reply_language(None, language.as_deref(), &loaded.languages),
+                        hints_used: false,
+                        speech_ms: None,
+                        incomplete: false,
+                    }));
+                }
+                LiveInput::Cancel => {
+                    stream.reset();
+                    return Ok(LiveEnd::Cancelled);
+                }
+            }
+        }
     }
 
     fn unload(&mut self) {
