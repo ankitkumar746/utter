@@ -62,10 +62,12 @@ While utter runs, its icon sits in the menu bar. Click it for:
   `utter: starting…`, `utter: stopping…`, or `utter: error — …` with a short reason
   (`utter status` and `utter doctor` give the details); `— sandbox OFF` is added while
   the worker sandbox is turned off;
-- a dictation line: `Hold right ⌥ to dictate`, `Listening…`, `Transcribing…`, or why
+- a dictation line: `Hold right ⌥ to dictate` (or your key and mode), `Listening…`, `Transcribing…`, or why
   the last dictation failed (until the next one);
 - when a permission dictation needs is missing, a line that opens the right page of
   System Settings;
+- **Trigger key** and **Hold or tap**: which key starts a dictation, and how; the same as
+  `dictation_key` and `dictation_mode`;
 - **Unload after**: how long the model stays in memory after you last used it
   (5, 10, 15, 30 minutes, 1 hour, or Never); the same as `idle_unload_minutes`;
 - **Copy last transcript**: copies your last dictation (greyed out until there is one);
@@ -83,13 +85,28 @@ Hold **Right Option** and speak; let go and utter types the text where your curs
 
 **The key**
 
-- A quick tap (under a quarter second) does nothing, and Right Option with another key in
-  the first second (a shortcut such as ⌥←) is left to that shortcut. Left Option never
-  starts dictation.
+- Choose the key in the menu under **Trigger key**, or with `utter config set
+  dictation_key right_command`: `right_option` (the default), `right_command`, `fn` or
+  `left_option`. Only the key you choose starts a dictation.
+- A quick tap (under a quarter second) does nothing, and the key with another key in the
+  first second (a shortcut such as ⌥←) is left to that shortcut. The microphone opens as
+  soon as the key goes down, so the orange dot flashes for such a shortcut; that audio is
+  dropped.
+- With `fn`, macOS may also open the emoji picker or switch the keyboard language: set
+  System Settings > Keyboard > "Press 🌐 key to" to "Do Nothing".
 - utter records from the moment the key goes down. A short sound (Tink) says it is
   listening; if the model is not loaded yet the sound waits for it, but nothing you say
   is lost. Pop when you let go; Basso when something went wrong, and the menu says what.
 - A dictation can be up to 5 minutes long. New lines become spaces.
+
+**Tap instead of hold.** For long dictations choose **Hold or tap** > **Tap to start, tap
+to stop** in the menu (`utter config set dictation_mode tap`). Tap the key, wait for the
+Tink, speak, and tap it again to have the text typed.
+
+- A tap is under half a second, with no other key. An accidental tap starts a recording:
+  you hear the Tink and see the capsule; another tap ends it and types what was heard.
+- You can type, click and use shortcuts while it records, also with the trigger key.
+- It stops by itself after 5 minutes and types what you said.
 
 **Typing the text**
 
@@ -104,7 +121,7 @@ Hold **Right Option** and speak; let go and utter types the text where your curs
 **When nothing is typed**
 
 - In a password field nothing is recorded: Basso, and the menu says so.
-- Locking the screen, sleep or switching user during a hold throws that dictation away
+- Locking the screen, sleep or switching user while recording throws that dictation away
   silently; nothing is typed afterwards.
 
 **The capsule.** A small capsule at the bottom of the screen (above the Dock, on the
@@ -123,8 +140,8 @@ by macOS at first use, or switched on in System Settings):
 
 | Permission | Why | Without it |
 |---|---|---|
-| Input Monitoring | to notice Right Option (utter looks at nothing else, and at other keys only to see whether one was pressed in the first second of a hold) | no dictation; the menu offers to open Settings |
-| Microphone | to record while you hold the key | no dictation |
+| Input Monitoring | to notice the trigger key (utter asks macOS for modifier keys only; for other keys it reads just how many were pressed, never which) | no dictation; the menu offers to open Settings |
+| Microphone | to record while you dictate | no dictation |
 | Accessibility | to press ⌘V | the text is left on the clipboard for you to paste |
 
 Accessibility lets an app press keys and click for you: it is full control of the user
@@ -133,7 +150,8 @@ interface. utter uses it only to press ⌘V once per dictation.
 After allowing Input Monitoring or Accessibility, run `utter restart`: macOS tells a
 running app about these two only when it starts again.
 
-**Settings:** `dictation` (on), `sounds` (on), `dictation_output` (`type`; `clipboard` to
+**Settings:** `dictation` (on), `dictation_key` (`right_option`), `dictation_mode`
+(`hold`), `sounds` (on), `dictation_output` (`type`; `clipboard` to
 only copy the text; `type_and_copy` to type it and leave it on the clipboard),
 `dictation_indicator` (on: the capsule), `indicator_in_screen_capture` (off),
 `indicator_message_seconds` (2). Dictation needs the menu bar icon: without it
@@ -201,7 +219,9 @@ transcriptions and `utter status` says what is wrong.
 | `keep_recordings` | 3 | Recent dictations kept, with their text (0 to 10) |
 | `trim_silence` | true | Cut silence before transcribing |
 | `use_hints` | false | Pass apps' vocabulary hints to the model |
-| `dictation` | true | Push-to-talk dictation with Right Option |
+| `dictation` | true | Dictation with the trigger key |
+| `dictation_key` | right_option | The trigger key: `right_option`, `right_command`, `fn` or `left_option` |
+| `dictation_mode` | hold | `hold`: hold the key while speaking; `tap`: tap to start, tap again to stop |
 | `sounds` | true | Sounds when dictation starts, stops and fails |
 | `dictation_output` | type | `type` types the text (your clipboard is put back); `clipboard` only copies it; `type_and_copy` types it and leaves it on the clipboard as a normal copy (replacing what was there; it can sync to your other devices) |
 | `dictation_indicator` | true | The capsule at the bottom of the screen while you dictate |
@@ -223,7 +243,8 @@ utter was last used. If you are at the Mac then, it stays loaded longer, once: u
 `idle_unload_active_percent` of that time (150 % = 1.5 ×, so 7.5 minutes by default).
 utter reads only how many seconds ago a key or the pointer was used, never which key or
 where. When macOS is critically short of memory, the model is unloaded at once.
-`utter status` shows when the next unload is due (the later time, once it has been put off).
+The count appears to pause while the Mac sleeps, so the model may still be loaded when you
+wake it. `utter status` shows when the next unload is due (the later time, once it has been put off).
 
 ## Apps
 
@@ -268,7 +289,7 @@ own messages; it refuses while utter has its model loaded (two at once may not f
 
 Dictation in particular:
 
-- **Right Option does nothing:** Input Monitoring is off, or was switched on after utter
+- **The trigger key does nothing:** Input Monitoring is off, or was switched on after utter
   started. Switch utter on under System Settings > Privacy & Security > Input
   Monitoring, then `utter restart`.
 - **The text only lands on the clipboard:** the same for Accessibility (also under
@@ -324,10 +345,11 @@ is the same.
   a model, and only when you ask.
 - Only your macOS user account can reach utter's socket, and each app needs its own
   token (`utter clients`), which you can revoke.
-- The microphone is open only while you hold Right Option (the orange dot shows it).
-  utter never records which keys you type: it listens for Right Option, and only during
-  the first second of a hold for whether any other key was pressed. Keys sent by other
-  programs are ignored.
+- The microphone is open only while you hold the trigger key or, in tap mode, between your
+  two taps (the orange dot shows it).
+- utter never sees which keys you type. macOS tells it about modifier keys only; to tell a
+  shortcut from a dictation, utter reads macOS's count of key presses, a number that says
+  nothing about which keys. Modifier keys sent by other programs are ignored.
 - Your clipboard is saved in memory for half a second while utter types, then put back;
   a password manager's concealed password is never saved or put back.
 - utter keeps your last 3 dictations and their text in `~/.utter/history/` so you can

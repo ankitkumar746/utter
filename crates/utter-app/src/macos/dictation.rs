@@ -1,4 +1,4 @@
-//! Runs the dictation flow on the main thread with the real parts: the key taps, the
+//! Runs the dictation flow on the main thread with the real parts: the key tap, the
 //! watch, the microphone, the daemon channel, the clipboard and the sounds. Every event
 //! is handed to the main queue, so the flow runs on one thread only.
 
@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 use utter_daemon::app_status::{AppStatus, DictationSettings};
 use utter_daemon::dictation::{DictationError, DictationMsg};
 
-use super::keytap::{self, KeyTap, TapError};
+use super::keytap::{self, TapError, TriggerKey};
 use super::mic::Mic;
 use super::pasteboard::General;
 use super::post::Keys;
@@ -23,9 +23,9 @@ use crate::indicator::{self, Show};
 use crate::menu::Dictation as MenuDictation;
 use crate::output::{Pasteboard, Poster};
 use crate::permissions::{self, Grant, Permissions};
+use crate::ptt::Input;
 
 struct MacEnv {
-    tap: KeyTap,
     mic: Mic,
     daemon: mpsc::Sender<DictationMsg>,
     rt: tokio::runtime::Handle,
@@ -43,9 +43,6 @@ impl Env for MacEnv {
     }
     fn mic_discard(&mut self) {
         self.mic.discard();
-    }
-    fn keydown_tap(&mut self, on: bool) {
-        self.tap.grace(on);
     }
     fn play(&mut self, sound: Sound) {
         sounds::play(sound);
@@ -86,6 +83,8 @@ impl Env for MacEnv {
 struct Running {
     flow: Flow,
     env: MacEnv,
+    /// The trigger key, as the tap and the watch know it.
+    key: TriggerKey,
     /// Where permissions.json goes, and what it last said.
     state_dir: PathBuf,
     granted: Option<Permissions>,
@@ -135,6 +134,9 @@ fn handle(event: Event) {
         r.flow.handle(&mut r.env, event, now);
         let active = r.flow.key_active();
         r.active.store(active, Ordering::SeqCst);
+        if !active {
+            r.key.set(r.settings.key);
+        }
         if active
             && !was_active
             && let Some(w) = &r.watch
@@ -256,14 +258,17 @@ pub fn start(
     let _ = permissions::write(&state_dir, &granted());
     // No prompt here: `utter setup` asks for every permission before utter starts, and
     // the menu's fix line opens Settings (user, 2026-12-12).
-    let tap = keytap::start(Arc::new(|input| send(Event::Key(input))), |_why| {
-        // Holds no longer start; the menu says dictation needs access or a restart.
-        TAP_STOPPED.store(true, Ordering::SeqCst);
-        DispatchQueue::main().exec_async(|| {
-            shutdown();
-            super::tray::refresh();
-        });
-    })?;
+    let key = TriggerKey::new(first.dictation.key);
+    keytap::start(
+        key.clone(),
+        Arc::new(|input, presses| send(Event::Key(input, presses))),
+        |_why| {
+            // The key no longer works; the menu says dictation needs access or a restart.
+            // A hold is dropped; a tap's recording is typed.
+            TAP_STOPPED.store(true, Ordering::SeqCst);
+            send(Event::Key(Input::TapGone, 0));
+        },
+    )?;
     let mic = Mic::start(Arc::new(mic_failed));
     // Built now, hidden, inside the menu's crash guard (a crash here turns the menu bar
     // app off for the next start, rather than at every dictation).
@@ -272,17 +277,19 @@ pub fn start(
         super::indicator::set_capturable(first.dictation.capturable);
     }
     let active = Arc::new(AtomicBool::new(false));
-    let watch = session::watch(active.clone(), |input| send(Event::Key(input)));
+    let watch = session::watch(active.clone(), key.clone(), |input, presses| {
+        send(Event::Key(input, presses));
+    });
     let mut running = Running {
         flow: Flow::default(),
         env: MacEnv {
-            tap,
             mic,
             daemon,
             rt,
             pasteboard: General,
             keys: Keys,
         },
+        key,
         active,
         watch,
         state_dir,

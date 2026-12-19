@@ -1,19 +1,19 @@
-//! The key taps: a listen-only tap for modifier changes, on its own thread for utter's
-//! whole life, and a KeyDown tap that exists only during the first second of a hold (so
-//! utter never sees typing otherwise). Neither reads which character a key types.
+//! The key tap: listen-only, for modifier changes, on its own thread for utter's whole
+//! life. utter has no tap for ordinary keys: whether one was pressed comes from macOS's
+//! count of key presses (`session::key_presses`), which says nothing about which.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use core_foundation::base::TCFType;
 use core_foundation::runloop::CFRunLoop;
-use core_foundation::string::CFString;
 use core_graphics::event::{
     CGEvent, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventType,
     CallbackResult, EventField,
 };
+
+use utter_core::config::DictationKey;
 
 use crate::keys::{TapEvent, classify};
 use crate::ptt::Input;
@@ -22,11 +22,37 @@ use crate::ptt::Input;
 const MAX_RESTARTS: u32 = 20;
 /// A tap that ran this long is healthy: its re-creation count starts again.
 const HEALTHY: Duration = Duration::from_secs(60);
-/// How often the KeyDown tap's thread checks whether its window closed.
-const GRACE_POLL: Duration = Duration::from_millis(50);
+/// Where inputs go, with the count of key presses (called on the tap's thread).
+pub type Sink = Arc<dyn Fn(Input, u32) + Send + Sync>;
 
-/// Where inputs go (called on the tap threads).
-pub type Sink = Arc<dyn Fn(Input) + Send + Sync>;
+/// The trigger key in use, shared with the tap's and the watch's threads.
+#[derive(Debug, Clone)]
+pub struct TriggerKey(Arc<AtomicU8>);
+
+impl TriggerKey {
+    /// Starts as `key`.
+    pub fn new(key: DictationKey) -> TriggerKey {
+        let shared = TriggerKey(Arc::new(AtomicU8::new(0)));
+        shared.set(key);
+        shared
+    }
+
+    /// The key now.
+    pub fn get(&self) -> DictationKey {
+        let i = usize::from(self.0.load(Ordering::SeqCst));
+        DictationKey::ALL
+            .get(i)
+            .copied()
+            .unwrap_or(DictationKey::RightOption)
+    }
+
+    /// Changes it (between dictations only: the old key's release would be missed).
+    pub fn set(&self, key: DictationKey) {
+        let i = DictationKey::ALL.iter().position(|k| *k == key);
+        let i = i.and_then(|i| u8::try_from(i).ok()).unwrap_or(0);
+        self.0.store(i, Ordering::SeqCst);
+    }
+}
 
 /// Why the key tap stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,29 +63,7 @@ pub enum TapError {
     TooManyRestarts,
 }
 
-/// The running taps.
-#[derive(Debug)]
-pub struct KeyTap {
-    grace: mpsc::Sender<u64>,
-    window: Arc<AtomicU64>,
-    next: AtomicU64,
-}
-
-impl KeyTap {
-    /// Turns the KeyDown tap on (for one window) or off.
-    pub fn grace(&self, on: bool) {
-        if on {
-            let id = self.next.fetch_add(1, Ordering::SeqCst);
-            self.window.store(id, Ordering::SeqCst);
-            let _ = self.grace.send(id);
-        } else {
-            self.window.store(0, Ordering::SeqCst);
-        }
-    }
-}
-
 fn tap_event(ty: CGEventType, event: &CGEvent) -> Option<TapEvent> {
-    let pid = || event.get_integer_value_field(EventField::EVENT_SOURCE_UNIX_PROCESS_ID);
     match ty {
         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput => {
             Some(TapEvent::Disabled)
@@ -67,44 +71,36 @@ fn tap_event(ty: CGEventType, event: &CGEvent) -> Option<TapEvent> {
         CGEventType::FlagsChanged => Some(TapEvent::FlagsChanged {
             keycode: event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE),
             flags: event.get_flags().bits(),
-            source_pid: pid(),
+            source_pid: event.get_integer_value_field(EventField::EVENT_SOURCE_UNIX_PROCESS_ID),
         }),
-        CGEventType::KeyDown => Some(TapEvent::KeyDown { source_pid: pid() }),
         _ => None,
     }
 }
 
-/// Starts both tap threads. Fails at once if macOS refuses the tap; `on_stop` is called
-/// if it later gives up.
+/// Starts the tap's thread; `key` is the trigger now. Fails at once if macOS refuses the
+/// tap; `on_stop` is called if it later gives up.
 pub fn start(
+    key: TriggerKey,
     sink: Sink,
     on_stop: impl FnOnce(TapError) + Send + 'static,
-) -> Result<KeyTap, TapError> {
+) -> Result<(), TapError> {
     let (started_tx, started_rx) = mpsc::channel();
-    let flags_sink = sink.clone();
     std::thread::Builder::new()
         .name("utter-keytap".into())
-        .spawn(move || flags_thread(flags_sink, started_tx, on_stop))
+        .spawn(move || flags_thread(key, sink, started_tx, on_stop))
         .map_err(|_| TapError::Refused)?;
     match started_rx.recv_timeout(Duration::from_secs(2)) {
-        Ok(true) => {}
-        _ => return Err(TapError::Refused),
+        Ok(true) => Ok(()),
+        _ => Err(TapError::Refused),
     }
-    let (grace, grace_rx) = mpsc::channel();
-    let window = Arc::new(AtomicU64::new(0));
-    let thread_window = window.clone();
-    std::thread::Builder::new()
-        .name("utter-grace".into())
-        .spawn(move || grace_thread(sink, grace_rx, thread_window))
-        .map_err(|_| TapError::Refused)?;
-    Ok(KeyTap {
-        grace,
-        window,
-        next: AtomicU64::new(1),
-    })
 }
 
-fn flags_thread(sink: Sink, started: mpsc::Sender<bool>, on_stop: impl FnOnce(TapError)) {
+fn flags_thread(
+    key: TriggerKey,
+    sink: Sink,
+    started: mpsc::Sender<bool>,
+    on_stop: impl FnOnce(TapError),
+) {
     let mut restarts = 0;
     loop {
         let began = std::time::Instant::now();
@@ -114,8 +110,8 @@ fn flags_thread(sink: Sink, started: mpsc::Sender<bool>, on_stop: impl FnOnce(Ta
             CGEventTapOptions::ListenOnly,
             vec![CGEventType::FlagsChanged],
             |_proxy, ty, event| {
-                if let Some(input) = tap_event(ty, event).and_then(classify) {
-                    sink(input);
+                if let Some(input) = tap_event(ty, event).and_then(|e| classify(e, key.get())) {
+                    sink(input, super::session::key_presses());
                     if input == Input::TapDisabled {
                         // Ends this run loop; the loop below makes a fresh tap.
                         CFRunLoop::get_current().stop();
@@ -147,33 +143,18 @@ fn flags_thread(sink: Sink, started: mpsc::Sender<bool>, on_stop: impl FnOnce(Ta
     }
 }
 
-fn grace_thread(sink: Sink, windows: mpsc::Receiver<u64>, window: Arc<AtomicU64>) {
-    // kCFRunLoopDefaultMode's value (reading the constant itself is unsafe); run loops
-    // match modes by their string.
-    let mode = CFString::from_static_string("kCFRunLoopDefaultMode");
-    for id in windows {
-        if window.load(Ordering::SeqCst) != id {
-            continue; // closed before this thread got to it
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_shared_trigger_key_holds_every_choice() {
+        let shared = TriggerKey::new(DictationKey::Fn);
+        assert_eq!(shared.get(), DictationKey::Fn);
+        let other = shared.clone();
+        for key in DictationKey::ALL {
+            other.set(key);
+            assert_eq!(shared.get(), key);
         }
-        // The tap exists only inside this call: one at most, and none outside a window.
-        let _ = CGEventTap::with_enabled(
-            CGEventTapLocation::Session,
-            CGEventTapPlacement::HeadInsertEventTap,
-            CGEventTapOptions::ListenOnly,
-            vec![CGEventType::KeyDown],
-            |_proxy, ty, event| {
-                if let Some(input) = tap_event(ty, event).and_then(classify)
-                    && input == Input::OtherKey
-                {
-                    sink(input);
-                }
-                CallbackResult::Keep
-            },
-            || {
-                while window.load(Ordering::SeqCst) == id {
-                    CFRunLoop::run_in_mode(mode.as_concrete_TypeRef(), GRACE_POLL, false);
-                }
-            },
-        );
     }
 }

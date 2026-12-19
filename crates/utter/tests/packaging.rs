@@ -44,7 +44,7 @@ fn info_plist_has_exactly_the_keys_utter_needs() {
     assert_eq!(s("CFBundleIconFile"), "AppIcon");
     assert_eq!(
         s("NSMicrophoneUsageDescription"),
-        "utter listens only while you hold Right Option."
+        "utter listens only while you dictate."
     );
     assert_eq!(
         plist.get("LSUIElement"),

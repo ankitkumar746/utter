@@ -62,14 +62,14 @@ mic thread ── MicFailed ┤──► main queue: dictation::Flow ──► d
 daemon reply ───────────┘                                ◄── Transcribed
 ```
 
-- The decisions are plain Rust, tested without a Mac session: `ptt.rs` (the hold),
+- The decisions are plain Rust, tested without a Mac session: `ptt.rs` (hold and tap),
   `keys.rs` (what a tap event means), `dictation.rs` (the flow, over the `Env` trait),
   `output.rs` (typing and the clipboard), `menu.rs`. `macos/` only does the calls.
 - Threads: `utter-keytap` runs a listen-only FlagsChanged tap for utter's whole life
-  (re-created up to 20 times if macOS switches it off); `utter-grace` makes a KeyDown tap
-  only during a hold's first second and polls every 50 ms for its end, so there is never
-  more than one and none outside a hold; `utter-watch` checks every 50 ms during a hold
-  (1 s otherwise) that Right Option is still down, the screen unlocked and the Mac awake;
+  (re-created up to 20 times if macOS switches it off); there is no tap for ordinary keys:
+  each event carries macOS's count of key presses, and a count that moved in the first
+  second means a shortcut; `utter-watch` checks every 50 ms while the key or a recording is
+  on (1 s otherwise) the trigger key, the count, the screen lock and that the Mac is awake;
   `utter-mic` opens the microphone per hold through handy-recorder; `utter-clipboard`
   reads the clipboard with a 500 ms limit.
 - The daemon side is `utter-daemon/src/dictation.rs`: the same checks and worker as an

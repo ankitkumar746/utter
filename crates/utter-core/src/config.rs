@@ -51,8 +51,12 @@ pub struct Config {
     /// Run the speech worker inside its sandbox (no network, no files but the model).
     /// Off only to get going again when a macOS update breaks the sandbox.
     pub worker_sandbox: bool,
-    /// Push-to-talk dictation on Right Option (needs the menu bar app).
+    /// Dictation with the trigger key (needs the menu bar app).
     pub dictation: bool,
+    /// The key that starts a dictation.
+    pub dictation_key: DictationKey,
+    /// Hold the key while speaking, or tap it to start and stop.
+    pub dictation_mode: DictationMode,
     /// Start, stop and failure sounds for dictation.
     pub sounds: bool,
     /// Where a dictation goes: typed into the focused app, or only the clipboard.
@@ -108,6 +112,8 @@ impl Default for Config {
             max_connections: 3,
             worker_sandbox: true,
             dictation: true,
+            dictation_key: DictationKey::RightOption,
+            dictation_mode: DictationMode::Hold,
             sounds: true,
             dictation_output: Output::Type,
             dictation_indicator: true,
@@ -141,6 +147,71 @@ impl LogLevel {
             LogLevel::Warn => "warn",
             LogLevel::Info => "info",
             LogLevel::Debug => "debug",
+        }
+    }
+}
+
+/// The key that starts a dictation. Only these (user, 2026-12-19): the other modifiers are
+/// used too much in shortcuts and typing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DictationKey {
+    /// Right Option (the default).
+    RightOption,
+    /// Right Command.
+    RightCommand,
+    /// Fn (the Globe key).
+    Fn,
+    /// Left Option.
+    LeftOption,
+}
+
+impl DictationKey {
+    /// Every key, in the order menus show them.
+    pub const ALL: [DictationKey; 4] = [
+        DictationKey::RightOption,
+        DictationKey::RightCommand,
+        DictationKey::Fn,
+        DictationKey::LeftOption,
+    ];
+
+    /// The value as written in settings.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DictationKey::RightOption => "right_option",
+            DictationKey::RightCommand => "right_command",
+            DictationKey::Fn => "fn",
+            DictationKey::LeftOption => "left_option",
+        }
+    }
+
+    /// The key's name for people.
+    pub fn name(self) -> &'static str {
+        match self {
+            DictationKey::RightOption => "Right Option",
+            DictationKey::RightCommand => "Right Command",
+            DictationKey::Fn => "Fn",
+            DictationKey::LeftOption => "Left Option",
+        }
+    }
+}
+
+/// How the trigger key works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DictationMode {
+    /// Hold while speaking (the default).
+    Hold,
+    /// Tap to start, tap again to stop.
+    Tap,
+}
+
+impl DictationMode {
+    /// The value as written in settings.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DictationMode::Hold => "hold",
+            DictationMode::Tap => "tap",
         }
     }
 }
@@ -246,6 +317,11 @@ const RULES: &[(&str, &str)] = &[
     ("max_connections", "must be 2 to 64"),
     ("worker_sandbox", "must be true or false"),
     ("dictation", "must be true or false"),
+    (
+        "dictation_key",
+        "must be right_option, right_command, fn or left_option",
+    ),
+    ("dictation_mode", "must be hold or tap"),
     ("sounds", "must be true or false"),
     (
         "dictation_output",
@@ -299,6 +375,8 @@ pub enum Kind {
     Model,
     /// `type` or `clipboard`.
     Output,
+    /// One of these words.
+    Choice(&'static [&'static str]),
 }
 
 /// One setting: its key, kind and a line for people.
@@ -352,7 +430,17 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "dictation",
         kind: Kind::Bool,
-        about: "hold Right Option to dictate (with the menu bar icon)",
+        about: "dictate with the trigger key (with the menu bar icon)",
+    },
+    Setting {
+        key: "dictation_key",
+        kind: Kind::Choice(&["right_option", "right_command", "fn", "left_option"]),
+        about: "the trigger key: right_option, right_command, fn or left_option",
+    },
+    Setting {
+        key: "dictation_mode",
+        kind: Kind::Choice(&["hold", "tap"]),
+        about: "hold: hold the key while speaking; tap: tap to start, tap again to stop",
     },
     Setting {
         key: "dictation_output",
@@ -455,10 +543,24 @@ pub fn value_text(setting: &Setting, input: &str) -> Result<String, String> {
                 setting.key
             )),
         },
+        Kind::Choice(words) if words.contains(&input) => Ok(format!("\"{input}\"")),
+        Kind::Choice(words) => Err(format!(
+            "'{}' takes {}, not '{input}'",
+            setting.key,
+            either(words)
+        )),
         Kind::Model => input
             .parse::<ModelId>()
             .map(|id| format!("\"{id}\""))
             .map_err(|_| format!("'{input}' is not a model ID")),
+    }
+}
+
+/// "a, b or c".
+fn either(words: &[&str]) -> String {
+    match words {
+        [rest @ .., last] if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        _ => words.concat(),
     }
 }
 
@@ -481,6 +583,8 @@ impl Config {
             "max_connections" => self.max_connections.to_string(),
             "worker_sandbox" => self.worker_sandbox.to_string(),
             "dictation" => self.dictation.to_string(),
+            "dictation_key" => self.dictation_key.as_str().to_owned(),
+            "dictation_mode" => self.dictation_mode.as_str().to_owned(),
             "sounds" => self.sounds.to_string(),
             "dictation_output" => self.dictation_output.as_str().to_owned(),
             "dictation_indicator" => self.dictation_indicator.to_string(),
@@ -1256,6 +1360,36 @@ mod tests {
         }
         assert!(parse_config("indicator_message_seconds = 30\n").is_ok());
         assert!(parse_config("indicator_message_seconds = 1\n").is_ok());
+    }
+
+    #[test]
+    fn the_trigger_key_and_mode_default_to_holding_right_option() {
+        let c = Config::default();
+        assert_eq!(c.dictation_key, DictationKey::RightOption);
+        assert_eq!(c.dictation_mode, DictationMode::Hold);
+        for key in DictationKey::ALL {
+            let set = parse_config(&format!("dictation_key = \"{}\"\n", key.as_str()));
+            assert_eq!(set.expect("parse").dictation_key, key);
+        }
+        let set = parse_config("dictation_key = \"fn\"\ndictation_mode = \"tap\"\n").expect("ok");
+        assert_eq!(set.value_of("dictation_key").as_deref(), Some("fn"));
+        assert_eq!(set.value_of("dictation_mode").as_deref(), Some("tap"));
+    }
+
+    #[test]
+    fn a_trigger_key_that_is_not_offered_is_refused_with_the_choices() {
+        assert!(parse_config("dictation_key = \"left_command\"\n").is_err());
+        assert!(parse_config("dictation_mode = \"toggle\"\n").is_err());
+        let v = |k: &str, input: &str| value_text(setting(k).expect(k), input);
+        assert_eq!(
+            v("dictation_key", "left_option").as_deref(),
+            Ok("\"left_option\"")
+        );
+        assert!(
+            v("dictation_key", "shift")
+                .is_err_and(|e| e.contains("right_option, right_command, fn or left_option"))
+        );
+        assert!(v("dictation_mode", "x").is_err_and(|e| e.contains("hold or tap")));
     }
 
     #[test]

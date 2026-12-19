@@ -1,4 +1,4 @@
-//! The app's dictation flow: push-to-talk events in, microphone, sounds, the daemon and
+//! The app's dictation flow: trigger key events in, microphone, sounds, the daemon and
 //! typed output out. Pure over [`Env`], so every path is tested without a microphone,
 //! a key tap or the clipboard.
 //!
@@ -68,11 +68,11 @@ pub enum Failure {
 pub enum Phase {
     /// Dictation is turned off in settings.
     Off,
-    /// Waiting for Right Option.
+    /// Waiting for the trigger key.
     Idle,
-    /// Held and recording, waiting for the model (no start sound yet).
+    /// Recording, waiting for the model (no start sound yet).
     Loading,
-    /// Held, recording, start sound played.
+    /// Recording, start sound played.
     Listening,
     /// Waiting for text.
     Transcribing,
@@ -83,8 +83,8 @@ pub enum Phase {
 /// What happened, besides keys.
 #[derive(Debug)]
 pub enum Event {
-    /// A push-to-talk input.
-    Key(Input),
+    /// A trigger key input, with macOS's count of key presses when it happened.
+    Key(Input, u32),
     /// The daemon's status changed.
     Status(AppStatus),
     /// The daemon answered dictation `seq`.
@@ -104,8 +104,6 @@ pub trait Env {
     fn mic_stop(&mut self) -> Result<Vec<i16>, MicError>;
     /// Stops recording and drops the audio.
     fn mic_discard(&mut self);
-    /// Turns the short KeyDown tap on or off.
-    fn keydown_tap(&mut self, on: bool);
     /// Plays a sound.
     fn play(&mut self, sound: Sound);
     /// Whether a password field has focus (secure input on).
@@ -243,7 +241,7 @@ impl Flow {
         self.unsent.as_deref()
     }
 
-    /// Whether a hold is in progress (the key watch runs fast only then).
+    /// Whether the key or a recording is on (the key watch runs fast only then).
     pub fn key_active(&self) -> bool {
         self.ptt.active()
     }
@@ -288,12 +286,25 @@ impl Flow {
     /// Handles one event.
     pub fn handle(&mut self, env: &mut dyn Env, event: Event, now: Instant) {
         self.now = Some(now);
+        self.step(env, event, now);
+        // A tap's recording with no microphone (refused, unplugged) has no release to end
+        // it: the next tap must start a new one.
+        if self.ptt.latched() && !matches!(self.hold, Hold::Recording { .. }) {
+            self.ptt.reset();
+            self.hold = Hold::None;
+        }
+        if let Some(status) = &self.status {
+            self.ptt.set_mode(status.dictation.mode);
+        }
+    }
+
+    fn step(&mut self, env: &mut dyn Env, event: Event, now: Instant) {
         match event {
-            Event::Key(input) => {
+            Event::Key(input, presses) => {
                 if (!self.on() || self.stopping()) && self.hold == Hold::None {
                     return;
                 }
-                for action in self.ptt.on(input, now) {
+                for action in self.ptt.on(input, presses, now) {
                     self.act(env, action);
                 }
             }
@@ -350,8 +361,7 @@ impl Flow {
             env.mic_discard();
         }
         self.hold = Hold::None;
-        self.ptt = Ptt::default();
-        env.keydown_tap(false);
+        self.ptt.reset();
     }
 
     fn act(&mut self, env: &mut dyn Env, action: Action) {
@@ -370,7 +380,6 @@ impl Flow {
                     }
                 };
             }
-            Action::KeyDownTap(on) => env.keydown_tap(on),
             Action::Confirm => match self.hold {
                 Hold::Refused(f) => self.fail(env, f),
                 Hold::Recording { .. } => {

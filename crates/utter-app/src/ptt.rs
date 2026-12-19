@@ -1,37 +1,50 @@
-//! Push-to-talk on Right Option, as a pure state machine: inputs from the key tap, the
-//! key watchdog and the session poller go in with the time; what to do comes out. No
-//! clock, thread or macOS call here, so every rule is a table test.
+//! The trigger key, as a pure state machine: inputs from the key tap, the key watchdog
+//! and the session poller go in with the time and macOS's count of key presses; what to do
+//! comes out. No clock, thread or macOS call here, so every rule is a table test.
 //!
 //! ```text
+//! Hold (the default):
 //!   Idle --down--> Pending --TAP, no other key--> Held --up--> Idle (Stop)
 //!                   |  up / other key: CancelQuiet     |  other key < GRACE: CancelQuiet
 //!                   |                                  |  MAX_HOLD: Stop, then wait for up
 //!   any: SessionLost / TapDisabled -> Discard;  KeyNotHeld -> Stop (Held) / CancelQuiet
+//!
+//! Tap (a clean tap: down and up within TAP_MAX, no other key):
+//!   Idle --clean tap--> Latched --clean tap--> Idle (Stop)
+//!                         |  MAX_HOLD: Stop;  SessionLost: Discard
+//!                         |  TapDisabled: keeps recording;  TapGone: Stop
 //! ```
+//!
+//! "Other key" is another modifier, or the count of key presses having moved: utter never
+//! receives an ordinary key's event.
 
 use std::time::{Duration, Instant};
 
-/// A press shorter than this is a tap, not a dictation.
+pub use utter_core::config::DictationMode as Mode;
+
+/// A press shorter than this is a tap, not a dictation (hold mode).
 pub const TAP: Duration = Duration::from_millis(250);
+/// A press longer than this is not a tap (tap mode).
+pub const TAP_MAX: Duration = Duration::from_millis(500);
 /// Another key within this time after the press means a shortcut (⌥←): cancelled.
 pub const GRACE: Duration = Duration::from_secs(1);
-/// The contract's longest recording: the hold is stopped here.
+/// The contract's longest recording: it is stopped here.
 pub const MAX_HOLD: Duration = Duration::from_secs(300);
-/// How often the watchdog checks the key is really still held.
-pub const WATCHDOG: Duration = Duration::from_millis(200);
 
 /// What happened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
-    /// Right Option went down.
+    /// The trigger key went down.
     TriggerDown,
-    /// Right Option went up.
+    /// The trigger key went up.
     TriggerUp,
-    /// Another key was pressed (seen only while the short KeyDown tap is on).
+    /// Another modifier key went down.
     OtherKey,
     /// macOS switched the key tap off: the release may never be seen.
     TapDisabled,
-    /// The watchdog found Right Option not held although no release was seen.
+    /// The key tap is gone for good.
+    TapGone,
+    /// The watchdog found the trigger key not held although no release was seen.
     KeyNotHeld,
     /// The screen locked, the Mac slept or another user took over.
     SessionLost,
@@ -44,7 +57,7 @@ pub enum Input {
 pub enum Action {
     /// Start recording (words before the start sound are kept).
     OpenMic,
-    /// The hold is a dictation: load the model; the start sound plays once it is loaded.
+    /// It is a dictation: load the model; the start sound plays once it is loaded.
     Confirm,
     /// Not a dictation: close the microphone, drop the audio, no sound.
     CancelQuiet,
@@ -52,107 +65,197 @@ pub enum Action {
     Stop,
     /// Interrupted (locked, asleep, tap lost): close the microphone, drop the audio.
     Discard,
-    /// Turn the short KeyDown tap on or off (on only during the first second).
-    KeyDownTap(bool),
+}
+
+/// A press being watched for other keys: when it began and the count of key presses then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Press {
+    down: Instant,
+    presses: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     Idle,
-    /// Down, not yet a dictation.
-    Pending {
-        down: Instant,
-    },
-    /// A dictation; `grace` while the KeyDown tap is still on.
+    /// Hold mode: down, not yet a dictation.
+    Pending(Press),
+    /// Hold mode: a dictation; `grace` while another key still cancels it.
     Held {
-        down: Instant,
+        press: Press,
         grace: bool,
     },
-    /// Stopped at MAX_HOLD; the key is still down.
+    /// Hold mode: stopped at MAX_HOLD; the key is still down.
     WaitRelease,
+    /// Tap mode: the first tap's key is down; not recording.
+    Arming(Press),
+    /// Tap mode: recording. `press` while the key is down for what may be the last tap.
+    Latched {
+        since: Instant,
+        press: Option<Press>,
+    },
 }
 
-/// The push-to-talk state.
+/// The trigger key's state.
 #[derive(Debug)]
 pub struct Ptt {
     state: State,
+    mode: Mode,
 }
 
 impl Default for Ptt {
     fn default() -> Self {
-        Ptt { state: State::Idle }
+        Ptt::new(Mode::Hold)
     }
 }
 
 impl Ptt {
-    /// Whether the key is down for a hold (including after MAX_HOLD stopped it).
+    /// Waiting for the key, in `mode`.
+    pub fn new(mode: Mode) -> Ptt {
+        Ptt {
+            state: State::Idle,
+            mode,
+        }
+    }
+
+    /// Changes the mode, unless the key or a recording is on (try again after).
+    pub fn set_mode(&mut self, mode: Mode) {
+        if !self.active() {
+            self.mode = mode;
+        }
+    }
+
+    /// Whether the key or a recording is on (including after MAX_HOLD stopped a hold).
     pub fn active(&self) -> bool {
         self.state != State::Idle
     }
 
     /// Whether the microphone should be recording.
     pub fn recording(&self) -> bool {
-        matches!(self.state, State::Pending { .. } | State::Held { .. })
+        matches!(
+            self.state,
+            State::Pending(_) | State::Held { .. } | State::Latched { .. }
+        )
     }
 
-    /// Feeds one input; returns the actions, in order.
-    pub fn on(&mut self, input: Input, now: Instant) -> Vec<Action> {
-        use Action::*;
-        let (next, actions) = match (self.state, input) {
-            (State::Idle, Input::TriggerDown) => (
-                State::Pending { down: now },
-                vec![OpenMic, KeyDownTap(true)],
-            ),
-            // Released past the tap limit before a Tick confirmed it: still a dictation
-            // (Ticks may lag; a short "yes" must not be lost).
-            (State::Pending { down }, Input::TriggerUp | Input::KeyNotHeld)
-                if now.duration_since(down) >= TAP =>
-            {
-                (State::Idle, vec![Confirm, Stop, KeyDownTap(false)])
-            }
-            (State::Pending { .. }, Input::TriggerUp | Input::OtherKey | Input::KeyNotHeld) => {
-                (State::Idle, vec![CancelQuiet, KeyDownTap(false)])
-            }
-            (State::Pending { down }, Input::Tick) if now.duration_since(down) >= TAP => {
-                (State::Held { down, grace: true }, vec![Confirm])
-            }
-            (State::Held { grace, .. }, Input::OtherKey) if grace => {
-                (State::Idle, vec![CancelQuiet, KeyDownTap(false)])
-            }
-            (State::Held { down, grace }, Input::Tick) => {
-                let held = now.duration_since(down);
-                if held >= MAX_HOLD {
-                    (State::WaitRelease, with_tap_off(grace, Stop))
-                } else if grace && held >= GRACE {
-                    (State::Held { down, grace: false }, vec![KeyDownTap(false)])
-                } else {
-                    (self.state, vec![])
-                }
-            }
-            (State::Held { grace, .. }, Input::TriggerUp | Input::KeyNotHeld) => {
-                (State::Idle, with_tap_off(grace, Stop))
-            }
-            (State::Pending { .. }, Input::TapDisabled | Input::SessionLost) => {
-                (State::Idle, vec![Discard, KeyDownTap(false)])
-            }
-            (State::Held { grace, .. }, Input::TapDisabled | Input::SessionLost) => {
-                (State::Idle, with_tap_off(grace, Discard))
-            }
-            (State::WaitRelease, Input::TriggerUp | Input::KeyNotHeld | Input::SessionLost) => {
-                (State::Idle, vec![])
-            }
-            (state, _) => (state, vec![]),
+    /// Whether a tap started this recording, so no release will end it.
+    pub fn latched(&self) -> bool {
+        matches!(self.state, State::Latched { .. })
+    }
+
+    /// Forgets the recording (the microphone failed), keeping the mode.
+    pub fn reset(&mut self) {
+        self.state = State::Idle;
+    }
+
+    /// Feeds one input with macOS's count of key presses when it happened; returns the
+    /// actions, in order.
+    pub fn on(&mut self, input: Input, presses: u32, now: Instant) -> Vec<Action> {
+        let watched = match self.state {
+            State::Pending(press)
+            | State::Held { press, grace: true }
+            | State::Arming(press)
+            | State::Latched {
+                press: Some(press), ..
+            } => Some(press),
+            _ => None,
+        };
+        // A lost session or tap matters more than the key.
+        let lost = matches!(
+            input,
+            Input::SessionLost | Input::TapDisabled | Input::TapGone
+        );
+        let input = match watched {
+            Some(press) if presses != press.presses && !lost => Input::OtherKey,
+            _ => input,
+        };
+        let press = Press { down: now, presses };
+        let (next, actions) = match self.mode {
+            Mode::Hold => hold(self.state, input, press),
+            Mode::Tap => tap(self.state, input, press),
         };
         self.state = next;
         actions
     }
 }
 
-fn with_tap_off(grace: bool, last: Action) -> Vec<Action> {
-    if grace {
-        vec![last, Action::KeyDownTap(false)]
-    } else {
-        vec![last]
+fn hold(state: State, input: Input, at: Press) -> (State, Vec<Action>) {
+    use Action::*;
+    let now = at.down;
+    match (state, input) {
+        (State::Idle, Input::TriggerDown) => (State::Pending(at), vec![OpenMic]),
+        // Released past the tap limit before a Tick confirmed it: still a dictation
+        // (Ticks may lag; a short "yes" must not be lost).
+        (State::Pending(p), Input::TriggerUp | Input::KeyNotHeld)
+            if now.duration_since(p.down) >= TAP =>
+        {
+            (State::Idle, vec![Confirm, Stop])
+        }
+        (State::Pending(_), Input::TriggerUp | Input::OtherKey | Input::KeyNotHeld) => {
+            (State::Idle, vec![CancelQuiet])
+        }
+        (State::Pending(press), Input::Tick) if now.duration_since(press.down) >= TAP => {
+            (State::Held { press, grace: true }, vec![Confirm])
+        }
+        (State::Held { grace: true, .. }, Input::OtherKey) => (State::Idle, vec![CancelQuiet]),
+        (State::Held { press, grace }, Input::Tick) => {
+            let held = now.duration_since(press.down);
+            if held >= MAX_HOLD {
+                (State::WaitRelease, vec![Stop])
+            } else {
+                let grace = grace && held < GRACE;
+                (State::Held { press, grace }, vec![])
+            }
+        }
+        (State::Held { .. }, Input::TriggerUp | Input::KeyNotHeld) => (State::Idle, vec![Stop]),
+        (
+            State::Pending(_) | State::Held { .. },
+            Input::TapDisabled | Input::TapGone | Input::SessionLost,
+        ) => (State::Idle, vec![Discard]),
+        (State::WaitRelease, Input::TriggerUp | Input::KeyNotHeld | Input::SessionLost) => {
+            (State::Idle, vec![])
+        }
+        (state, _) => (state, vec![]),
+    }
+}
+
+fn tap(state: State, input: Input, at: Press) -> (State, Vec<Action>) {
+    use Action::*;
+    let now = at.down;
+    let clean = |p: Press| now.duration_since(p.down) <= TAP_MAX;
+    match (state, input) {
+        (State::Idle, Input::TriggerDown) => (State::Arming(at), vec![]),
+        (State::Arming(p), Input::TriggerUp | Input::KeyNotHeld) if clean(p) => (
+            State::Latched {
+                since: now,
+                press: None,
+            },
+            vec![OpenMic, Confirm],
+        ),
+        (State::Arming(_), Input::Tick | Input::TriggerDown) => (state, vec![]),
+        (State::Arming(_), _) => (State::Idle, vec![]),
+        (State::Latched { .. }, Input::SessionLost) => (State::Idle, vec![Discard]),
+        (State::Latched { .. }, Input::TapGone) => (State::Idle, vec![Stop]),
+        (State::Latched { since, .. }, Input::Tick) if now.duration_since(since) >= MAX_HOLD => {
+            (State::Idle, vec![Stop])
+        }
+        (State::Latched { since, press: None }, Input::TriggerDown) => (
+            State::Latched {
+                since,
+                press: Some(at),
+            },
+            vec![],
+        ),
+        (State::Latched { press: Some(p), .. }, Input::TriggerUp | Input::KeyNotHeld)
+            if clean(p) =>
+        {
+            (State::Idle, vec![Stop])
+        }
+        // A long press, a shortcut, or a tap macOS cut off: not a tap, keep recording.
+        (
+            State::Latched { since, .. },
+            Input::TriggerUp | Input::KeyNotHeld | Input::OtherKey | Input::TapDisabled,
+        ) => (State::Latched { since, press: None }, vec![]),
+        (state, _) => (state, vec![]),
     }
 }
 
@@ -168,14 +271,17 @@ mod tests {
     fn run(steps: &[(Input, u64)]) -> (Ptt, Vec<Vec<Action>>) {
         let t0 = Instant::now();
         let mut p = Ptt::default();
-        let out = steps.iter().map(|&(i, ms)| p.on(i, t0 + MS(ms))).collect();
+        let out = steps
+            .iter()
+            .map(|&(i, ms)| p.on(i, 0, t0 + MS(ms)))
+            .collect();
         (p, out)
     }
 
     #[test]
     fn a_hold_records_from_the_press_and_is_confirmed_at_the_tap_limit() {
         let (p, out) = run(&[(TriggerDown, 0), (Tick, 200), (Tick, 250)]);
-        assert_eq!(out[0], [OpenMic, KeyDownTap(true)]);
+        assert_eq!(out[0], [OpenMic]);
         assert_eq!(out[1], [], "not yet a dictation");
         assert_eq!(out[2], [Confirm]);
         assert!(p.recording());
@@ -184,21 +290,21 @@ mod tests {
     #[test]
     fn a_tap_shorter_than_the_limit_is_cancelled_quietly() {
         let (p, out) = run(&[(TriggerDown, 0), (TriggerUp, 249)]);
-        assert_eq!(out[1], [CancelQuiet, KeyDownTap(false)]);
+        assert_eq!(out[1], [CancelQuiet]);
         assert!(!p.recording());
     }
 
     #[test]
     fn another_key_in_the_first_second_is_a_shortcut_not_a_dictation() {
         let (_, before) = run(&[(TriggerDown, 0), (OtherKey, 100)]);
-        assert_eq!(before[1], [CancelQuiet, KeyDownTap(false)]);
+        assert_eq!(before[1], [CancelQuiet]);
         let (p, after) = run(&[(TriggerDown, 0), (Tick, 250), (OtherKey, 900)]);
-        assert_eq!(after[2], [CancelQuiet, KeyDownTap(false)]);
+        assert_eq!(after[2], [CancelQuiet]);
         assert!(!p.recording());
     }
 
     #[test]
-    fn the_key_down_tap_is_off_after_the_first_second_and_later_keys_change_nothing() {
+    fn after_the_first_second_other_keys_change_nothing() {
         let (p, out) = run(&[
             (TriggerDown, 0),
             (Tick, 250),
@@ -207,17 +313,184 @@ mod tests {
             (OtherKey, 1500),
             (Tick, 1600),
         ]);
+        assert!(out[2..].iter().all(Vec::is_empty), "{out:?}");
+        assert!(p.recording());
+    }
+
+    /// Like [`run`], with macOS's count of key presses at each step.
+    fn run_counted(mode: Mode, steps: &[(Input, u32, u64)]) -> (Ptt, Vec<Vec<Action>>) {
+        let t0 = Instant::now();
+        let mut p = Ptt::new(mode);
+        let out = steps
+            .iter()
+            .map(|&(i, n, ms)| p.on(i, n, t0 + MS(ms)))
+            .collect();
+        (p, out)
+    }
+
+    #[test]
+    fn a_key_press_counted_in_the_first_second_cancels_a_hold() {
+        // Seen at a tick before and after the dictation is confirmed, and at the release.
+        let (_, early) = run_counted(Mode::Hold, &[(TriggerDown, 7, 0), (Tick, 8, 100)]);
+        assert_eq!(early[1], [CancelQuiet]);
+        let (_, late) = run_counted(
+            Mode::Hold,
+            &[(TriggerDown, 7, 0), (Tick, 7, 250), (Tick, 8, 900)],
+        );
+        assert_eq!(late[2], [CancelQuiet]);
+        let (_, up) = run_counted(Mode::Hold, &[(TriggerDown, 7, 0), (TriggerUp, 9, 300)]);
+        assert_eq!(up[1], [CancelQuiet], "a quick shortcut between ticks");
+    }
+
+    #[test]
+    fn keys_counted_before_the_press_or_after_the_first_second_do_not_matter() {
+        let (p, out) = run_counted(
+            Mode::Hold,
+            &[
+                (Tick, 3, 0),
+                (TriggerDown, 7, 10),
+                (Tick, 7, 260),
+                (Tick, 7, 1010),
+                (Tick, 12, 1500),
+                (TriggerUp, 13, 3000),
+            ],
+        );
+        assert_eq!(out[1], [OpenMic]);
+        assert_eq!(out[4], []);
+        assert_eq!(out[5], [Stop]);
+        assert!(!p.active());
+    }
+
+    #[test]
+    fn the_count_may_wrap_around() {
+        let (_, out) = run_counted(Mode::Hold, &[(TriggerDown, u32::MAX, 0), (Tick, 0, 100)]);
+        assert_eq!(out[1], [CancelQuiet]);
+    }
+
+    #[test]
+    fn a_lost_session_discards_even_if_a_key_was_counted() {
+        let (_, out) = run_counted(
+            Mode::Hold,
+            &[(TriggerDown, 1, 0), (Tick, 1, 250), (SessionLost, 2, 400)],
+        );
+        assert_eq!(out[2], [Discard]);
+    }
+
+    fn tap_run(steps: &[(Input, u64)]) -> (Ptt, Vec<Vec<Action>>) {
+        let steps: Vec<_> = steps.iter().map(|&(i, ms)| (i, 0, ms)).collect();
+        run_counted(Mode::Tap, &steps)
+    }
+
+    #[test]
+    fn tap_mode_starts_at_the_first_release_and_stops_at_the_second() {
+        let (p, out) = tap_run(&[
+            (TriggerDown, 0),
+            (TriggerUp, 100),
+            (Tick, 150),
+            (KeyNotHeld, 200),
+            (TriggerUp, 220),
+        ]);
+        assert_eq!(out[0], [], "the mic stays off until it is a tap");
+        assert_eq!(out[1], [OpenMic, Confirm]);
+        assert!(out[2..].iter().all(Vec::is_empty), "{out:?}");
+        assert!(p.recording() && p.latched());
+        let (p, out) = tap_run(&[
+            (TriggerDown, 0),
+            (TriggerUp, 100),
+            (TriggerDown, 60_000),
+            (TriggerUp, 60_100),
+        ]);
         assert_eq!(out[2], []);
-        assert_eq!(out[3], [KeyDownTap(false)]);
-        assert_eq!(out[4], [], "the tap is off; a key seen anyway is ignored");
-        assert_eq!(out[5], [], "the tap is turned off once");
+        assert_eq!(out[3], [Stop]);
+        assert!(!p.active());
+    }
+
+    #[test]
+    fn a_long_press_is_not_a_tap() {
+        let (p, out) = tap_run(&[(TriggerDown, 0), (Tick, 300), (TriggerUp, 501)]);
+        assert!(out.iter().all(Vec::is_empty), "{out:?}");
+        assert!(!p.active());
+        let (p, out) = tap_run(&[
+            (TriggerDown, 0),
+            (TriggerUp, 100),
+            (TriggerDown, 5000),
+            (TriggerUp, 5501),
+        ]);
+        assert_eq!(out[3], []);
+        assert!(p.recording(), "still recording");
+    }
+
+    #[test]
+    fn a_shortcut_neither_starts_nor_stops_a_tap_recording() {
+        let (p, out) = run_counted(Mode::Tap, &[(TriggerDown, 1, 0), (TriggerUp, 2, 100)]);
+        assert_eq!(out[1], []);
+        assert!(!p.active());
+        let (p, out) = run_counted(
+            Mode::Tap,
+            &[
+                (TriggerDown, 1, 0),
+                (TriggerUp, 1, 100),
+                // Typing while it records is fine.
+                (Tick, 9, 2000),
+                (TriggerDown, 9, 5000),
+                (Tick, 10, 5050),
+                (TriggerUp, 10, 5100),
+                (TriggerDown, 10, 6000),
+                (OtherKey, 10, 6020),
+                (TriggerUp, 10, 6100),
+            ],
+        );
+        assert!(out[2..].iter().all(Vec::is_empty), "{out:?}");
         assert!(p.recording());
     }
 
     #[test]
-    fn release_stops_and_turns_the_tap_off_if_it_is_still_on() {
+    fn tap_mode_stops_at_the_longest_recording_and_the_next_tap_starts_again() {
+        let (p, out) = tap_run(&[
+            (TriggerDown, 0),
+            (TriggerUp, 100),
+            (Tick, 300_000),
+            (Tick, 300_100),
+            (TriggerDown, 301_000),
+            (TriggerUp, 301_100),
+        ]);
+        assert_eq!(out[2], []);
+        assert_eq!(out[3], [Stop]);
+        assert_eq!(out[5], [OpenMic, Confirm]);
+        assert!(p.recording());
+    }
+
+    #[test]
+    fn tap_mode_keeps_recording_when_the_key_tap_is_remade_and_stops_when_it_is_gone() {
+        let start = [(TriggerDown, 0), (TriggerUp, 100)];
+        let (p, out) = tap_run(&[start[0], start[1], (TapDisabled, 5000)]);
+        assert_eq!(out[2], []);
+        assert!(p.recording());
+        let (p, out) = tap_run(&[start[0], start[1], (TapGone, 5000)]);
+        assert_eq!(out[2], [Stop], "what was said is not lost");
+        assert!(!p.active());
+        let (p, out) = tap_run(&[start[0], start[1], (SessionLost, 5000)]);
+        assert_eq!(out[2], [Discard]);
+        assert!(!p.active());
+    }
+
+    #[test]
+    fn the_mode_changes_only_between_dictations() {
+        let t0 = Instant::now();
+        let mut p = Ptt::new(Mode::Tap);
+        p.on(TriggerDown, 0, t0);
+        p.on(TriggerUp, 0, t0 + MS(100));
+        p.set_mode(Mode::Hold);
+        p.on(TriggerDown, 0, t0 + MS(5000));
+        assert_eq!(p.on(TriggerUp, 0, t0 + MS(5100)), [Stop], "still tap mode");
+        p.set_mode(Mode::Hold);
+        assert_eq!(p.on(TriggerDown, 0, t0 + MS(9000)), [OpenMic]);
+    }
+
+    #[test]
+    fn a_release_stops() {
         let (_, early) = run(&[(TriggerDown, 0), (Tick, 250), (TriggerUp, 600)]);
-        assert_eq!(early[2], [Stop, KeyDownTap(false)]);
+        assert_eq!(early[2], [Stop]);
         let (p, late) = run(&[
             (TriggerDown, 0),
             (Tick, 250),
@@ -244,17 +517,17 @@ mod tests {
         assert_eq!(out[4], [Stop]);
         assert_eq!(out[5], []);
         assert_eq!(out[6], [], "already stopped");
-        assert_eq!(out[7], [OpenMic, KeyDownTap(true)], "the next hold works");
+        assert_eq!(out[7], [OpenMic], "the next hold works");
         assert!(p.recording());
     }
 
     #[test]
     fn a_lost_session_or_tap_discards_the_audio() {
-        for lost in [SessionLost, TapDisabled] {
+        for lost in [SessionLost, TapDisabled, TapGone] {
             let (_, pending) = run(&[(TriggerDown, 0), (lost, 100)]);
-            assert_eq!(pending[1], [Discard, KeyDownTap(false)], "{lost:?}");
+            assert_eq!(pending[1], [Discard], "{lost:?}");
             let (_, held) = run(&[(TriggerDown, 0), (Tick, 250), (lost, 500)]);
-            assert_eq!(held[2], [Discard, KeyDownTap(false)], "{lost:?}");
+            assert_eq!(held[2], [Discard], "{lost:?}");
             let (p, later) = run(&[(TriggerDown, 0), (Tick, 250), (Tick, 1000), (lost, 2000)]);
             assert_eq!(later[3], [Discard], "{lost:?}");
             assert!(!p.recording());
@@ -264,7 +537,7 @@ mod tests {
     #[test]
     fn a_release_the_tap_missed_is_found_by_the_watchdog() {
         let (_, pending) = run(&[(TriggerDown, 0), (KeyNotHeld, 200)]);
-        assert_eq!(pending[1], [CancelQuiet, KeyDownTap(false)]);
+        assert_eq!(pending[1], [CancelQuiet]);
         let (p, held) = run(&[
             (TriggerDown, 0),
             (Tick, 250),
@@ -284,7 +557,7 @@ mod tests {
             (SessionLost, 5000),
             (KeyNotHeld, 5000),
         ]);
-        assert_eq!(out[2], [Discard, KeyDownTap(false)]);
+        assert_eq!(out[2], [Discard]);
         assert_eq!(out[3], []);
         assert!(!p.recording());
     }
@@ -323,20 +596,20 @@ mod tests {
             (TriggerDown, 9000),
         ]);
         assert_eq!(out[3], []);
-        assert_eq!(out[4], [OpenMic, KeyDownTap(true)]);
+        assert_eq!(out[4], [OpenMic]);
         assert!(p.recording());
     }
 
     #[test]
     fn a_release_past_the_tap_limit_is_a_dictation_even_without_a_tick() {
         let (p, out) = run(&[(TriggerDown, 0), (TriggerUp, 600)]);
-        assert_eq!(out[1], [Confirm, Stop, KeyDownTap(false)]);
+        assert_eq!(out[1], [Confirm, Stop]);
         assert!(!p.active());
     }
 
     #[test]
     fn the_watchdog_past_the_tap_limit_is_a_dictation_too() {
         let (_, out) = run(&[(TriggerDown, 0), (KeyNotHeld, 600)]);
-        assert_eq!(out[1], [Confirm, Stop, KeyDownTap(false)]);
+        assert_eq!(out[1], [Confirm, Stop]);
     }
 }

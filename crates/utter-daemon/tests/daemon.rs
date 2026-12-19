@@ -1575,13 +1575,15 @@ async fn the_app_sees_whether_the_model_is_loaded() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_app_follows_the_dictation_settings() {
     let h = new_home(
-        "model = \"ok\"\nkeep_recordings = 3\ndictation = false\nsounds = false\ndictation_output = \"clipboard\"\ndictation_indicator = false\nindicator_in_screen_capture = true\nindicator_message_seconds = 9\n",
+        "model = \"ok\"\nkeep_recordings = 3\ndictation = false\ndictation_key = \"fn\"\ndictation_mode = \"tap\"\nsounds = false\ndictation_output = \"clipboard\"\ndictation_indicator = false\nindicator_in_screen_capture = true\nindicator_message_seconds = 9\n",
         true,
     );
     let (d, link) = launch_with_app(options(&h.home)).await;
     app_ready(&link).await;
     let s = link.status.borrow().clone().expect("status");
     assert!(!s.dictation.on);
+    assert_eq!(s.dictation.key, utter_core::config::DictationKey::Fn);
+    assert_eq!(s.dictation.mode, utter_core::config::DictationMode::Tap);
     assert!(!s.dictation.sounds);
     assert_eq!(s.dictation.output, utter_core::config::Output::Clipboard);
     assert!(!s.dictation.indicator);

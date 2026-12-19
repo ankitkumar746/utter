@@ -8,10 +8,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 use objc2::runtime::AnyObject;
 use objc2_core_foundation::CFType;
-use objc2_core_graphics::{CGEventSource, CGEventSourceStateID};
+use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGEventType};
 use objc2_foundation::{NSDictionary, NSNumber, NSString};
 
-use crate::keys::right_option_held;
+use super::keytap::TriggerKey;
+use crate::keys::held;
 use crate::ptt::Input;
 
 /// The watch's period during a hold.
@@ -69,9 +70,19 @@ pub fn session() -> Session {
     }
 }
 
-/// Whether the session's flags say Right Option is down.
-fn key_held() -> bool {
-    right_option_held(CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState).0)
+/// Whether the session's flags say the trigger key is down.
+fn key_held(key: &TriggerKey) -> bool {
+    let flags = CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState).0;
+    held(flags, key.get())
+}
+
+/// macOS's running count of key presses on the keyboard: a number only, never which key.
+/// Modifier keys do not count. It needs no permission.
+pub fn key_presses() -> u32 {
+    CGEventSource::counter_for_event_type(
+        CGEventSourceStateID::HIDSystemState,
+        CGEventType::KeyDown,
+    )
 }
 
 /// Starts the watch. While `active` (a hold is on) it sends `Tick` every 50 ms, and
@@ -81,7 +92,8 @@ fn key_held() -> bool {
 /// delay the first Tick).
 pub fn watch(
     active: Arc<AtomicBool>,
-    sink: impl Fn(Input) + Send + 'static,
+    key: TriggerKey,
+    sink: impl Fn(Input, u32) + Send + 'static,
 ) -> Option<std::thread::Thread> {
     std::thread::Builder::new()
         .name("utter-watch".into())
@@ -99,12 +111,13 @@ pub fn watch(
                     continue;
                 }
                 let s = session();
+                let presses = key_presses();
                 if slept || s.locked || !s.on_console {
-                    sink(Input::SessionLost);
-                } else if !key_held() {
-                    sink(Input::KeyNotHeld);
+                    sink(Input::SessionLost, presses);
+                } else if !key_held(&key) {
+                    sink(Input::KeyNotHeld, presses);
                 }
-                sink(Input::Tick);
+                sink(Input::Tick, presses);
             }
         })
         .ok()

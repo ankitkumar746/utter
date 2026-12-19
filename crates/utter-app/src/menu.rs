@@ -1,7 +1,8 @@
 //! What the menu shows for each state: fixed texts only (never text from settings or
 //! the engine), the icon, and which items can be clicked.
 
-use utter_daemon::app_status::{AppStatus, DaemonPhase, Fault};
+use utter_core::config::{DictationKey, DictationMode};
+use utter_daemon::app_status::{AppStatus, DaemonPhase, DictationSettings, Fault};
 use utter_daemon::dictation::DictationError;
 use utter_daemon::health::ErrorReason;
 
@@ -41,7 +42,7 @@ impl Default for Dictation {
 /// A System Settings privacy pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pane {
-    /// Input Monitoring (the Right Option key).
+    /// Input Monitoring (the trigger key).
     InputMonitoring,
     /// Microphone.
     Microphone,
@@ -71,7 +72,7 @@ impl Pane {
 pub enum Icon {
     /// Starting, loading or ready.
     Idle,
-    /// Recording while Right Option is held (M4).
+    /// Recording.
     Listening,
     /// Turning speech into text, or another app's request.
     Transcribing,
@@ -120,7 +121,7 @@ pub fn view(status: &AppStatus, dictation: &Dictation) -> MenuView {
         DaemonPhase::Stopping => ("utter: stopping…", Icon::Idle),
         DaemonPhase::Error(fault) => (error_text(fault), Icon::Attention),
     };
-    let (line, own_icon) = dictation_line(dictation);
+    let (line, own_icon) = dictation_line(dictation, &status.dictation);
     let stopping = status.phase == DaemonPhase::Stopping;
     MenuView {
         status: text,
@@ -133,15 +134,33 @@ pub fn view(status: &AppStatus, dictation: &Dictation) -> MenuView {
 }
 
 /// The dictation line, and the icon it calls for (else the daemon's).
-fn dictation_line(d: &Dictation) -> (&'static str, Option<Icon>) {
+fn dictation_line(d: &Dictation, s: &DictationSettings) -> (&'static str, Option<Icon>) {
     match d.phase {
         None => ("Dictation: needs Input Monitoring", None),
         Some(Phase::Off) => ("Dictation: off", None),
-        Some(Phase::Idle) => ("Hold right ⌥ to dictate", None),
+        Some(Phase::Idle) => (how_to(s.key, s.mode), None),
         Some(Phase::Loading) => ("Loading the model…", Some(Icon::Listening)),
+        Some(Phase::Listening) if s.mode == DictationMode::Tap => (
+            "Listening… tap the key again to stop",
+            Some(Icon::Listening),
+        ),
         Some(Phase::Listening) => ("Listening…", Some(Icon::Listening)),
         Some(Phase::Transcribing) => ("Transcribing…", Some(Icon::Transcribing)),
         Some(Phase::Failed(f)) => (failure_text(f), d.recent_failure.then_some(Icon::Attention)),
+    }
+}
+
+fn how_to(key: DictationKey, mode: DictationMode) -> &'static str {
+    use DictationKey::{Fn, LeftOption, RightCommand, RightOption};
+    match (mode, key) {
+        (DictationMode::Hold, RightOption) => "Hold right ⌥ to dictate",
+        (DictationMode::Hold, RightCommand) => "Hold right ⌘ to dictate",
+        (DictationMode::Hold, Fn) => "Hold fn to dictate",
+        (DictationMode::Hold, LeftOption) => "Hold left ⌥ to dictate",
+        (DictationMode::Tap, RightOption) => "Tap right ⌥ to dictate",
+        (DictationMode::Tap, RightCommand) => "Tap right ⌘ to dictate",
+        (DictationMode::Tap, Fn) => "Tap fn to dictate",
+        (DictationMode::Tap, LeftOption) => "Tap left ⌥ to dictate",
     }
 }
 
@@ -192,9 +211,80 @@ fn fix(d: &Dictation) -> Option<(&'static str, Pane)> {
     }
 }
 
-/// The "Unload after" submenu: (label, minutes, checked) for each choice; 0 is never.
+/// One choice in a settings submenu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice {
+    /// What it says.
+    pub label: String,
+    /// The value it sets, as TOML text.
+    pub value: String,
+    /// It is the one in use.
+    pub checked: bool,
+    /// It can be clicked (a value set by command that is no choice cannot).
+    pub enabled: bool,
+}
+
+/// A submenu that sets one setting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingMenu {
+    /// The submenu's title.
+    pub title: &'static str,
+    /// The setting it writes.
+    pub key: &'static str,
+    /// Its choices.
+    pub choices: Vec<Choice>,
+}
+
+/// The settings submenus for `status`, in the menu's order.
+pub fn setting_menus(status: &AppStatus) -> [SettingMenu; 3] {
+    let word = |label: &str, value: &str, checked| Choice {
+        label: label.to_owned(),
+        value: format!("\"{value}\""),
+        checked,
+        enabled: true,
+    };
+    let key = |label, key: DictationKey| word(label, key.as_str(), status.dictation.key == key);
+    let mode = |label, m: DictationMode| word(label, m.as_str(), status.dictation.mode == m);
+    let fixed = unload_choices(0).len();
+    [
+        SettingMenu {
+            title: "Trigger key",
+            key: "dictation_key",
+            choices: vec![
+                key("Right ⌥ Option", DictationKey::RightOption),
+                key("Right ⌘ Command", DictationKey::RightCommand),
+                key("fn (Globe)", DictationKey::Fn),
+                key("Left ⌥ Option", DictationKey::LeftOption),
+            ],
+        },
+        SettingMenu {
+            title: "Hold or tap",
+            key: "dictation_mode",
+            choices: vec![
+                mode("Hold while speaking", DictationMode::Hold),
+                mode("Tap to start, tap to stop", DictationMode::Tap),
+            ],
+        },
+        SettingMenu {
+            title: "Unload after",
+            key: "idle_unload_minutes",
+            choices: unload_choices(status.idle_unload_minutes)
+                .into_iter()
+                .enumerate()
+                .map(|(i, (label, minutes, checked))| Choice {
+                    label,
+                    value: minutes.to_string(),
+                    checked,
+                    enabled: i < fixed,
+                })
+                .collect(),
+        },
+    ]
+}
+
+/// The "Unload after" choices: (label, minutes, checked) for each choice; 0 is never.
 /// A value set by command that is not a choice is added, checked, at the end.
-pub fn unload_choices(current: u32) -> Vec<(String, u32, bool)> {
+fn unload_choices(current: u32) -> Vec<(String, u32, bool)> {
     const FIXED: [(&str, u32); 6] = [
         ("5 minutes", 5),
         ("10 minutes", 10),
@@ -355,6 +445,63 @@ mod tests {
                 ..Dictation::default()
             },
         )
+    }
+
+    #[test]
+    fn the_dictation_line_names_the_key_and_the_mode() {
+        let line = |key, mode, phase| {
+            let mut s = ready();
+            s.dictation.key = key;
+            s.dictation.mode = mode;
+            let d = Dictation {
+                phase: Some(phase),
+                ..Dictation::default()
+            };
+            view(&s, &d).dictation
+        };
+        use DictationMode::{Hold, Tap};
+        let idle = Phase::Idle;
+        assert_eq!(line(DictationKey::Fn, Hold, idle), "Hold fn to dictate");
+        assert_eq!(
+            line(DictationKey::LeftOption, Tap, idle),
+            "Tap left ⌥ to dictate"
+        );
+        assert_eq!(
+            line(DictationKey::RightCommand, Tap, Phase::Listening),
+            "Listening… tap the key again to stop"
+        );
+    }
+
+    #[test]
+    fn each_settings_submenu_ticks_the_value_in_use_and_writes_valid_settings() {
+        let mut s = ready();
+        s.dictation.key = DictationKey::LeftOption;
+        s.dictation.mode = DictationMode::Tap;
+        s.idle_unload_minutes = 7;
+        let menus = setting_menus(&s);
+        let ticked: Vec<_> = menus
+            .iter()
+            .map(|m| {
+                let on: Vec<_> = m.choices.iter().filter(|c| c.checked).collect();
+                assert_eq!(on.len(), 1, "{}", m.title);
+                (m.key, on[0].value.as_str(), on[0].enabled)
+            })
+            .collect();
+        assert_eq!(
+            ticked,
+            [
+                ("dictation_key", "\"left_option\"", true),
+                ("dictation_mode", "\"tap\"", true),
+                ("idle_unload_minutes", "7", false),
+            ]
+        );
+        for m in &menus {
+            for c in &m.choices {
+                let text = format!("{} = {}\n", m.key, c.value);
+                assert!(utter_core::config::parse_config(&text).is_ok(), "{text}");
+            }
+        }
+        assert_eq!(menus[0].choices.len(), DictationKey::ALL.len());
     }
 
     #[test]

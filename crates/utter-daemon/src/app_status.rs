@@ -60,6 +60,10 @@ pub struct AppStatus {
 pub struct DictationSettings {
     /// Dictation on.
     pub on: bool,
+    /// The trigger key.
+    pub key: utter_core::config::DictationKey,
+    /// Hold or tap.
+    pub mode: utter_core::config::DictationMode,
     /// Sounds on.
     pub sounds: bool,
     /// Typed or clipboard.
@@ -76,6 +80,8 @@ impl Default for DictationSettings {
     fn default() -> Self {
         DictationSettings {
             on: true,
+            key: utter_core::config::DictationKey::RightOption,
+            mode: utter_core::config::DictationMode::Hold,
             sounds: true,
             output: utter_core::config::Output::Type,
             indicator: true,

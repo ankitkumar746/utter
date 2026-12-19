@@ -11,7 +11,6 @@ enum Call {
     MicOpen,
     MicStop,
     MicDiscard,
-    Tap(bool),
     Play(Sound),
     Warm,
     Send(u64, usize),
@@ -127,9 +126,6 @@ impl Env for Fake {
     fn mic_discard(&mut self) {
         self.calls.push(Call::MicDiscard);
     }
-    fn keydown_tap(&mut self, on: bool) {
-        self.calls.push(Call::Tap(on));
-    }
     fn play(&mut self, sound: Sound) {
         self.calls.push(Call::Play(sound));
     }
@@ -220,7 +216,7 @@ impl T {
         self.flow.handle(&mut self.env, e, self.now);
     }
     fn key(&mut self, i: Input) {
-        self.ev(Event::Key(i));
+        self.ev(Event::Key(i, 0));
     }
     fn wait(&mut self, d: Duration) {
         self.now += d;
@@ -513,7 +509,6 @@ fn another_key_in_the_first_second_cancels_quietly() {
     t.wait(TAP);
     t.key(Input::OtherKey);
     assert!(t.env.has(&Call::MicDiscard));
-    assert!(t.env.has(&Call::Tap(false)));
     t.wait(GRACE);
     t.key(Input::TriggerUp);
     assert!(!t.env.calls.iter().any(|c| matches!(c, Call::Send(..))));
@@ -720,4 +715,81 @@ fn type_and_copy_types_then_leaves_the_text_on_the_clipboard() {
     assert_eq!(t.env.pasted(), vec!["hello"]);
     t.ev(Event::RestoreDue(1));
     assert_eq!(t.env.clip, "hello");
+}
+
+fn tapping() -> T {
+    let mut t = T::new(true);
+    let mut s = status(true);
+    s.dictation.mode = crate::ptt::Mode::Tap;
+    t.ev(Event::Status(s));
+    t
+}
+
+fn tap(t: &mut T) {
+    t.key(Input::TriggerDown);
+    t.now += Duration::from_millis(100);
+    t.key(Input::TriggerUp);
+}
+
+#[test]
+fn tap_mode_records_between_two_taps_and_types_the_text() {
+    let mut t = tapping();
+    tap(&mut t);
+    assert_eq!(t.flow.phase(), Phase::Listening);
+    assert_eq!(t.env.sounds(), vec![Sound::Start]);
+    t.wait(Duration::from_secs(90));
+    assert!(t.flow.key_active(), "the session watch keeps running");
+    tap(&mut t);
+    assert!(t.env.has(&Call::Send(1, 44 + 32_000)));
+    t.answer(1, "a long one");
+    assert_eq!(t.env.pasted(), vec!["a long one"]);
+}
+
+#[test]
+fn a_tap_refused_by_a_password_field_does_not_leave_a_recording_on() {
+    let mut t = tapping();
+    t.env.secure = true;
+    tap(&mut t);
+    assert_eq!(t.env.sounds(), vec![Sound::Fail]);
+    assert!(!t.flow.key_active());
+    t.env.secure = false;
+    tap(&mut t);
+    assert_eq!(t.flow.phase(), Phase::Listening, "one tap starts the next");
+}
+
+#[test]
+fn a_microphone_lost_in_tap_mode_ends_the_recording() {
+    let mut t = tapping();
+    tap(&mut t);
+    t.ev(Event::MicFailed(MicError::Lost));
+    assert!(!t.flow.key_active());
+    assert_eq!(t.env.sounds(), vec![Sound::Start, Sound::Fail]);
+    tap(&mut t);
+    assert_eq!(t.flow.phase(), Phase::Listening);
+}
+
+#[test]
+fn a_mode_changed_during_a_recording_applies_after_it() {
+    let mut t = tapping();
+    tap(&mut t);
+    t.ev(Event::Status(status(true)));
+    tap(&mut t);
+    assert!(
+        t.env.has(&Call::Send(1, 44 + 32_000)),
+        "the tap still ends it"
+    );
+    t.env.calls.clear();
+    t.key(Input::TriggerDown);
+    assert!(t.env.has(&Call::MicOpen), "holding now");
+}
+
+#[test]
+fn turning_dictation_off_during_a_tap_recording_drops_it() {
+    let mut t = tapping();
+    tap(&mut t);
+    let mut s = status(true);
+    s.dictation.on = false;
+    t.ev(Event::Status(s));
+    assert!(t.env.has(&Call::MicDiscard));
+    assert!(!t.flow.key_active());
 }
