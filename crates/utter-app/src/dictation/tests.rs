@@ -36,6 +36,7 @@ struct Fake {
     /// The microphone opens but is not ready until the test says so.
     slow_mic: bool,
     live: bool,
+    live_after: Option<u64>,
 }
 
 impl Default for Fake {
@@ -54,6 +55,7 @@ impl Default for Fake {
             count: Cell::new(1),
             slow_mic: false,
             live: false,
+            live_after: None,
         }
     }
 }
@@ -146,7 +148,8 @@ impl Env for Fake {
     fn warm(&mut self) {
         self.calls.push(Call::Warm);
     }
-    fn live_begin(&mut self) {
+    fn live_begin(&mut self, after: u64) {
+        self.live_after = Some(after);
         assert!(self.live, "the microphone feeds it");
         self.calls.push(Call::LiveBegin);
     }
@@ -955,4 +958,44 @@ fn debug_never_shows_the_words() {
     assert!(!format!("{:?}", t.flow).contains("secret"));
     let e = Event::LiveText(LiveText("my secret".into()));
     assert!(!format!("{e:?}").contains("secret"));
+}
+
+#[test]
+fn live_words_that_stop_leave_the_bars_and_the_recording() {
+    let mut t = live(DictationLive::Preview);
+    t.key(Input::TriggerDown);
+    t.wait(TAP);
+    words(&mut t, "hello");
+    words(&mut t, "");
+    assert_eq!(t.flow.live_words(), None);
+    assert_eq!(t.flow.phase(), Phase::Listening);
+    t.key(Input::TriggerUp);
+    assert!(t.env.has(&Call::Send(1, 44 + 32_000)));
+}
+
+#[test]
+fn live_words_wait_for_the_dictations_the_daemon_still_has() {
+    let mut t = live(DictationLive::Preview);
+    t.dictate();
+    assert_eq!(t.env.live_after, Some(0), "nothing before it");
+    t.env.queue_full = true;
+    t.dictate();
+    assert_eq!(t.env.live_after, Some(1));
+    t.dictate();
+    assert_eq!(
+        t.env.live_after,
+        Some(1),
+        "the refused one is never answered"
+    );
+}
+
+#[test]
+fn a_dropped_recording_leaves_no_words_behind() {
+    let mut t = live(DictationLive::Preview);
+    t.key(Input::TriggerDown);
+    t.wait(TAP);
+    words(&mut t, "my secret");
+    t.key(Input::SessionLost);
+    assert!(t.env.has(&Call::MicDiscard));
+    assert!(t.flow.words.is_empty() && t.flow.words.capacity() == 0);
 }

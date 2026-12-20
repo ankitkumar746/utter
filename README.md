@@ -94,7 +94,7 @@ Hold **Right Option** and speak; let go and utter types the text.
 - Want to see your words while you speak? Turn on **Live words** in the menu (off by default).
 - A quick tap while in hold mode, or the key used in a shortcut (⌥←), does nothing.
 - Sounds say when it is listening, when it stops, and when something went wrong.
-- Password fields are never recorded: utter does not start in one, and stops if one takes
+- utter does not start recording in a password field. In tap mode it also stops if one takes
   focus.
 - To type, utter pastes the text and puts your clipboard back half a second later.
   `utter config set dictation_output clipboard` only copies it instead.

@@ -68,12 +68,14 @@ impl LiveWords {
     /// The recording is over and everything was fed. `paste`: use the live words as the
     /// text, unless they fell behind; else they stop here.
     pub fn end(self, paste: bool) -> LiveResult {
-        let paste = paste && !self.behind.load(Ordering::SeqCst);
+        let behind = self.behind.load(Ordering::SeqCst);
+        let paste = paste && !behind;
         if paste {
             let _ = self.finish.send(());
         }
         LiveResult {
             paste,
+            behind,
             ended: self.ended,
         }
     }
@@ -83,6 +85,7 @@ impl LiveWords {
 #[derive(Debug)]
 pub struct LiveResult {
     paste: bool,
+    behind: bool,
     ended: oneshot::Receiver<LiveEnded>,
 }
 
@@ -274,21 +277,22 @@ fn not_ready(app: &App) -> bool {
 }
 
 /// Runs the live words of one recording, in the dictation's place in the line.
+/// Stops when the recording is dropped, also while it waits.
 async fn live(app: &App, start: LiveStart) {
     let LiveStart {
         pieces,
         texts,
         finish,
-        ended,
+        mut ended,
     } = start;
     if stopping(app) || not_ready(app) {
         return;
     }
-    let turn = app
-        .supervisor
-        .dictation_turn(Duration::ZERO, DICTATION_WAIT)
-        .await;
-    let result = match turn {
+    let turn = tokio::select! {
+        turn = app.supervisor.dictation_turn(Duration::ZERO, DICTATION_WAIT) => turn,
+        () = ended.closed() => return,
+    };
+    let mut result = match turn {
         Ok(permit) => {
             let job = LiveJob {
                 id: new_id(),
@@ -297,7 +301,10 @@ async fn live(app: &App, start: LiveStart) {
                 finish,
                 texts,
             };
-            app.supervisor.live(job, permit).await
+            tokio::select! {
+                result = app.supervisor.live(job, permit) => result,
+                () = ended.closed() => return,
+            }
         }
         Err(e) => LiveEnded {
             permit: None,
@@ -309,10 +316,15 @@ async fn live(app: &App, start: LiveStart) {
     {
         let reason = match e {
             LiveError::NoStreaming => "no_streaming",
+            LiveError::Resting => "resting",
             LiveError::Job(e) => reason_name(error_of(*e)),
         };
         app.logger
             .log(LogLevel::Warn, LogEvent::LiveFailed { reason });
+    }
+    if result.result.is_err() {
+        // The recording may go on for minutes: other apps need not wait for nothing.
+        result.permit = None;
     }
     // Nobody waits any more (the recording was dropped): the slot is freed here.
     let _ = ended.send(result);
@@ -375,18 +387,36 @@ async fn dictate(
     let estimate = job.estimate.unwrap_or_default();
     let mut waited = Duration::ZERO;
     // The live words hand their slot on, so no app gets in between.
-    let (mut slot, mut done) = (None, None);
-    if let Some(live) = live
-        && let Ok(ended) = live.ended.await
-    {
-        slot = ended.permit;
-        done = live.paste.then(|| usable(ended.result)).flatten();
+    let (mut slot, mut outcome) = (None, None);
+    if let Some(mut live) = live {
+        if live.behind {
+            app.logger
+                .log(LogLevel::Warn, LogEvent::LiveFailed { reason: "behind" });
+        }
+        let early = live.ended.try_recv();
+        // It ended while the user still spoke: that says nothing about this full pass.
+        let was_early = early.is_ok();
+        let ended = match early {
+            Err(oneshot::error::TryRecvError::Empty) => live.ended.await.ok(),
+            early => early.ok(),
+        };
+        if let Some(ended) = ended {
+            slot = ended.permit;
+            outcome = match ended.result {
+                // `utter cancel` after the key was let go: this dictation is cancelled.
+                Err(LiveError::Job(e @ JobError::Failed(FailCause::Stopped))) if !was_early => {
+                    Some(Err(e))
+                }
+                result if live.paste => usable(result).map(Ok),
+                _ => None,
+            };
+        }
     }
-    let was_live = done.is_some();
-    let result = match done {
-        Some(done) => {
+    let was_live = matches!(outcome, Some(Ok(_)));
+    let result = match outcome {
+        Some(outcome) => {
             drop(slot);
-            Ok(done)
+            outcome
         }
         None => {
             let turn = match slot {

@@ -1858,6 +1858,47 @@ async fn utter_cancel_ends_a_live_job() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_crashes_rest_live_words_but_never_stop_the_full_pass() {
+    let s = start_live();
+    // One ordinary crash, so that two counted live ones would make a crash loop (3).
+    s.transcribe(command(1, 0)).await.expect_err("crash");
+    let mut errors = Vec::new();
+    for _ in 0..5 {
+        let live = Live::begin(&s).await;
+        let _ = live.pieces.send(live_command(1)).await;
+        let ended = live.ended.await.expect("join");
+        errors.push(ended.result.expect_err("no live words"));
+        s.run_with(plain(), ended.permit.expect("slot"))
+            .await
+            .expect("full pass");
+    }
+    let crashed = LiveError::Job(JobError::Failed(FailCause::Crashed));
+    let resting = LiveError::Resting;
+    assert_eq!(errors, [crashed, crashed, resting, resting, resting]);
+    assert!(matches!(s.snapshot().state, State::Ready));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_slow_to_take_the_last_pieces_has_one_limit_for_all_of_them() {
+    let s = start_live();
+    let live = Live::begin(&s).await;
+    // Each piece fills the pipe, and takes less than the limit for one step.
+    let mut slow = vec![0i16; 40_000];
+    slow[..3].copy_from_slice(&[MAGIC, 3, 30]);
+    for _ in 0..12 {
+        live.feed(&slow).await;
+    }
+    let started = std::time::Instant::now();
+    let ended = live.finish().await;
+    assert_eq!(
+        ended.result.expect_err("too slow"),
+        LiveError::Job(JobError::Timeout)
+    );
+    let took = started.elapsed();
+    assert!(took < Duration::from_millis(2_500), "{took:?}");
+}
+
 #[test]
 fn live_text_debug_shows_only_its_length() {
     let shown = format!("{:?}", LiveText("my secret".into()));

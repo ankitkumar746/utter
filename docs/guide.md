@@ -131,7 +131,10 @@ preview`, to see your words in the capsule while you speak:
   `paste` on, until you tick "Don't show this again".
 - The first words come after about two seconds, later if the model is still loading.
 - With `paste`, if the live words fail or fall behind, utter types the accurate text.
-- `preview` needs the capsule (`dictation_indicator`).
+- If they stop early, the capsule goes back to bars and the recording carries on. After two
+  crashes in a row they rest for 10 minutes; dictation itself is not affected.
+- `preview` needs the capsule (`dictation_indicator`). Live words need a model that can
+  transcribe live; utter's own models can.
 - Other apps that use utter wait until your dictation is over, as the engine is busy for
   all of it. It also uses more battery than `off`.
 - The words are only shown: they are not logged, and only the text that is typed is kept in
@@ -158,7 +161,7 @@ display with the mouse pointer) shows what is happening: grey moving bars while 
 model loads, bars that follow your voice while listening, pulsing dots while
 transcribing. When something goes wrong, it says what for 2 seconds
 (`indicator_message_seconds`) with a red logo. It never takes the keyboard or clicks,
-does not move while shown, and is gone (nothing running) between dictations. With Reduce
+does not move while shown (it grows for live words), and is gone (nothing running) between dictations. With Reduce
 motion on (System Settings → Accessibility → Display) it stands still and says
 `loading…` in words. utter asks macOS to leave it out of screenshots, recordings and
 screen sharing unless `indicator_in_screen_capture` is on; some recording apps capture
@@ -378,6 +381,8 @@ is the same.
   token (`utter clients`), which you can revoke.
 - The microphone is open only while you hold the trigger key or, in tap mode, between your
   two taps (the orange dot shows it).
+- Any program running as you can ask utter whether it is busy, without a token. With live
+  words on, that is true from when you start speaking; it never shows what you say.
 - utter never sees which keys you type. macOS tells it about modifier keys only; to tell a
   shortcut from a dictation, utter reads macOS's counts of key presses and clicks, numbers
   that say nothing about which keys or where. Modifier keys sent by other programs are ignored.

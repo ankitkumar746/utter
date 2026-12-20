@@ -1863,6 +1863,94 @@ async fn a_dictation_survives_its_live_words_failing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn utter_cancel_after_the_key_is_let_go_cancels_the_dictation() {
+    use utter_daemon::dictation::{DictationError, DictationMsg, live_words};
+    let h = new_home(STREAMING, true);
+    place(&h.home, "streaming.gguf");
+    let (d, link) = launch_with_app(options(&h.home)).await;
+    app_ready(&link).await;
+    // `before`: cancelled while still speaking, so the recording is transcribed after.
+    for before in [false, true] {
+        let (mut feed, words, start) = live_words();
+        link.live.send(start).await.expect("sent");
+        feed.send(vec![0; 1600]);
+        let mut texts = words.texts.clone();
+        texts.changed().await.expect("running");
+        let mut busy = vec![0i16; 1600];
+        busy[..3].copy_from_slice(&[0x7FAE, 3, 100]);
+        feed.send(busy);
+        if before {
+            d.handle.stop_job();
+            wait_until("feed closed", || !feed.send(vec![0; 1600])).await;
+        }
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let msg = DictationMsg::Transcribe {
+            audio: Arc::from(wav(&[0; 16_000])),
+            live: Some(words.end(true)),
+            reply,
+        };
+        link.dictation.send(msg).await.expect("sent");
+        if !before {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            d.handle.stop_job();
+        }
+        let answer = answer.await.expect("answered");
+        if before {
+            assert_eq!(answer.expect("text").text, "fake transcript of 1000 ms");
+        } else {
+            let stopped = DictationError::Failed(utter_daemon::supervisor::FailCause::Stopped);
+            assert_eq!(answer.expect_err("cancelled"), stopped);
+        }
+    }
+    d.handle.shutdown();
+    d.task.await.expect("join").expect("clean exit");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_words_that_cannot_run_do_not_keep_other_apps_waiting() {
+    let h = new_home(GOOD, true);
+    let (d, link) = launch_with_app(options(&h.home)).await;
+    app_ready(&link).await;
+    let (mut feed, words, start) = utter_daemon::dictation::live_words();
+    link.live.send(start).await.expect("sent");
+    wait_until("feed closed", || !feed.send(vec![0; 1600])).await;
+    // Still recording, and an app's request does not wait for the end of it.
+    let (status, body) = tokio::time::timeout(
+        Duration::from_secs(5),
+        transcribe(&h.home, &h.token, &wav(&[0; 16_000])),
+    )
+    .await
+    .expect("not held up");
+    assert_eq!(status, 200, "{body}");
+    drop(words);
+    d.handle.shutdown();
+    d.task.await.expect("join").expect("clean exit");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_does_not_wait_for_a_recording_that_a_reload_waits_for() {
+    let h = new_home(STREAMING, true);
+    place(&h.home, "streaming.gguf");
+    let (d, link) = launch_with_app(options(&h.home)).await;
+    app_ready(&link).await;
+    let (mut feed, words, start) = utter_daemon::dictation::live_words();
+    link.live.send(start).await.expect("sent");
+    feed.send(vec![0; 1600]);
+    let mut texts = words.texts.clone();
+    texts.changed().await.expect("running");
+    d.handle.reload();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let started = Instant::now();
+    d.handle.shutdown();
+    tokio::time::timeout(Duration::from_secs(5), d.task)
+        .await
+        .expect("stops while recording")
+        .expect("join")
+        .expect("clean exit");
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quitting_while_live_words_run_is_fast() {
     let h = new_home(STREAMING, true);
     place(&h.home, "streaming.gguf");

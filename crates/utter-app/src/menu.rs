@@ -118,7 +118,9 @@ pub fn view(status: &AppStatus, dictation: &Dictation) -> MenuView {
     // Live words keep the engine busy while recording too.
     let ours = match dictation.phase {
         Some(Phase::Transcribing) => true,
-        Some(Phase::Loading | Phase::Listening) => status.dictation.live != DictationLive::Off,
+        Some(Phase::Loading | Phase::Listening) => {
+            crate::live::wanted(&status.dictation) != DictationLive::Off
+        }
         _ => false,
     };
     let (text, icon) = match status.phase {
@@ -940,6 +942,12 @@ mod tests {
                 ..Dictation::default()
             };
             assert_eq!(view(&busy, &listening).status, status, "{live:?}");
+            if live == DictationLive::Preview {
+                // No capsule, so no preview is made: the job is another app's.
+                busy.dictation.indicator = false;
+                let status = view(&busy, &listening).status;
+                assert_eq!(status, "utter: busy with another app");
+            }
             let idle = view(&busy, &Dictation::default());
             assert_eq!(idle.status, "utter: busy with another app");
         }

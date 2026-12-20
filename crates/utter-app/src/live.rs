@@ -5,6 +5,9 @@ use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
+use utter_core::config::DictationLive;
+use utter_daemon::app_status::DictationSettings;
+
 /// Samples in one piece: 100 ms at 16 kHz.
 const PIECE: usize = 1600;
 
@@ -70,8 +73,23 @@ impl<F: FnMut(Vec<i16>) -> bool> Pieces<F> {
     }
 }
 
+/// Live words for a recording made with these settings: off when they would only be shown
+/// and there is no capsule.
+pub fn wanted(s: &DictationSettings) -> DictationLive {
+    if s.live == DictationLive::Paste || s.indicator {
+        s.live
+    } else {
+        DictationLive::Off
+    }
+}
+
+/// What the capsule gets of the text so far: its end, as one clean line.
+pub fn shown(text: &str) -> String {
+    tail(&one_line(text)).to_owned()
+}
+
 /// The text so far as one clean line.
-pub fn one_line(text: &str) -> String {
+fn one_line(text: &str) -> String {
     utter_core::text::clean_text(text)
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -79,7 +97,7 @@ pub fn one_line(text: &str) -> String {
 }
 
 /// The end of `line`, for the capsule (which cuts what still does not fit, with "…").
-pub fn tail(line: &str) -> &str {
+fn tail(line: &str) -> &str {
     let skip = line.chars().count().saturating_sub(TAIL);
     line.char_indices()
         .nth(skip)
@@ -155,6 +173,7 @@ mod tests {
         let long = format!("{}é end", "word ".repeat(100));
         assert_eq!(tail(&long).chars().count(), TAIL);
         assert!(tail(&long).ends_with("é end"));
+        assert_eq!(shown(" a\n\u{202e}b "), "a b", "nothing invisible");
     }
 
     #[test]

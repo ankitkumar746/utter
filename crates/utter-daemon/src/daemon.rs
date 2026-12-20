@@ -482,15 +482,18 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
     let mut tick = tokio::time::interval(opts.poll);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        let forced;
         tokio::select! {
             Some(()) = control.shutdown.recv() => break,
-            Some(()) = control.reload.recv() => {
-                watcher = daemon.reload(watcher, true).await;
-            }
-            _ = tick.tick() => {
-                watcher = daemon.reload(watcher, false).await;
-            }
+            Some(()) = control.reload.recv() => forced = true,
+            _ = tick.tick() => forced = false,
         }
+        // A model change waits for the running job, which with live words is a whole
+        // recording: stopping does not wait for that.
+        watcher = tokio::select! {
+            Some(()) = control.shutdown.recv() => break,
+            watcher = daemon.reload(watcher, forced) => watcher,
+        };
     }
 
     // Shutdown: no new connections, then the running job gets its grace.

@@ -107,6 +107,13 @@ pub struct SupervisorConfig {
 
 /// The usual [`SupervisorConfig::live_step_limit`].
 pub const LIVE_STEP_LIMIT: Duration = Duration::from_secs(10);
+/// After this many live jobs in a row that ended the worker, live jobs rest for
+/// [`LIVE_REST`].
+const LIVE_STRIKES: u32 = 2;
+const LIVE_REST: Duration = Duration::from_secs(600);
+/// How long one piece of live audio lasts: at the end of a recording the worker must get
+/// through what is still queued at least this fast.
+const LIVE_PIECE: Duration = Duration::from_millis(100);
 
 /// One live (streaming) transcription, fed while the person speaks.
 #[derive(Debug)]
@@ -140,6 +147,9 @@ pub enum LiveError {
     /// The model cannot transcribe live.
     #[error("the model cannot transcribe live")]
     NoStreaming,
+    /// Live jobs crashed the worker lately, so none runs for a while.
+    #[error("live words are paused after crashes")]
+    Resting,
     /// As for any job.
     #[error(transparent)]
     Job(#[from] JobError),
@@ -442,6 +452,8 @@ impl Supervisor {
             error,
             crashes: VecDeque::new(),
             looped_once: false,
+            live_strikes: 0,
+            live_rest_until: None,
             cooldown_until: None,
             busy: false,
             busy_until: None,
@@ -797,6 +809,10 @@ struct Owner {
     error: Option<ErrorReason>,
     crashes: VecDeque<Instant>,
     looped_once: bool,
+    /// Live jobs in a row that ended the worker. They never count as crashes: live words
+    /// must not be able to stop dictation itself.
+    live_strikes: u32,
+    live_rest_until: Option<Instant>,
     cooldown_until: Option<Instant>,
     busy: bool,
     busy_until: Option<std::time::Instant>,
@@ -851,6 +867,8 @@ struct LivePipe<'a> {
     frames: &'a mut mpsc::Receiver<Result<FromWorker, ()>>,
     urgent: &'a mut mpsc::UnboundedReceiver<Urgent>,
     step: Duration,
+    /// Set once the recording is over: the worker's last word must come by then.
+    limit: Option<Instant>,
     id: &'a TranscriptionId,
     texts: &'a watch::Sender<LiveText>,
     answer: LiveAnswer,
@@ -887,9 +905,20 @@ impl LivePipe<'_> {
                 },
             }
         };
+        let queued = u32::try_from(pieces.len()).unwrap_or(u32::MAX);
+        let to_feed = if finished {
+            LIVE_PIECE.saturating_mul(queued)
+        } else {
+            Duration::ZERO
+        };
+        let limit = deadline_after(self.step.saturating_add(to_feed));
+        self.limit = Some(limit);
         let last = if finished {
             while let Ok(samples) = pieces.try_recv() {
                 self.write_audio(&samples).await?;
+                if let Some(ended) = self.ended.take() {
+                    return Ok(ended);
+                }
             }
             self.answer = LiveAnswer::Done;
             ToWorker::LiveFinish {
@@ -903,13 +932,12 @@ impl LivePipe<'_> {
         };
         let asked = Instant::now();
         self.write(&last, &[]).await?;
-        let deadline = deadline_after(self.step);
         let ended = match self.ended.take() {
             Some(ended) => ended,
             None => tokio::select! {
                 biased;
                 ended = self.reply() => ended?,
-                () = sleep_until(deadline) => return Err(Failed::Timeout),
+                () = sleep_until(limit) => return Err(Failed::Timeout),
             },
         };
         Ok(match ended {
@@ -935,6 +963,7 @@ impl LivePipe<'_> {
     async fn write(&mut self, frame: &ToWorker, payload: &[u8]) -> Result<(), Failed> {
         let header = encode_header(frame).map_err(|_| Failed::BadOptions)?;
         let deadline = deadline_after(self.step);
+        let deadline = self.limit.map_or(deadline, |limit| limit.min(deadline));
         let LivePipe {
             pid,
             stdin,
@@ -953,10 +982,18 @@ impl LivePipe<'_> {
         };
         tokio::pin!(write);
         loop {
+            let over = ended.is_some();
+            let reply = async {
+                if over {
+                    Err(Failed::Urgent(urgent_stop(urgent, *pid).await))
+                } else {
+                    live_reply(frames, urgent, *pid, id, texts, *answer).await
+                }
+            };
             tokio::select! {
                 biased;
                 r = &mut write => return r.map_err(|_| Failed::Crashed),
-                r = live_reply(frames, urgent, *pid, id, texts, *answer), if ended.is_none() => {
+                r = reply => {
                     *ended = Some(r?);
                 }
                 () = sleep_until(deadline) => return Err(Failed::Timeout),
@@ -975,6 +1012,17 @@ impl LivePipe<'_> {
             self.answer,
         )
         .await
+    }
+}
+
+/// The next urgent message meant for worker `pid`.
+async fn urgent_stop(urgent: &mut mpsc::UnboundedReceiver<Urgent>, pid: Option<u32>) -> Urgent {
+    loop {
+        match urgent.recv().await {
+            Some(Urgent::EndWorker(p)) if Some(p) != pid => {}
+            Some(u) => return u,
+            None => std::future::pending().await,
+        }
     }
 }
 
@@ -1219,6 +1267,7 @@ impl Owner {
                     if a.model_id == b.model_id && a.model_path == b.model_path);
                 self.model = model;
                 self.info = None;
+                (self.live_strikes, self.live_rest_until) = (0, None);
                 match self.model {
                     None => self.enter_error(ErrorReason::NoModel),
                     Some(_) => {
@@ -1349,12 +1398,21 @@ impl Owner {
                 self.kill_worker(ExitCause::Cancelled).await;
                 return None;
             }
-            Outcome::Failed(failed) => Err(self.settle(failed).await),
+            Outcome::Failed(failed) => Err(self.settle(failed, false).await),
         })
     }
 
+    fn note_crash(&mut self, live: bool) {
+        if live {
+            self.wipe_cache();
+        } else {
+            self.count_crash();
+        }
+    }
+
     /// Ends the worker where a job's failure calls for it; the error for the caller.
-    async fn settle(&mut self, failed: Failed) -> JobError {
+    /// `live`: a crash is then not counted towards a crash loop.
+    async fn settle(&mut self, failed: Failed, live: bool) -> JobError {
         match failed {
             Failed::Engine(ErrorCode::BadAudio) => JobError::BadAudio,
             Failed::Engine(_) => JobError::Failed(FailCause::Engine),
@@ -1368,13 +1426,13 @@ impl Owner {
                 if status.is_some_and(killed_from_outside) {
                     JobError::Failed(FailCause::Killed)
                 } else {
-                    self.count_crash();
+                    self.note_crash(live);
                     JobError::Failed(FailCause::Crashed)
                 }
             }
             Failed::Protocol => {
                 self.kill_worker(ExitCause::Protocol).await;
-                self.count_crash();
+                self.note_crash(live);
                 JobError::Failed(FailCause::Protocol)
             }
             Failed::Urgent(urgent) => {
@@ -1419,6 +1477,10 @@ impl Owner {
         if !self.info.as_ref().is_some_and(|i| i.supports_streaming) {
             return Err(LiveError::NoStreaming);
         }
+        // After the load, which the full pass needs anyway.
+        if self.live_rest_until.is_some_and(|t| Instant::now() < t) {
+            return Err(LiveError::Resting);
+        }
         let Some(model) = self.worker.as_ref().and_then(|w| w.loaded.clone()) else {
             return Err(JobError::Failed(FailCause::LoadCrashed).into());
         };
@@ -1428,6 +1490,7 @@ impl Owner {
                 compute_ms,
             } => {
                 self.looped_once = false;
+                self.live_strikes = 0;
                 Ok(Some(JobResult {
                     transcript,
                     model,
@@ -1436,8 +1499,25 @@ impl Owner {
                 }))
             }
             // The worker said so itself: it and its model are kept.
-            Outcome::Cancelled => Ok(None),
-            Outcome::Failed(failed) => Err(self.settle(failed).await.into()),
+            Outcome::Cancelled => {
+                self.live_strikes = 0;
+                Ok(None)
+            }
+            Outcome::Failed(failed) => {
+                let error = self.settle(failed, true).await;
+                if matches!(
+                    error,
+                    JobError::Timeout | JobError::Failed(FailCause::Crashed | FailCause::Protocol)
+                ) {
+                    self.live_strikes += 1;
+                    if self.live_strikes >= LIVE_STRIKES {
+                        // After the rest, one more failure is enough for the next.
+                        self.live_strikes = LIVE_STRIKES - 1;
+                        self.live_rest_until = Some(deadline_after(LIVE_REST));
+                    }
+                }
+                Err(error.into())
+            }
         }
     }
 
@@ -1457,6 +1537,7 @@ impl Owner {
             frames: &mut w.frames,
             urgent: &mut self.urgent,
             step: self.live_step_limit,
+            limit: None,
             id: &job.id,
             texts: &job.texts,
             answer: LiveAnswer::None,
