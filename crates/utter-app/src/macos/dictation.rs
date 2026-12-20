@@ -214,7 +214,7 @@ pub fn menu_state() -> MenuDictation {
             latched: r.flow.latched(),
             recent_failure: r.flow.recent_failure(Instant::now()),
             unsent: r.flow.unsent().is_some(),
-            keys: true,
+            keys: objc2_core_graphics::CGPreflightListenEventAccess(),
             microphone: r
                 .granted
                 .as_ref()

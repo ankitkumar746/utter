@@ -150,8 +150,10 @@ pub fn view(status: &AppStatus, dictation: &Dictation) -> MenuView {
 /// The dictation line, and the icon it calls for (else the daemon's).
 fn dictation_line(d: &Dictation, s: &DictationSettings) -> (&'static str, Option<Icon>) {
     match d.phase {
-        None => ("Dictation: needs Input Monitoring", Some(Icon::Attention)),
         Some(Phase::Off) => ("Dictation: off", None),
+        // Without the permission macOS still accepts the key listener, and sends it nothing.
+        Some(_) if !d.keys => ("Dictation: needs Input Monitoring", Some(Icon::Attention)),
+        None => ("Dictation: needs Input Monitoring", Some(Icon::Attention)),
         Some(Phase::Idle) => (how_to(s.key, s.mode), None),
         Some(Phase::Loading) => ("Loading the model…", Some(Icon::Listening)),
         Some(Phase::Listening) if d.latched => (
@@ -207,7 +209,7 @@ fn fix(d: &Dictation) -> Option<(&'static str, Pane)> {
     if d.phase == Some(Phase::Off) {
         return None;
     }
-    if d.phase.is_none() && !d.keys {
+    if !d.keys {
         // macOS hands these two to a running app only after it restarts.
         Some((
             "Allow Input Monitoring, then restart utter…",
@@ -711,6 +713,33 @@ mod tests {
         );
         assert_eq!(v.dictation, "Dictation: off");
         assert_eq!((v.icon, v.fix), (Icon::Idle, None), "no nagging");
+    }
+
+    #[test]
+    fn a_key_listener_that_hears_nothing_is_not_called_working() {
+        // macOS accepts the listener without Input Monitoring and then sends it nothing.
+        for phase in [Phase::Idle, Phase::Failed(Failure::SecureInput)] {
+            let v = view(
+                &ready(),
+                &Dictation {
+                    phase: Some(phase),
+                    keys: false,
+                    ..Dictation::default()
+                },
+            );
+            assert_eq!(v.dictation, "Dictation: needs Input Monitoring");
+            assert_eq!(v.icon, Icon::Attention);
+            assert_eq!(v.fix.map(|f| f.1), Some(Pane::InputMonitoring));
+        }
+        let v = view(
+            &ready(),
+            &Dictation {
+                phase: Some(Phase::Off),
+                keys: false,
+                ..Dictation::default()
+            },
+        );
+        assert_eq!((v.icon, v.fix), (Icon::Idle, None));
     }
 
     #[test]
