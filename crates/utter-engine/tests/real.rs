@@ -364,3 +364,53 @@ fn live_transcription_streams_a_public_clip_in_100_ms_pieces() {
     assert_eq!(t.speech_ms, None, "silence is not trimmed while streaming");
     assert_eq!(t.lang, "en");
 }
+
+/// Five minutes (the longest dictation) of the public clips, one after another.
+fn five_minutes() -> Vec<i16> {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/golden/public");
+    let mut clips: Vec<PathBuf> = std::fs::read_dir(dir)
+        .expect("golden clips")
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "wav"))
+        .collect();
+    clips.sort();
+    let mut all = Vec::new();
+    for path in clips.iter().cycle() {
+        let wav = std::fs::read(path).expect("clip");
+        let range = utter_core::wav::parse_wav_range(&wav).expect("wav").pcm;
+        all.extend(
+            wav[range]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| i16::from_le_bytes(*b)),
+        );
+        if all.len() >= 4_800_000 {
+            break;
+        }
+    }
+    all.truncate(4_800_000);
+    all
+}
+
+#[test]
+#[ignore = "needs the installed model; run with `just test-model`"]
+fn live_transcription_keeps_up_for_five_minutes() {
+    let samples = five_minutes();
+    let mut engine = TranscribeCpp::new();
+    load(&mut engine, &spec(None));
+    let mut io = Replay {
+        pieces: samples
+            .chunks(1600)
+            .map(<[i16]>::to_vec)
+            .collect::<Vec<_>>()
+            .into_iter(),
+        texts: Vec::new(),
+    };
+    let start = std::time::Instant::now();
+    let end = engine.live(&JobOptions::default(), &mut io).expect("live");
+    let took = start.elapsed();
+    assert!(matches!(end, utter_engine::LiveEnd::Finished(ref t) if t.raw.len() > 1000));
+    eprintln!("live: 300 s of speech in {:.1} s", took.as_secs_f32());
+    assert!(took.as_secs() < 200, "fell behind: {took:?}");
+}
