@@ -103,6 +103,17 @@ pub struct MenuView {
 
 /// The menu for a daemon state and the dictation flow.
 pub fn view(status: &AppStatus, dictation: &Dictation) -> MenuView {
+    // Without its key listener dictation never starts, so it cannot say it is switched off.
+    let switched_off;
+    let dictation = if dictation.phase.is_none() && !status.dictation.on {
+        switched_off = Dictation {
+            phase: Some(Phase::Off),
+            ..dictation.clone()
+        };
+        &switched_off
+    } else {
+        dictation
+    };
     let off = !status.sandbox_on;
     let (text, icon) = match status.phase {
         DaemonPhase::Starting => ("utter: starting…", Icon::Idle),
@@ -139,7 +150,7 @@ pub fn view(status: &AppStatus, dictation: &Dictation) -> MenuView {
 /// The dictation line, and the icon it calls for (else the daemon's).
 fn dictation_line(d: &Dictation, s: &DictationSettings) -> (&'static str, Option<Icon>) {
     match d.phase {
-        None => ("Dictation: needs Input Monitoring", None),
+        None => ("Dictation: needs Input Monitoring", Some(Icon::Attention)),
         Some(Phase::Off) => ("Dictation: off", None),
         Some(Phase::Idle) => (how_to(s.key, s.mode), None),
         Some(Phase::Loading) => ("Loading the model…", Some(Icon::Listening)),
@@ -249,6 +260,21 @@ pub fn setting_menus(status: &AppStatus) -> [SettingMenu; 3] {
     let key = |label, key: DictationKey| word(label, key.as_str(), status.dictation.key == key);
     let mode = |label, m: DictationMode| word(label, m.as_str(), status.dictation.mode == m);
     let fixed = unload_choices(0).len();
+    // A tap on fn also opens the emoji picker (or whatever macOS's Globe key setting
+    // says). Both together can still be set by command.
+    let tap = status.dictation.mode == DictationMode::Tap;
+    let fn_key = status.dictation.key == DictationKey::Fn;
+    let not_with = |clash: bool, why: &str, c: Choice| {
+        if clash {
+            Choice {
+                label: format!("{}: {why}", c.label),
+                enabled: false,
+                ..c
+            }
+        } else {
+            c
+        }
+    };
     [
         SettingMenu {
             title: "Trigger key",
@@ -256,7 +282,7 @@ pub fn setting_menus(status: &AppStatus) -> [SettingMenu; 3] {
             choices: vec![
                 key("Right ⌥ Option", DictationKey::RightOption),
                 key("Right ⌘ Command", DictationKey::RightCommand),
-                key("fn (Globe)", DictationKey::Fn),
+                not_with(tap, "hold only", key("fn (Globe)", DictationKey::Fn)),
                 key("Left ⌥ Option", DictationKey::LeftOption),
             ],
         },
@@ -265,7 +291,11 @@ pub fn setting_menus(status: &AppStatus) -> [SettingMenu; 3] {
             key: "dictation_mode",
             choices: vec![
                 mode("Hold while speaking", DictationMode::Hold),
-                mode("Tap to start, tap to stop", DictationMode::Tap),
+                not_with(
+                    fn_key,
+                    "not with fn",
+                    mode("Tap to start, tap to stop", DictationMode::Tap),
+                ),
             ],
         },
         SettingMenu {
@@ -668,6 +698,47 @@ mod tests {
             },
         );
         assert_eq!(v.dictation, "Dictation: needs Input Monitoring");
+        assert_eq!(v.icon, Icon::Attention, "seen without opening the menu");
+        let mut off = ready();
+        off.dictation.on = false;
+        let v = view(
+            &off,
+            &Dictation {
+                phase: None,
+                keys: false,
+                ..Dictation::default()
+            },
+        );
+        assert_eq!(v.dictation, "Dictation: off");
+        assert_eq!((v.icon, v.fix), (Icon::Idle, None), "no nagging");
+    }
+
+    #[test]
+    fn fn_and_tap_mode_are_not_offered_together() {
+        let labels = |key, mode| {
+            let mut s = ready();
+            s.dictation.key = key;
+            s.dictation.mode = mode;
+            let [keys, modes, _] = setting_menus(&s);
+            let (f, t) = (keys.choices[2].clone(), modes.choices[1].clone());
+            ((f.label, f.enabled), (t.label, t.enabled))
+        };
+        let tap = "Tap to start, tap to stop";
+        assert_eq!(
+            labels(DictationKey::RightOption, DictationMode::Hold),
+            (("fn (Globe)".into(), true), (tap.into(), true))
+        );
+        assert_eq!(
+            labels(DictationKey::RightOption, DictationMode::Tap),
+            (("fn (Globe): hold only".into(), false), (tap.into(), true))
+        );
+        assert_eq!(
+            labels(DictationKey::Fn, DictationMode::Hold),
+            (
+                ("fn (Globe)".into(), true),
+                ("Tap to start, tap to stop: not with fn".into(), false)
+            )
+        );
     }
 
     #[test]

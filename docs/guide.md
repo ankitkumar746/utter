@@ -93,7 +93,9 @@ Hold **Right Option** and speak; let go and utter types the text where your curs
   soon as the key goes down, so the orange dot flashes for such a shortcut; that audio is
   dropped.
 - With `fn`, macOS may also open the emoji picker or switch the keyboard language: set
-  System Settings > Keyboard > "Press 🌐 key to" to "Do Nothing".
+  System Settings > Keyboard > "Press 🌐 key to" to "Do Nothing". A tap on fn always opens
+  them otherwise, so the menu offers fn only for holding; with "Do Nothing" set you can
+  still choose both by command.
 - When you hold the key, utter records from the moment it goes down. A short sound (Tink)
   says it is listening; if the model is not loaded yet the sound waits for it, but nothing
   you say is lost. Pop when the recording ends; Basso when something went wrong, and the menu says what.
@@ -108,6 +110,8 @@ Tink, speak, and tap it again to have the text typed.
 - You can type, click and use shortcuts while it records, also with the trigger key.
 - If a password field takes focus, or the microphone is unplugged, the recording ends there.
   After a password field, use Copy last transcript for the text.
+- The screen stays awake while it records, so your Mac does not lock itself mid-sentence. If
+  you lock it yourself, the recording is dropped.
 - It stops by itself after 5 minutes and types what you said.
 
 **Typing the text**
@@ -291,7 +295,7 @@ own messages; it refuses while utter has its model loaded (two at once may not f
 
 Dictation in particular:
 
-- **The trigger key does nothing:** Input Monitoring is off, or was switched on after utter
+- **The trigger key does nothing** (utter's icon shows a warning): Input Monitoring is off, or was switched on after utter
   started. Switch utter on under System Settings > Privacy & Security > Input
   Monitoring, then `utter restart`.
 - **The text only lands on the clipboard:** the same for Accessibility (also under

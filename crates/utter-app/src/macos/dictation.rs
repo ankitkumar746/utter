@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 use utter_daemon::app_status::{AppStatus, DictationSettings};
 use utter_daemon::dictation::{DictationError, DictationMsg};
 
+use super::awake::Awake;
 use super::keytap::{self, TapError, TriggerKey};
 use super::mic::Mic;
 use super::pasteboard::General;
@@ -94,6 +95,8 @@ struct Running {
     watch: Option<std::thread::Thread>,
     /// The dictation settings last applied.
     settings: DictationSettings,
+    /// Keeps the screen awake while a tap's recording runs.
+    awake: Option<Awake>,
     /// The failure whose message timer is set.
     message_for: Option<Instant>,
 }
@@ -140,6 +143,11 @@ fn handle(event: Event) {
         r.flow.handle(&mut r.env, event, now);
         let active = r.flow.key_active();
         r.active.store(active, Ordering::SeqCst);
+        if !r.flow.latched() {
+            r.awake = None;
+        } else if r.awake.is_none() {
+            r.awake = Some(Awake::begin());
+        }
         if !active {
             r.key.set(r.settings.key);
         }
@@ -305,6 +313,7 @@ pub fn start(
         state_dir,
         granted: None,
         settings: first.dictation,
+        awake: None,
         message_for: None,
     };
     running.refresh_permissions();
