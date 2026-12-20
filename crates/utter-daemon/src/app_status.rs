@@ -64,6 +64,8 @@ pub struct DictationSettings {
     pub key: utter_core::config::DictationKey,
     /// Hold or tap.
     pub mode: utter_core::config::DictationMode,
+    /// Words while the user speaks.
+    pub live: utter_core::config::DictationLive,
     /// Sounds on.
     pub sounds: bool,
     /// Typed or clipboard.
@@ -82,6 +84,7 @@ impl Default for DictationSettings {
             on: true,
             key: utter_core::config::DictationKey::RightOption,
             mode: utter_core::config::DictationMode::Hold,
+            live: utter_core::config::DictationLive::Off,
             sounds: true,
             output: utter_core::config::Output::Type,
             indicator: true,

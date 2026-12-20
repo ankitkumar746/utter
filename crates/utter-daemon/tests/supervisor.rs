@@ -9,8 +9,8 @@ use utter_core::proto::{LoadSpec, samples_to_bytes};
 use utter_core::types::JobOptions;
 use utter_daemon::health::{ErrorReason, SandboxCheck, State};
 use utter_daemon::supervisor::{
-    Event, ExitCause, FailCause, Job, JobError, NotReadyWhy, Supervisor, SupervisorConfig,
-    WorkerSpawn,
+    Event, ExitCause, FailCause, Job, JobError, LiveEnded, LiveError, LiveJob, LiveText,
+    NotReadyWhy, Supervisor, SupervisorConfig, WorkerSpawn,
 };
 
 const MAGIC: i16 = 0x7FAE;
@@ -43,6 +43,7 @@ fn config(model: Option<LoadSpec>) -> (SupervisorConfig, UnboundedReceiver<Event
             changed: None,
             sandbox: None,
             presence: None,
+            live_step_limit: utter_daemon::supervisor::LIVE_STEP_LIMIT,
         },
         rx,
     )
@@ -1675,4 +1676,190 @@ async fn snapshot_unload_at_moves_when_extended() {
         after >= before + Duration::from_millis(250),
         "extended deadline is later"
     );
+}
+
+// ---- live jobs
+
+/// The caller's side of a live job.
+struct Live {
+    pieces: tokio::sync::mpsc::Sender<Vec<i16>>,
+    finish: Option<tokio::sync::oneshot::Sender<()>>,
+    texts: tokio::sync::watch::Receiver<LiveText>,
+    ended: tokio::task::JoinHandle<LiveEnded>,
+}
+
+impl Live {
+    async fn begin(s: &Arc<Supervisor>) -> Live {
+        let (pieces, pieces_rx) = tokio::sync::mpsc::channel(300);
+        let (finish, finish_rx) = tokio::sync::oneshot::channel();
+        let (texts_tx, texts) = tokio::sync::watch::channel(LiveText::default());
+        let permit = s
+            .dictation_turn(Duration::ZERO, Duration::from_secs(5))
+            .await
+            .expect("slot");
+        let job = LiveJob {
+            id: new_id(),
+            opts: JobOptions::default(),
+            pieces: pieces_rx,
+            finish: finish_rx,
+            texts: texts_tx,
+        };
+        let s = s.clone();
+        Live {
+            pieces,
+            finish: Some(finish),
+            texts,
+            ended: tokio::spawn(async move { s.live(job, permit).await }),
+        }
+    }
+    async fn feed(&self, samples: &[i16]) {
+        self.pieces.send(samples.to_vec()).await.expect("fed");
+    }
+    async fn text_is(&mut self, want: &str) {
+        tokio::time::timeout(Duration::from_secs(5), self.texts.wait_for(|t| t.0 == want))
+            .await
+            .unwrap_or_else(|_| panic!("no live text {want:?}"))
+            .expect("text");
+    }
+    async fn finish(mut self) -> LiveEnded {
+        self.finish.take().expect("once").send(()).expect("running");
+        self.ended.await.expect("join")
+    }
+    async fn cancel(mut self) -> LiveEnded {
+        drop(self.finish.take());
+        self.ended.await.expect("join")
+    }
+}
+
+fn live_command(cmd: i16) -> Vec<i16> {
+    let mut s = vec![0i16; 1600];
+    s[0] = MAGIC;
+    s[1] = cmd;
+    s
+}
+
+fn start_live() -> Arc<Supervisor> {
+    let (mut cfg, _rx) = config(Some(spec("streaming.gguf", "m-1")));
+    cfg.live_step_limit = Duration::from_millis(500);
+    Arc::new(Supervisor::new(cfg))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_job_shows_text_while_fed_and_finishes_with_everything() {
+    let s = start_live();
+    let mut live = Live::begin(&s).await;
+    live.feed(&[0; 1600]).await;
+    live.text_is("1600 samples").await;
+    live.feed(&[0; 1600]).await;
+    live.text_is("3200 samples").await;
+    assert!(s.snapshot().busy);
+    for _ in 0..50 {
+        live.feed(&[0; 1600]).await;
+    }
+    let ended = live.finish().await;
+    let done = ended.result.expect("ok").expect("finished");
+    assert_eq!(
+        done.transcript.raw, "83200 samples",
+        "all pieces sent before"
+    );
+    // The slot is handed on, so no app gets in before the full pass.
+    assert!(matches!(
+        s.transcribe(plain()).await,
+        Err(JobError::Busy { .. })
+    ));
+    let permit = ended.permit.expect("slot kept");
+    s.run_with(plain(), permit).await.expect("full pass");
+    s.transcribe(plain()).await.expect("slot free again");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_live_job_keeps_the_worker() {
+    let s = start_live();
+    let mut live = Live::begin(&s).await;
+    live.feed(&[0; 1600]).await;
+    live.text_is("1600 samples").await;
+    let pid = s.snapshot().worker_pid;
+    let ended = live.cancel().await;
+    assert!(matches!(ended.result, Ok(None)));
+    let done = s
+        .run_with(plain(), ended.permit.expect("slot"))
+        .await
+        .expect("full pass");
+    assert!(done.load_ms.is_none(), "model still loaded");
+    assert_eq!(s.snapshot().worker_pid, pid);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_job_whose_caller_goes_away_is_cancelled_and_frees_the_slot() {
+    let s = start_live();
+    let mut live = Live::begin(&s).await;
+    live.feed(&[0; 1600]).await;
+    live.text_is("1600 samples").await;
+    live.ended.abort();
+    wait_for("slot free", || !s.snapshot().busy && !s.queue().active()).await;
+    let done = s.transcribe(plain()).await.expect("next job");
+    assert!(done.load_ms.is_none(), "model still loaded");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_job_that_fails_crashes_or_hangs_leaves_the_full_pass_working() {
+    for (cmd, want) in [
+        (4, LiveError::Job(JobError::BadAudio)),
+        (1, LiveError::Job(JobError::Failed(FailCause::Crashed))),
+        (2, LiveError::Job(JobError::Timeout)),
+    ] {
+        let s = start_live();
+        let live = Live::begin(&s).await;
+        live.feed(&live_command(cmd)).await;
+        if cmd != 2 {
+            // It ends by itself, while the recording goes on.
+            wait_for("ended", || live.ended.is_finished()).await;
+            assert!(live.pieces.send(vec![0; 1600]).await.is_err(), "closed");
+            let ended = live.ended.await.expect("join");
+            assert_eq!(ended.result.expect_err("failed"), want);
+            s.run_with(plain(), ended.permit.expect("slot"))
+                .await
+                .expect("full pass");
+        } else {
+            // A cancel skips what is still queued: wait until the worker has the command.
+            wait_for("taken", || live.pieces.capacity() == 300).await;
+            let ended = live.cancel().await;
+            assert_eq!(ended.result.expect_err("failed"), want);
+            s.run_with(plain(), ended.permit.expect("slot"))
+                .await
+                .expect("full pass");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_model_that_cannot_stream_gives_no_live_text() {
+    let (s, _) = start("ok.gguf");
+    let s = Arc::new(s);
+    let live = Live::begin(&s).await;
+    let ended = live.ended.await.expect("join");
+    assert_eq!(ended.result.expect_err("refused"), LiveError::NoStreaming);
+    s.run_with(plain(), ended.permit.expect("slot"))
+        .await
+        .expect("full pass");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn utter_cancel_ends_a_live_job() {
+    let s = start_live();
+    let mut live = Live::begin(&s).await;
+    live.feed(&[0; 1600]).await;
+    live.text_is("1600 samples").await;
+    s.stop_job();
+    let ended = live.ended.await.expect("join");
+    assert_eq!(
+        ended.result.expect_err("stopped"),
+        LiveError::Job(JobError::Failed(FailCause::Stopped))
+    );
+}
+
+#[test]
+fn live_text_debug_shows_only_its_length() {
+    let shown = format!("{:?}", LiveText("my secret".into()));
+    assert!(!shown.contains("secret") && shown.contains('9'), "{shown}");
 }

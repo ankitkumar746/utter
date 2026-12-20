@@ -4,7 +4,7 @@
 //! in history as utter's own (client `utter`) unless nothing was heard.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use time::OffsetDateTime;
@@ -19,10 +19,108 @@ use crate::api::{App, Phase};
 use crate::health::ErrorReason;
 use crate::history::{HistoryEntry, SCHEMA, Source};
 use crate::limit::{estimate, job_limit};
-use crate::supervisor::{FailCause, Job, JobError, NotReadyWhy};
+use crate::supervisor::{
+    FailCause, Job, JobError, JobResult, LiveEnded, LiveError, LiveJob, LiveText, NotReadyWhy,
+};
 
 /// How long a dictation waits behind another app's job before giving up.
 pub const DICTATION_WAIT: Duration = Duration::from_secs(60);
+
+/// Pieces a live feed may hold: 30 s of 100 ms pieces, for a model that is still loading
+/// or a Mac that is busy. Past that the live words have fallen too far behind to use.
+const LIVE_QUEUE: usize = 300;
+
+/// The microphone's end of the live words: recorded pieces go in. It never waits, so
+/// recording is never slowed.
+#[derive(Debug)]
+pub struct LiveFeed {
+    pieces: Option<mpsc::Sender<Vec<i16>>>,
+    behind: Arc<AtomicBool>,
+}
+
+impl LiveFeed {
+    /// Adds 16 kHz mono samples. False once the live words are over: the live job ended,
+    /// or it fell too far behind (its words then miss audio and are not used).
+    pub fn send(&mut self, samples: Vec<i16>) -> bool {
+        match self.pieces.as_ref().map(|p| p.try_send(samples)) {
+            Some(Ok(())) => return true,
+            Some(Err(mpsc::error::TrySendError::Full(_))) => {
+                self.behind.store(true, Ordering::SeqCst);
+            }
+            Some(Err(mpsc::error::TrySendError::Closed(_))) | None => {}
+        }
+        self.pieces = None;
+        false
+    }
+}
+
+/// The dictation flow's end of the live words. Dropping it cancels them.
+#[derive(Debug)]
+pub struct LiveWords {
+    /// The text so far, to show.
+    pub texts: watch::Receiver<LiveText>,
+    behind: Arc<AtomicBool>,
+    finish: oneshot::Sender<()>,
+    ended: oneshot::Receiver<LiveEnded>,
+}
+
+impl LiveWords {
+    /// The recording is over and everything was fed. `paste`: use the live words as the
+    /// text, unless they fell behind; else they stop here.
+    pub fn end(self, paste: bool) -> LiveResult {
+        let paste = paste && !self.behind.load(Ordering::SeqCst);
+        if paste {
+            let _ = self.finish.send(());
+        }
+        LiveResult {
+            paste,
+            ended: self.ended,
+        }
+    }
+}
+
+/// The live words of a finished recording, for [`DictationMsg::Transcribe`].
+#[derive(Debug)]
+pub struct LiveResult {
+    paste: bool,
+    ended: oneshot::Receiver<LiveEnded>,
+}
+
+/// The daemon's end of the live words.
+#[derive(Debug)]
+pub struct LiveStart {
+    pieces: mpsc::Receiver<Vec<i16>>,
+    texts: watch::Sender<LiveText>,
+    finish: oneshot::Receiver<()>,
+    ended: oneshot::Sender<LiveEnded>,
+}
+
+/// Live words for one recording: the ends for the microphone, the flow and the daemon.
+pub fn live_words() -> (LiveFeed, LiveWords, LiveStart) {
+    let (pieces, pieces_rx) = mpsc::channel(LIVE_QUEUE);
+    let (texts_tx, texts) = watch::channel(LiveText::default());
+    let (finish, finish_rx) = oneshot::channel();
+    let (ended_tx, ended) = oneshot::channel();
+    let behind = Arc::new(AtomicBool::new(false));
+    (
+        LiveFeed {
+            pieces: Some(pieces),
+            behind: behind.clone(),
+        },
+        LiveWords {
+            texts,
+            behind,
+            finish,
+            ended,
+        },
+        LiveStart {
+            pieces: pieces_rx,
+            texts: texts_tx,
+            finish: finish_rx,
+            ended: ended_tx,
+        },
+    )
+}
 
 /// What the menu bar app asks. Its `Debug` shows the recording's size only.
 pub enum DictationMsg {
@@ -32,6 +130,8 @@ pub enum DictationMsg {
     Transcribe {
         /// The recording.
         audio: Arc<[u8]>,
+        /// Its live words, if there were any.
+        live: Option<LiveResult>,
         /// The answer.
         reply: oneshot::Sender<Result<Dictated, DictationError>>,
     },
@@ -119,10 +219,10 @@ pub async fn serve(
                     });
                 }
             }
-            DictationMsg::Transcribe { audio, reply } => {
+            DictationMsg::Transcribe { audio, live, reply } => {
                 app.dictating.store(true, Ordering::SeqCst);
                 let result = tokio::select! {
-                    result = dictate(&app, audio, &engine) => result,
+                    result = dictate(&app, audio, live, &engine) => result,
                     _ = stop.changed() => Err(DictationError::ShuttingDown),
                 };
                 app.dictating.store(false, Ordering::SeqCst);
@@ -135,16 +235,112 @@ pub async fn serve(
     }
 }
 
+/// Runs the live words of the app's recordings (which also loads the model) until utter
+/// stops.
+pub async fn serve_live(
+    app: Arc<App>,
+    mut requests: mpsc::Receiver<LiveStart>,
+    mut stop: watch::Receiver<bool>,
+) {
+    loop {
+        let start = tokio::select! {
+            start = requests.recv() => match start {
+                Some(start) => start,
+                None => return,
+            },
+            _ = stop.changed() => return,
+        };
+        let app = app.clone();
+        let mut stop = stop.clone();
+        // Each on its own task: one that waits for its turn does not hold up the next.
+        tokio::spawn(async move {
+            tokio::select! {
+                () = live(&app, start) => {}
+                // Dropping it cancels the job.
+                _ = stop.changed() => {}
+            }
+        });
+    }
+}
+
 fn stopping(app: &App) -> bool {
     app.state.load().phase == Phase::Stopping
 }
 
-async fn dictate(app: &App, audio: Arc<[u8]>, engine: &str) -> Result<Dictated, DictationError> {
+/// Why utter cannot transcribe now, whatever the worker says.
+fn not_ready(app: &App) -> bool {
+    let state = app.state.load();
+    state.home_unsafe || state.settings_problem.is_some() || state.model_problem.is_some()
+}
+
+/// Runs the live words of one recording, in the dictation's place in the line.
+async fn live(app: &App, start: LiveStart) {
+    let LiveStart {
+        pieces,
+        texts,
+        finish,
+        ended,
+    } = start;
+    if stopping(app) || not_ready(app) {
+        return;
+    }
+    let turn = app
+        .supervisor
+        .dictation_turn(Duration::ZERO, DICTATION_WAIT)
+        .await;
+    let result = match turn {
+        Ok(permit) => {
+            let job = LiveJob {
+                id: new_id(),
+                opts: JobOptions::default(),
+                pieces,
+                finish,
+                texts,
+            };
+            app.supervisor.live(job, permit).await
+        }
+        Err(e) => LiveEnded {
+            permit: None,
+            result: Err(e.into()),
+        },
+    };
+    if let Err(e) = &result.result
+        && !stopping(app)
+    {
+        let reason = match e {
+            LiveError::NoStreaming => "no_streaming",
+            LiveError::Job(e) => reason_name(error_of(*e)),
+        };
+        app.logger
+            .log(LogLevel::Warn, LogEvent::LiveFailed { reason });
+    }
+    // Nobody waits any more (the recording was dropped): the slot is freed here.
+    let _ = ended.send(result);
+}
+
+/// The text of live words that may be used as the dictation.
+fn usable(result: Result<Option<JobResult>, LiveError>) -> Option<JobResult> {
+    result
+        .ok()
+        .flatten()
+        .filter(|done| !spoken(&done.transcript.raw).is_empty())
+}
+
+/// What was said, cleaned of control and invisible characters.
+fn spoken(raw: &str) -> String {
+    utter_core::text::clean_text(raw).trim().to_owned()
+}
+
+async fn dictate(
+    app: &App,
+    audio: Arc<[u8]>,
+    live: Option<LiveResult>,
+    engine: &str,
+) -> Result<Dictated, DictationError> {
     if stopping(app) {
         return Err(DictationError::ShuttingDown);
     }
-    let state = app.state.load();
-    if state.home_unsafe || state.settings_problem.is_some() || state.model_problem.is_some() {
+    if not_ready(app) {
         return Err(DictationError::NotReady);
     }
     let info = parse_wav_range(&audio).map_err(|_| DictationError::BadAudio)?;
@@ -178,16 +374,37 @@ async fn dictate(app: &App, audio: Arc<[u8]>, engine: &str) -> Result<Dictated, 
     let started = Instant::now();
     let estimate = job.estimate.unwrap_or_default();
     let mut waited = Duration::ZERO;
-    let result = match app
-        .supervisor
-        .dictation_turn(estimate, DICTATION_WAIT)
-        .await
+    // The live words hand their slot on, so no app gets in between.
+    let (mut slot, mut done) = (None, None);
+    if let Some(live) = live
+        && let Ok(ended) = live.ended.await
     {
-        Ok(permit) => {
-            waited = started.elapsed();
-            app.supervisor.run_with(job, permit).await
+        slot = ended.permit;
+        done = live.paste.then(|| usable(ended.result)).flatten();
+    }
+    let was_live = done.is_some();
+    let result = match done {
+        Some(done) => {
+            drop(slot);
+            Ok(done)
         }
-        Err(e) => Err(e),
+        None => {
+            let turn = match slot {
+                Some(permit) => Ok(permit),
+                None => {
+                    app.supervisor
+                        .dictation_turn(estimate, DICTATION_WAIT)
+                        .await
+                }
+            };
+            match turn {
+                Ok(permit) => {
+                    waited = started.elapsed();
+                    app.supervisor.run_with(job, permit).await
+                }
+                Err(e) => Err(e),
+            }
+        }
     };
     if stopping(app) {
         return Err(DictationError::ShuttingDown);
@@ -208,9 +425,11 @@ async fn dictate(app: &App, audio: Arc<[u8]>, engine: &str) -> Result<Dictated, 
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) =
         Some((info.duration_ms, ms, std::time::Instant::now()));
-    if app
-        .speed
-        .add_sample(done.compute_ms, done.transcript.speech_ms)
+    // Finishing live words says nothing about the speed of a full pass.
+    if !was_live
+        && app
+            .speed
+            .add_sample(done.compute_ms, done.transcript.speech_ms)
     {
         let speed = app.speed.clone();
         tokio::task::spawn_blocking(move || speed.save());
@@ -234,9 +453,7 @@ async fn dictate(app: &App, audio: Arc<[u8]>, engine: &str) -> Result<Dictated, 
             pressure: crate::memory::pressure().as_str(),
         },
     );
-    let text = utter_core::text::clean_text(&done.transcript.raw)
-        .trim()
-        .to_owned();
+    let text = spoken(&done.transcript.raw);
     if text.is_empty() {
         // Not kept: three silent holds must not push the last real dictation out.
         return Err(DictationError::Empty);
@@ -252,7 +469,7 @@ async fn dictate(app: &App, audio: Arc<[u8]>, engine: &str) -> Result<Dictated, 
             engine_version: engine.to_owned(),
             lang: Some(done.transcript.lang).filter(|l| !l.is_empty()),
             hint_count: 0,
-            trim_silence: settings.trim_silence,
+            trim_silence: settings.trim_silence && !was_live,
             hints_used: false,
             raw: text.clone(),
             audio_ms: info.duration_ms,
@@ -301,6 +518,7 @@ mod tests {
         let (reply, _answer) = oneshot::channel();
         let msg = DictationMsg::Transcribe {
             audio: Arc::from(&b"RIFFsecretaudio"[..]),
+            live: None,
             reply,
         };
         let shown = format!("{msg:?}");
