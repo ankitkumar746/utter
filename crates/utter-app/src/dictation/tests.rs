@@ -9,6 +9,8 @@ use crate::ptt::{Counts, GRACE, TAP};
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Call {
     MicOpen,
+    LiveBegin,
+    PasteLive,
     MicStop,
     MicDiscard,
     Play(Sound),
@@ -33,6 +35,7 @@ struct Fake {
     count: Cell<i64>,
     /// The microphone opens but is not ready until the test says so.
     slow_mic: bool,
+    live: bool,
 }
 
 impl Default for Fake {
@@ -50,6 +53,7 @@ impl Default for Fake {
             clip: "user's".into(),
             count: Cell::new(1),
             slow_mic: false,
+            live: false,
         }
     }
 }
@@ -118,8 +122,9 @@ impl Poster for Fake {
 }
 
 impl Env for Fake {
-    fn mic_open(&mut self) -> Result<(), MicError> {
+    fn mic_open(&mut self, live: bool) -> Result<(), MicError> {
         self.calls.push(Call::MicOpen);
+        self.live = live;
         self.mic
     }
     fn mic_stop(&mut self) -> Result<Vec<i16>, MicError> {
@@ -141,7 +146,14 @@ impl Env for Fake {
     fn warm(&mut self) {
         self.calls.push(Call::Warm);
     }
-    fn transcribe(&mut self, seq: u64, wav: Vec<u8>) -> bool {
+    fn live_begin(&mut self) {
+        assert!(self.live, "the microphone feeds it");
+        self.calls.push(Call::LiveBegin);
+    }
+    fn transcribe(&mut self, seq: u64, wav: Vec<u8>, paste_live: bool) -> bool {
+        if paste_live {
+            self.calls.push(Call::PasteLive);
+        }
         self.calls.push(Call::Send(seq, wav.len()));
         !self.queue_full
     }
@@ -847,4 +859,100 @@ fn turning_dictation_off_during_a_tap_recording_drops_it() {
     t.ev(Event::Status(s));
     assert!(t.env.has(&Call::MicDiscard));
     assert!(!t.flow.key_active());
+}
+
+fn live(mode: DictationLive) -> T {
+    let mut t = T::new(true);
+    let mut s = status(true);
+    s.dictation.live = mode;
+    t.ev(Event::Status(s));
+    t
+}
+
+fn words(t: &mut T, text: &str) {
+    t.ev(Event::LiveText(LiveText(text.into())));
+}
+
+#[test]
+fn live_words_show_while_recording_and_the_setting_decides_what_is_typed() {
+    for (mode, paste) in [
+        (DictationLive::Preview, false),
+        (DictationLive::Paste, true),
+    ] {
+        let mut t = live(mode);
+        t.key(Input::TriggerDown);
+        assert!(!t.env.has(&Call::LiveBegin), "not for a shortcut");
+        t.wait(TAP);
+        assert!(t.env.has(&Call::LiveBegin));
+        assert!(!t.env.has(&Call::Warm), "the live words load the model");
+        assert_eq!(t.flow.live_words(), None, "none yet");
+        words(&mut t, "move the\nmeeting");
+        assert_eq!(t.flow.live_words(), Some("move the meeting"));
+        t.key(Input::TriggerUp);
+        assert_eq!(t.flow.live_words(), None, "over");
+        assert_eq!(t.env.has(&Call::PasteLive), paste);
+        assert!(t.env.has(&Call::Send(1, 44 + 32_000)), "the recording too");
+        words(&mut t, "late");
+        t.key(Input::TriggerDown);
+        t.wait(TAP);
+        assert_eq!(t.flow.live_words(), None, "not the last dictation's");
+    }
+}
+
+#[test]
+fn live_words_wait_for_the_start_sound() {
+    let mut t = live(DictationLive::Preview);
+    t.env.slow_mic = true;
+    t.key(Input::TriggerDown);
+    t.wait(TAP);
+    words(&mut t, "hello");
+    assert_eq!(t.flow.live_words(), None);
+    t.ev(Event::MicReady);
+    assert_eq!(t.flow.live_words(), Some("hello"));
+}
+
+#[test]
+fn without_live_words_nothing_changes() {
+    let mut t = live(DictationLive::Off);
+    t.dictate();
+    assert!(!t.env.live && !t.env.has(&Call::LiveBegin) && !t.env.has(&Call::PasteLive));
+}
+
+#[test]
+fn a_preview_nobody_can_see_is_not_made() {
+    for (mode, made) in [
+        (DictationLive::Preview, false),
+        (DictationLive::Paste, true),
+    ] {
+        let mut t = live(mode);
+        let mut s = status(true);
+        s.dictation.live = mode;
+        s.dictation.indicator = false;
+        t.ev(Event::Status(s));
+        t.dictate();
+        assert_eq!(t.env.has(&Call::LiveBegin), made, "{mode:?}");
+    }
+}
+
+#[test]
+fn a_setting_changed_while_recording_waits_for_the_next_one() {
+    let mut t = live(DictationLive::Off);
+    t.key(Input::TriggerDown);
+    t.wait(TAP);
+    let mut s = status(true);
+    s.dictation.live = DictationLive::Paste;
+    t.ev(Event::Status(s));
+    t.key(Input::TriggerUp);
+    assert!(!t.env.has(&Call::PasteLive));
+}
+
+#[test]
+fn debug_never_shows_the_words() {
+    let mut t = live(DictationLive::Preview);
+    t.key(Input::TriggerDown);
+    t.wait(TAP);
+    words(&mut t, "my secret");
+    assert!(!format!("{:?}", t.flow).contains("secret"));
+    let e = Event::LiveText(LiveText("my secret".into()));
+    assert!(!format!("{e:?}").contains("secret"));
 }

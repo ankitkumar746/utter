@@ -1,7 +1,7 @@
 //! What the menu shows for each state: fixed texts only (never text from settings or
 //! the engine), the icon, and which items can be clicked.
 
-use utter_core::config::{DictationKey, DictationMode};
+use utter_core::config::{DictationKey, DictationLive, DictationMode};
 use utter_daemon::app_status::{AppStatus, DaemonPhase, DictationSettings, Fault};
 use utter_daemon::dictation::DictationError;
 use utter_daemon::health::ErrorReason;
@@ -115,18 +115,20 @@ pub fn view(status: &AppStatus, dictation: &Dictation) -> MenuView {
         dictation
     };
     let off = !status.sandbox_on;
+    // Live words keep the engine busy while recording too.
+    let ours = match dictation.phase {
+        Some(Phase::Transcribing) => true,
+        Some(Phase::Loading | Phase::Listening) => status.dictation.live != DictationLive::Off,
+        _ => false,
+    };
     let (text, icon) = match status.phase {
         DaemonPhase::Starting => ("utter: starting…", Icon::Idle),
         DaemonPhase::Loading => ("utter: loading model…", Icon::Idle),
         DaemonPhase::Ready if off => ("utter: ready — sandbox OFF", Icon::Idle),
         DaemonPhase::Ready => ("utter: ready", Icon::Idle),
         // utter's own dictation is not "another app".
-        DaemonPhase::Busy if dictation.phase == Some(Phase::Transcribing) && off => {
-            ("utter: ready — sandbox OFF", Icon::Transcribing)
-        }
-        DaemonPhase::Busy if dictation.phase == Some(Phase::Transcribing) => {
-            ("utter: ready", Icon::Transcribing)
-        }
+        DaemonPhase::Busy if ours && off => ("utter: ready — sandbox OFF", Icon::Transcribing),
+        DaemonPhase::Busy if ours => ("utter: ready", Icon::Transcribing),
         DaemonPhase::Busy if off => (
             "utter: busy with another app — sandbox OFF",
             Icon::Transcribing,
@@ -251,8 +253,19 @@ pub struct SettingMenu {
     pub choices: Vec<Choice>,
 }
 
+/// The live words setting.
+const LIVE_KEY: &str = "dictation_live";
+
+/// Whether choosing `value` for `key` first needs the window about its accuracy: pasting
+/// live words, when that is not already on.
+pub fn needs_paste_window(key: &str, value: &str, now: DictationLive) -> bool {
+    key == LIVE_KEY
+        && now != DictationLive::Paste
+        && value == format!("\"{}\"", DictationLive::Paste.as_str())
+}
+
 /// The settings submenus for `status`, in the menu's order.
-pub fn setting_menus(status: &AppStatus) -> [SettingMenu; 3] {
+pub fn setting_menus(status: &AppStatus) -> [SettingMenu; 4] {
     let word = |label: &str, value: &str, checked| Choice {
         label: label.to_owned(),
         value: format!("\"{value}\""),
@@ -261,6 +274,7 @@ pub fn setting_menus(status: &AppStatus) -> [SettingMenu; 3] {
     };
     let key = |label, key: DictationKey| word(label, key.as_str(), status.dictation.key == key);
     let mode = |label, m: DictationMode| word(label, m.as_str(), status.dictation.mode == m);
+    let live = |label, l: DictationLive| word(label, l.as_str(), status.dictation.live == l);
     let fixed = unload_choices(0).len();
     // A tap on fn also opens the emoji picker (or whatever macOS's Globe key setting
     // says). Both together can still be set by command.
@@ -298,6 +312,15 @@ pub fn setting_menus(status: &AppStatus) -> [SettingMenu; 3] {
                     "not with fn",
                     mode("Tap to start, tap to stop", DictationMode::Tap),
                 ),
+            ],
+        },
+        SettingMenu {
+            title: "Live words",
+            key: LIVE_KEY,
+            choices: vec![
+                live("Off", DictationLive::Off),
+                live("Preview: see words as you speak", DictationLive::Preview),
+                live("Paste live: faster, more mistakes", DictationLive::Paste),
             ],
         },
         SettingMenu {
@@ -748,7 +771,7 @@ mod tests {
             let mut s = ready();
             s.dictation.key = key;
             s.dictation.mode = mode;
-            let [keys, modes, _] = setting_menus(&s);
+            let [keys, modes, ..] = setting_menus(&s);
             let (f, t) = (keys.choices[2].clone(), modes.choices[1].clone());
             ((f.label, f.enabled), (t.label, t.enabled))
         };
@@ -896,6 +919,51 @@ mod tests {
         let stopping = at(DaemonPhase::Stopping, true);
         assert!(!stopping.copy_enabled && !stopping.quit_enabled);
         assert!(at(DaemonPhase::Starting, false).quit_enabled);
+    }
+
+    #[test]
+    fn live_words_are_not_another_apps_job() {
+        for (live, status) in [
+            (DictationLive::Off, "utter: busy with another app"),
+            (DictationLive::Preview, "utter: ready"),
+            (DictationLive::Paste, "utter: ready"),
+        ] {
+            let mut busy = AppStatus {
+                phase: DaemonPhase::Busy,
+                ..ready()
+            };
+            busy.dictation.live = live;
+            let listening = Dictation {
+                phase: Some(Phase::Listening),
+                ..Dictation::default()
+            };
+            assert_eq!(view(&busy, &listening).status, status, "{live:?}");
+            let idle = view(&busy, &Dictation::default());
+            assert_eq!(idle.status, "utter: busy with another app");
+        }
+    }
+
+    #[test]
+    fn only_turning_on_paste_live_needs_the_window() {
+        use DictationLive::{Off, Paste, Preview};
+        for now in [Off, Preview, Paste] {
+            let mut s = ready();
+            s.dictation.live = now;
+            let menus = setting_menus(&s);
+            let live = menus
+                .iter()
+                .find(|m| m.title == "Live words")
+                .expect("menu");
+            let asks: Vec<_> = live
+                .choices
+                .iter()
+                .map(|c| needs_paste_window(live.key, &c.value, now))
+                .collect();
+            assert_eq!(asks, [false, false, now != Paste], "{now:?}");
+            let on: Vec<_> = live.choices.iter().map(|c| c.checked).collect();
+            assert_eq!(on, [now == Off, now == Preview, now == Paste]);
+            assert!(utter_core::config::setting(live.key).is_some());
+        }
     }
 
     #[test]

@@ -68,6 +68,8 @@ While utter runs, its icon sits in the menu bar. Click it for:
   System Settings;
 - **Trigger key** and **Hold or tap**: which key starts a dictation, and how; the same as
   `dictation_key` and `dictation_mode`;
+- **Live words**: see your words while you speak ([below](#live-words)); the same as
+  `dictation_live`;
 - **Unload after**: how long the model stays in memory after you last used it
   (5, 10, 15, 30 minutes, 1 hour, or Never); the same as `idle_unload_minutes`;
 - **Copy last transcript**: copies your last dictation (greyed out until there is one);
@@ -114,6 +116,27 @@ Tink, speak, and tap it again to have the text typed.
   you lock it yourself, the recording is dropped.
 - It stops by itself after 5 minutes and types what you said.
 
+<a id="live-words"></a>
+**Live words.** Choose **Live words** in the menu, or `utter config set dictation_live
+preview`, to see your words in the capsule while you speak:
+
+| Choice | In the capsule | Typed at the end |
+|---|---|---|
+| `off` (the default) | bars only | the accurate text |
+| `preview` | your words as you speak | the accurate text: utter goes over the whole recording again when you stop, as with `off` |
+| `paste` | your words as you speak | those live words: there almost at once, however long you spoke, but with more mistakes |
+
+- In utter's own test (1,148 words of public recordings), live words had 21 words wrong and
+  the accurate text 13. Your own speech may do better or worse. The menu says so before it turns
+  `paste` on, until you tick "Don't show this again".
+- The first words come after about two seconds, later if the model is still loading.
+- With `paste`, if the live words fail or fall behind, utter types the accurate text.
+- `preview` needs the capsule (`dictation_indicator`).
+- Other apps that use utter wait until your dictation is over, as the engine is busy for
+  all of it. It also uses more battery than `off`.
+- The words are only shown: they are not logged, and only the text that is typed is kept in
+  your history.
+
 **Typing the text**
 
 - utter puts the text on the clipboard, presses ⌘V, and puts your clipboard back half a
@@ -139,7 +162,8 @@ does not move while shown, and is gone (nothing running) between dictations. Wit
 motion on (System Settings → Accessibility → Display) it stands still and says
 `loading…` in words. utter asks macOS to leave it out of screenshots, recordings and
 screen sharing unless `indicator_in_screen_capture` is on; some recording apps capture
-it anyway. It only ever shows utter's own fixed words, never what you said.
+it anyway. It shows what you said only with [live words](#live-words) on; otherwise only
+utter's own fixed words.
 
 **Permissions.** Dictation needs three (`utter setup` gets them; skipped ones are asked
 by macOS at first use, or switched on in System Settings):
@@ -157,7 +181,7 @@ After allowing Input Monitoring or Accessibility, run `utter restart`: macOS tel
 running app about these two only when it starts again.
 
 **Settings:** `dictation` (on), `dictation_key` (`right_option`), `dictation_mode`
-(`hold`), `sounds` (on), `dictation_output` (`type`; `clipboard` to
+(`hold`), `dictation_live` (`off`), `sounds` (on), `dictation_output` (`type`; `clipboard` to
 only copy the text; `type_and_copy` to type it and leave it on the clipboard),
 `dictation_indicator` (on: the capsule), `indicator_in_screen_capture` (off),
 `indicator_message_seconds` (2). Dictation needs the menu bar icon: without it
@@ -228,6 +252,7 @@ transcriptions and `utter status` says what is wrong.
 | `dictation` | true | Dictation with the trigger key |
 | `dictation_key` | right_option | The trigger key: `right_option`, `right_command`, `fn` or `left_option` |
 | `dictation_mode` | hold | `hold`: hold the key while speaking; `tap`: tap to start, tap again to stop |
+| `dictation_live` | off | Words shown while you speak: `off`, `preview` (the accurate text is typed) or `paste` (the live words are typed: faster, more mistakes) |
 | `sounds` | true | Sounds when dictation starts, stops and fails |
 | `dictation_output` | type | `type` types the text (your clipboard is put back); `clipboard` only copies it; `type_and_copy` types it and leaves it on the clipboard as a normal copy (replacing what was there; it can sync to your other devices) |
 | `dictation_indicator` | true | The capsule at the bottom of the screen while you dictate |

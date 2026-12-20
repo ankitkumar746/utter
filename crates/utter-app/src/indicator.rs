@@ -26,6 +26,8 @@ pub enum Show {
     Loading,
     /// Recording: bars follow the voice.
     Listening,
+    /// Recording, with live words above the bars (the words come separately).
+    Words,
     /// Waiting for the text: three pulsing dots.
     Transcribing,
     /// A short message, with the logo red when `failed`.
@@ -37,11 +39,12 @@ pub const LOADING_TEXT: &str = "loading…";
 
 /// What to show for the dictation `phase` (`None`: dictation not running);
 /// `failed_recently`: the last failure is newer than the message time (setting
-/// `indicator_message_seconds`).
-pub fn show(phase: Option<Phase>, failed_recently: bool) -> Show {
+/// `indicator_message_seconds`); `words`: there are live words.
+pub fn show(phase: Option<Phase>, failed_recently: bool, words: bool) -> Show {
     match phase {
         None | Some(Phase::Off | Phase::Idle) => Show::Hidden,
         Some(Phase::Loading) => Show::Loading,
+        Some(Phase::Listening) if words => Show::Words,
         Some(Phase::Listening) => Show::Listening,
         Some(Phase::Transcribing) => Show::Transcribing,
         Some(Phase::Failed(f)) if failed_recently => Show::Message {
@@ -60,6 +63,24 @@ pub const MAX_WIDTH: f64 = 360.0;
 /// Where a message's text starts (right of the logo), and the room kept after it.
 pub const TEXT_X: f64 = 44.0;
 pub const TEXT_RIGHT: f64 = 16.0;
+
+/// The capsule with live words: a line of words above the bars (user, 2026-12-20).
+pub const WORDS_WIDTH: f64 = 360.0;
+pub const WORDS_HEIGHT: f64 = 56.0;
+/// The room kept on each side of the words.
+pub const WORDS_MARGIN: f64 = 20.0;
+/// The middle of the bars, and of the line of words, from the bottom.
+pub const WORDS_BARS_Y: f64 = 17.0;
+pub const WORDS_TEXT_Y: f64 = 37.0;
+
+/// The capsule's height for `what`.
+pub fn capsule_height(what: Show) -> f64 {
+    if what == Show::Words {
+        WORDS_HEIGHT
+    } else {
+        HEIGHT
+    }
+}
 
 /// The capsule's width: the usual one, or wider for a message `text_width` points wide,
 /// up to [`MAX_WIDTH`] (the text is then cut short with "…").
@@ -210,25 +231,43 @@ mod tests {
 
     #[test]
     fn each_phase_has_its_view() {
-        assert_eq!(show(None, false), Show::Hidden);
-        assert_eq!(show(Some(Phase::Off), false), Show::Hidden);
-        assert_eq!(show(Some(Phase::Idle), false), Show::Hidden);
-        assert_eq!(show(Some(Phase::Loading), false), Show::Loading);
-        assert_eq!(show(Some(Phase::Listening), false), Show::Listening);
-        assert_eq!(show(Some(Phase::Transcribing), false), Show::Transcribing);
+        assert_eq!(show(None, false, false), Show::Hidden);
+        assert_eq!(show(Some(Phase::Off), false, false), Show::Hidden);
+        assert_eq!(show(Some(Phase::Idle), false, false), Show::Hidden);
+        assert_eq!(show(Some(Phase::Loading), false, false), Show::Loading);
+        assert_eq!(show(Some(Phase::Listening), false, false), Show::Listening);
+        assert_eq!(
+            show(Some(Phase::Transcribing), false, false),
+            Show::Transcribing
+        );
+    }
+
+    #[test]
+    fn live_words_change_the_capsule_only_while_listening() {
+        assert_eq!(show(Some(Phase::Listening), false, true), Show::Words);
+        for phase in [Phase::Idle, Phase::Loading, Phase::Transcribing] {
+            assert_eq!(
+                show(Some(phase), false, true),
+                show(Some(phase), false, false)
+            );
+        }
+        assert!(capsule_height(Show::Words) > capsule_height(Show::Listening));
+        // The tallest bar stays below the words (13 pt text is about 16 pt high).
+        assert!(WORDS_BARS_Y + f64::from(BAR_MAX) / 2.0 <= WORDS_TEXT_Y - 8.0);
+        assert!(WORDS_BARS_Y - f64::from(BAR_MAX) / 2.0 >= 6.0);
     }
 
     #[test]
     fn failures_show_the_menus_words_while_recent() {
         let empty = Phase::Failed(Failure::Daemon(DictationError::Empty));
         assert_eq!(
-            show(Some(empty), true),
+            show(Some(empty), true, false),
             Show::Message {
                 text: "Heard nothing",
                 failed: true
             }
         );
-        assert_eq!(show(Some(empty), false), Show::Hidden, "after 5 s");
+        assert_eq!(show(Some(empty), false, false), Show::Hidden, "after 5 s");
         for f in [
             Failure::SecureInput,
             Failure::Mic(MicError::Lost),
@@ -236,7 +275,7 @@ mod tests {
             Failure::Daemon(DictationError::Busy),
             Failure::NotDelivered(crate::output::Reason::NoPostAccess),
         ] {
-            let Show::Message { text, failed } = show(Some(Phase::Failed(f)), true) else {
+            let Show::Message { text, failed } = show(Some(Phase::Failed(f)), true, false) else {
                 panic!("{f:?} must show");
             };
             assert!(failed, "{f:?}");
@@ -247,9 +286,11 @@ mod tests {
     #[test]
     fn a_clipboard_not_put_back_is_not_shown_as_a_failure() {
         // The text was typed (user, 2026-12-12: white logo).
-        let Show::Message { failed, .. } =
-            show(Some(Phase::Failed(Failure::ClipboardNotRestored)), true)
-        else {
+        let Show::Message { failed, .. } = show(
+            Some(Phase::Failed(Failure::ClipboardNotRestored)),
+            true,
+            false,
+        ) else {
             panic!("shown");
         };
         assert!(!failed);

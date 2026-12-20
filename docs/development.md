@@ -72,6 +72,11 @@ daemon reply ───────────┘                               
   on (1 s otherwise) the trigger key, the count, the screen lock and that the Mac is awake;
   `utter-mic` opens the microphone per hold through handy-recorder; `utter-clipboard`
   reads the clipboard with a 500 ms limit.
+- Live words (`dictation_live`): the microphone thread cuts the recording into 100 ms pieces
+  (`live.rs`) and never waits: a full queue (30 s) ends the live words, not the recording. The
+  daemon runs them as one job in the dictation's place in line, from the moment the hold is
+  confirmed, and hands the job slot on to the full pass. `paste` uses the live text unless it
+  failed, fell behind or is empty. `LiveText` hides its words in `Debug`.
 - The daemon side is `utter-daemon/src/dictation.rs`: the same checks and worker as an
   API request, waits up to 60 s behind another app's job, saved to history with
   `source = dictation` (client `utter`) unless nothing was heard. Quitting drops a

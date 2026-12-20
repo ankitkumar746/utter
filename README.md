@@ -91,6 +91,7 @@ Hold **Right Option** and speak; let go and utter types the text.
 
 - Prefer another key? Right Command, Fn or Left Option: pick it in the menu. For long
   dictations, choose tap to start, tap to stop instead of holding.
+- Want to see your words while you speak? Turn on **Live words** in the menu (off by default).
 - A quick tap while in hold mode, or the key used in a shortcut (⌥←), does nothing.
 - Sounds say when it is listening, when it stops, and when something went wrong.
 - Password fields are never recorded: utter does not start in one, and stops if one takes

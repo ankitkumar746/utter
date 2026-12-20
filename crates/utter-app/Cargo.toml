@@ -23,7 +23,7 @@ block2 = "0.6"
 dispatch2 = "0.3"
 handy-recorder = "=0.1.2"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-foundation", "objc2-core-graphics", "objc2-quartz-core", "NSApplication", "NSResponder", "NSRunningApplication", "NSPasteboard", "NSPasteboardItem", "NSSound", "NSWindow", "NSPanel", "NSGraphics", "NSScreen", "NSEvent", "NSView", "NSColor", "NSImage", "NSImageView", "NSImageCell", "NSBezierPath", "NSControl", "NSTextField", "NSFont", "NSFontDescriptor", "NSText", "NSCell", "NSWorkspace", "NSAccessibility", "NSParagraphStyle"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-foundation", "objc2-core-graphics", "objc2-quartz-core", "NSApplication", "NSResponder", "NSRunningApplication", "NSPasteboard", "NSPasteboardItem", "NSSound", "NSWindow", "NSPanel", "NSGraphics", "NSScreen", "NSEvent", "NSView", "NSColor", "NSImage", "NSImageView", "NSImageCell", "NSBezierPath", "NSControl", "NSTextField", "NSFont", "NSFontDescriptor", "NSText", "NSCell", "NSWorkspace", "NSAccessibility", "NSParagraphStyle", "NSAlert", "NSButton"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFDictionary", "CFCGTypes"] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGSession", "CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation", "CGColor"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSData", "NSArray", "NSDictionary", "NSValue", "NSGeometry", "NSProcessInfo", "objc2-core-foundation"] }
