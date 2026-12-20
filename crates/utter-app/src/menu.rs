@@ -537,6 +537,7 @@ mod tests {
         let mut s = ready();
         s.dictation.key = DictationKey::LeftOption;
         s.dictation.mode = DictationMode::Tap;
+        s.dictation.live = DictationLive::Preview;
         s.idle_unload_minutes = 7;
         let menus = setting_menus(&s);
         let ticked: Vec<_> = menus
@@ -552,6 +553,7 @@ mod tests {
             [
                 ("dictation_key", "\"left_option\"", true),
                 ("dictation_mode", "\"tap\"", true),
+                ("dictation_live", "\"preview\"", true),
                 ("idle_unload_minutes", "7", false),
             ]
         );
