@@ -1439,6 +1439,13 @@ mod tests {
                 incomplete: false,
             })
         }
+        fn live(
+            &mut self,
+            _: &utter_engine::JobOptions,
+            _: &mut dyn utter_engine::LiveIo,
+        ) -> Result<utter_engine::LiveEnd, utter_engine::EngineError> {
+            unreachable!("doctor never transcribes live")
+        }
         fn unload(&mut self) {
             self.loaded = false;
         }
