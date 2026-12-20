@@ -835,6 +835,8 @@ impl Daemon {
             notifications: c.notifications,
             dictation: crate::app_status::DictationSettings {
                 on: c.dictation,
+                key: c.dictation_key,
+                mode: c.dictation_mode,
                 sounds: c.sounds,
                 output: c.dictation_output,
                 indicator: c.dictation_indicator,

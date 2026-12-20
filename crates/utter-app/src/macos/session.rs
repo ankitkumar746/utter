@@ -8,11 +8,12 @@ use std::time::{Duration, Instant, SystemTime};
 
 use objc2::runtime::AnyObject;
 use objc2_core_foundation::CFType;
-use objc2_core_graphics::{CGEventSource, CGEventSourceStateID};
+use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGEventType};
 use objc2_foundation::{NSDictionary, NSNumber, NSString};
 
-use crate::keys::right_option_held;
-use crate::ptt::Input;
+use super::keytap::TriggerKey;
+use crate::keys::held;
+use crate::ptt::{Counts, Input};
 
 /// The watch's period during a hold.
 const HELD_PERIOD: Duration = Duration::from_millis(50);
@@ -69,9 +70,21 @@ pub fn session() -> Session {
     }
 }
 
-/// Whether the session's flags say Right Option is down.
-fn key_held() -> bool {
-    right_option_held(CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState).0)
+/// Whether the session's flags say the trigger key is down.
+fn key_held(key: &TriggerKey) -> bool {
+    let flags = CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState).0;
+    held(flags, key.get())
+}
+
+/// macOS's running counts of key presses (modifier keys left out) and mouse button
+/// presses: numbers only, never which key or where. They need no permission.
+pub fn counts() -> Counts {
+    let count =
+        |ty| CGEventSource::counter_for_event_type(CGEventSourceStateID::HIDSystemState, ty);
+    Counts {
+        keys: count(CGEventType::KeyDown),
+        clicks: count(CGEventType::LeftMouseDown).wrapping_add(count(CGEventType::RightMouseDown)),
+    }
 }
 
 /// Starts the watch. While `active` (a hold is on) it sends `Tick` every 50 ms, and
@@ -81,7 +94,8 @@ fn key_held() -> bool {
 /// delay the first Tick).
 pub fn watch(
     active: Arc<AtomicBool>,
-    sink: impl Fn(Input) + Send + 'static,
+    key: TriggerKey,
+    sink: impl Fn(Input, Counts) + Send + 'static,
 ) -> Option<std::thread::Thread> {
     std::thread::Builder::new()
         .name("utter-watch".into())
@@ -99,12 +113,13 @@ pub fn watch(
                     continue;
                 }
                 let s = session();
+                let counts = counts();
                 if slept || s.locked || !s.on_console {
-                    sink(Input::SessionLost);
-                } else if !key_held() {
-                    sink(Input::KeyNotHeld);
+                    sink(Input::SessionLost, counts);
+                } else if !key_held(&key) {
+                    sink(Input::KeyNotHeld, counts);
                 }
-                sink(Input::Tick);
+                sink(Input::Tick, counts);
             }
         })
         .ok()

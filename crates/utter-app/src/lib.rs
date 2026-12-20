@@ -36,7 +36,7 @@ mod run {
         pub history: PathBuf,
         /// The state folder (crash guard, dictation state).
         pub state_dir: PathBuf,
-        /// The settings file ("Unload after" writes `idle_unload_minutes` to it).
+        /// The settings file (the settings submenus write to it).
         pub config_file: PathBuf,
     }
 

@@ -19,6 +19,6 @@
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>utter listens only while you hold Right Option.</string>
+	<string>utter listens only while you dictate.</string>
 </dict>
 </plist>

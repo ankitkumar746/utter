@@ -6,12 +6,14 @@ use std::path::PathBuf;
 
 use objc2_app_kit::NSPasteboard;
 use objc2_foundation::NSString;
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::menu::{
+    CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu,
+};
 use tray_icon::{TrayIcon, TrayIconBuilder};
 use utter_daemon::app_status::{AppStatus, DaemonPhase};
 use utter_daemon::daemon::ControlHandle;
 
-use crate::menu::{Change, Icon, MenuView, Pane, changes, unload_choices, view};
+use crate::menu::{Change, Icon, MenuView, Pane, SettingMenu, changes, setting_menus, view};
 
 /// AppKit's `NSPasteboardTypeString`. Reading the AppKit constant is an unsafe extern
 /// static, so the value is written out (the M0 spike checked it matches).
@@ -27,14 +29,48 @@ struct Ui {
     fix_pane: Option<Pane>,
     copy: MenuItem,
     quit: MenuItem,
-    /// "Unload after": its items and the minutes each one sets.
-    unload: Submenu,
-    unload_items: Vec<(CheckMenuItem, u32)>,
-    /// The `idle_unload_minutes` the submenu shows.
-    unload_shown: u32,
+    /// The submenus that set a setting.
+    settings: Vec<SettingUi>,
     /// The last daemon status, so a dictation change can redraw.
     last: AppStatus,
     shown: MenuView,
+}
+
+/// A settings submenu: what it shows and its items, one per choice.
+struct SettingUi {
+    submenu: Submenu,
+    items: Vec<CheckMenuItem>,
+    shown: SettingMenu,
+}
+
+impl SettingUi {
+    fn new(menu: SettingMenu) -> SettingUi {
+        let mut ui = SettingUi {
+            submenu: Submenu::new(menu.title, true),
+            items: Vec::new(),
+            shown: menu,
+        };
+        ui.fill();
+        ui
+    }
+
+    fn fill(&mut self) {
+        for item in self.items.drain(..) {
+            let _ = self.submenu.remove(&item);
+        }
+        for c in &self.shown.choices {
+            let item = CheckMenuItem::new(&c.label, c.enabled, c.checked, None);
+            let _ = self.submenu.append(&item);
+            self.items.push(item);
+        }
+    }
+
+    /// Ticks `value` (macOS has already changed the clicked item's own tick).
+    fn tick(&self, value: &str) {
+        for (item, c) in self.items.iter().zip(&self.shown.choices) {
+            item.set_checked(c.value == value);
+        }
+    }
 }
 
 /// The fix line's place: after the status and dictation lines.
@@ -79,19 +115,17 @@ pub fn build(
     let fix = MenuItem::new("", true, None);
     let copy = MenuItem::new("Copy last transcript", shown.copy_enabled, None);
     let quit = MenuItem::new("Quit utter", shown.quit_enabled, None);
-    let unload = Submenu::new("Unload after", true);
-    let unload_items = fill_unload(&unload, first.idle_unload_minutes);
+    let settings: Vec<SettingUi> = setting_menus(first).map(SettingUi::new).into();
     let menu = Menu::new();
-    menu.append_items(&[
-        &status,
-        &dictation,
-        &PredefinedMenuItem::separator(),
-        &unload,
-        &copy,
-        &PredefinedMenuItem::separator(),
-        &quit,
-    ])
-    .map_err(|e| format!("menu: {e}"))?;
+    let (first_line, second_line) = (
+        PredefinedMenuItem::separator(),
+        PredefinedMenuItem::separator(),
+    );
+    let mut items: Vec<&dyn IsMenuItem> = vec![&status, &dictation, &first_line];
+    items.extend(settings.iter().map(|s| &s.submenu as &dyn IsMenuItem));
+    items.extend([&copy as &dyn IsMenuItem, &second_line, &quit]);
+    menu.append_items(&items)
+        .map_err(|e| format!("menu: {e}"))?;
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu.clone()))
         .with_tooltip("utter")
@@ -119,34 +153,16 @@ pub fn build(
             if let Some(pane) = pane {
                 open_pane(pane);
             }
-        } else if let Some(minutes) = unload_clicked(&e) {
+        } else if let Some((key, value)) = setting_clicked(&e) {
             // Show the choice at once; the daemon applies the file within about 2 s.
-            UI.with(|ui| {
-                if let Some(ui) = ui.borrow().as_ref() {
-                    for (item, m) in &ui.unload_items {
-                        item.set_checked(*m == minutes);
-                    }
-                }
-            });
+            tick(key, Some(&value));
             let file = config_file.clone();
             // Writing the settings file is file work: not on the main thread.
             std::thread::spawn(move || {
-                if let Err(e) = utter_core::config::set_setting(
-                    &file,
-                    "idle_unload_minutes",
-                    &minutes.to_string(),
-                ) {
-                    eprintln!("utter: could not save idle_unload_minutes ({e})");
+                if let Err(e) = utter_core::config::set_setting(&file, key, &value) {
+                    eprintln!("utter: could not save {key} ({e})");
                     // Put the tick back on the value still in use.
-                    dispatch2::DispatchQueue::main().exec_async(|| {
-                        UI.with(|ui| {
-                            if let Some(ui) = ui.borrow().as_ref() {
-                                for (item, m) in &ui.unload_items {
-                                    item.set_checked(*m == ui.last.idle_unload_minutes);
-                                }
-                            }
-                        });
-                    });
+                    dispatch2::DispatchQueue::main().exec_async(move || tick(key, None));
                 }
             });
         } else if e.id == copy_id {
@@ -174,9 +190,7 @@ pub fn build(
             fix_pane: None,
             copy,
             quit,
-            unload,
-            unload_items,
-            unload_shown: first.idle_unload_minutes,
+            settings,
             last: first.clone(),
             shown: MenuView {
                 fix: None,
@@ -192,6 +206,12 @@ pub fn update(next: &AppStatus) {
     UI.with(|ui| {
         if let Some(ui) = ui.borrow_mut().as_mut() {
             ui.last = next.clone();
+            for (menu, wanted) in ui.settings.iter_mut().zip(setting_menus(&ui.last)) {
+                if menu.shown != wanted {
+                    menu.shown = wanted;
+                    menu.fill();
+                }
+            }
         }
     });
     refresh();
@@ -224,39 +244,32 @@ pub fn refresh() {
             }
         }
         ui.shown = wanted;
-        if ui.last.idle_unload_minutes != ui.unload_shown {
-            for (item, _) in ui.unload_items.drain(..) {
-                let _ = ui.unload.remove(&item);
-            }
-            ui.unload_items = fill_unload(&ui.unload, ui.last.idle_unload_minutes);
-            ui.unload_shown = ui.last.idle_unload_minutes;
+    });
+}
+
+/// Ticks `value` in the submenu for setting `key`; `None`: the value in use.
+fn tick(key: &str, value: Option<&str>) {
+    UI.with(|ui| {
+        let ui = ui.borrow();
+        let Some(menu) = ui
+            .as_ref()
+            .and_then(|ui| ui.settings.iter().find(|m| m.shown.key == key))
+        else {
+            return;
+        };
+        let in_use = menu.shown.choices.iter().find(|c| c.checked);
+        if let Some(value) = value.or(in_use.map(|c| c.value.as_str())) {
+            menu.tick(value);
         }
     });
 }
 
-/// Adds the "Unload after" choices for `current` minutes to `submenu`. A value set by
-/// command that is not a choice is shown checked but cannot be clicked.
-fn fill_unload(submenu: &Submenu, current: u32) -> Vec<(CheckMenuItem, u32)> {
-    let fixed = unload_choices(0).len() - 1;
-    unload_choices(current)
-        .into_iter()
-        .enumerate()
-        .map(|(i, (label, minutes, checked))| {
-            let item = CheckMenuItem::new(label, i <= fixed, checked, None);
-            let _ = submenu.append(&item);
-            (item, minutes)
-        })
-        .collect()
-}
-
-/// The minutes of the "Unload after" choice `e` clicked, if it was one.
-fn unload_clicked(e: &MenuEvent) -> Option<u32> {
+/// The setting and the value of the submenu choice `e` clicked, if it was one.
+fn setting_clicked(e: &MenuEvent) -> Option<(&'static str, String)> {
     UI.with(|ui| {
-        ui.borrow().as_ref().and_then(|ui| {
-            ui.unload_items
-                .iter()
-                .find(|(item, _)| item.id() == &e.id)
-                .map(|(_, minutes)| *minutes)
+        ui.borrow().as_ref()?.settings.iter().find_map(|m| {
+            let i = m.items.iter().position(|item| item.id() == &e.id)?;
+            Some((m.shown.key, m.shown.choices.get(i)?.value.clone()))
         })
     })
 }

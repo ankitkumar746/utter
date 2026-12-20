@@ -1,5 +1,6 @@
 //! The macOS side: thin calls, no decisions. Safe calls only (plan C10).
 
+pub mod awake;
 pub mod dictation;
 pub mod indicator;
 pub mod keyboard_layout;

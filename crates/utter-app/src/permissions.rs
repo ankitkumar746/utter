@@ -39,7 +39,7 @@ pub struct Permissions {
     pub build: String,
     /// Recording from the microphone.
     pub microphone: Grant,
-    /// Seeing Right Option (Input Monitoring).
+    /// Seeing the trigger key (Input Monitoring).
     pub input_monitoring: Grant,
     /// Pressing ⌘V for you (Accessibility).
     pub post_events: Grant,

@@ -1,4 +1,4 @@
-//! Runs the dictation flow on the main thread with the real parts: the key taps, the
+//! Runs the dictation flow on the main thread with the real parts: the key tap, the
 //! watch, the microphone, the daemon channel, the clipboard and the sounds. Every event
 //! is handed to the main queue, so the flow runs on one thread only.
 
@@ -13,7 +13,8 @@ use tokio::sync::{mpsc, oneshot};
 use utter_daemon::app_status::{AppStatus, DictationSettings};
 use utter_daemon::dictation::{DictationError, DictationMsg};
 
-use super::keytap::{self, KeyTap, TapError};
+use super::awake::Awake;
+use super::keytap::{self, TapError, TriggerKey};
 use super::mic::Mic;
 use super::pasteboard::General;
 use super::post::Keys;
@@ -23,9 +24,9 @@ use crate::indicator::{self, Show};
 use crate::menu::Dictation as MenuDictation;
 use crate::output::{Pasteboard, Poster};
 use crate::permissions::{self, Grant, Permissions};
+use crate::ptt::{Counts, Input};
 
 struct MacEnv {
-    tap: KeyTap,
     mic: Mic,
     daemon: mpsc::Sender<DictationMsg>,
     rt: tokio::runtime::Handle,
@@ -43,9 +44,6 @@ impl Env for MacEnv {
     }
     fn mic_discard(&mut self) {
         self.mic.discard();
-    }
-    fn keydown_tap(&mut self, on: bool) {
-        self.tap.grace(on);
     }
     fn play(&mut self, sound: Sound) {
         sounds::play(sound);
@@ -86,6 +84,8 @@ impl Env for MacEnv {
 struct Running {
     flow: Flow,
     env: MacEnv,
+    /// The trigger key, as the tap and the watch know it.
+    key: TriggerKey,
     /// Where permissions.json goes, and what it last said.
     state_dir: PathBuf,
     granted: Option<Permissions>,
@@ -95,6 +95,8 @@ struct Running {
     watch: Option<std::thread::Thread>,
     /// The dictation settings last applied.
     settings: DictationSettings,
+    /// Keeps the screen awake while a tap's recording runs.
+    awake: Option<Awake>,
     /// The failure whose message timer is set.
     message_for: Option<Instant>,
 }
@@ -106,8 +108,8 @@ thread_local! {
 /// The key tap gave up (macOS switched it off too often, or access was taken away).
 static TAP_STOPPED: AtomicBool = AtomicBool::new(false);
 
-/// A microphone failure for hold `id`, ignored when that hold is already over.
-fn mic_failed(id: u64, e: MicError) {
+/// What the microphone did in recording `id`, ignored when that one is already over.
+fn mic_event(id: u64, event: Event) {
     DispatchQueue::main().exec_async(move || {
         let current = RUNNING.with(|r| {
             r.borrow()
@@ -115,7 +117,7 @@ fn mic_failed(id: u64, e: MicError) {
                 .is_some_and(|r| r.env.mic.is_current(id))
         });
         if current {
-            handle(Event::MicFailed(e));
+            handle(event);
         }
     });
 }
@@ -126,6 +128,12 @@ fn send(event: Event) {
 }
 
 fn handle(event: Event) {
+    // A modifier pressed for something else, with no key or recording on: nothing to do.
+    if matches!(event, Event::Key(Input::OtherKey, _))
+        && RUNNING.with(|r| r.borrow().as_ref().is_some_and(|r| !r.flow.key_active()))
+    {
+        return;
+    }
     let failed_now = RUNNING.with(|r| {
         let mut r = r.borrow_mut();
         let r = r.as_mut()?;
@@ -135,6 +143,14 @@ fn handle(event: Event) {
         r.flow.handle(&mut r.env, event, now);
         let active = r.flow.key_active();
         r.active.store(active, Ordering::SeqCst);
+        if !r.flow.latched() {
+            r.awake = None;
+        } else if r.awake.is_none() {
+            r.awake = Some(Awake::begin());
+        }
+        if !active {
+            r.key.set(r.settings.key);
+        }
         if active
             && !was_active
             && let Some(w) = &r.watch
@@ -195,9 +211,10 @@ pub fn menu_state() -> MenuDictation {
     RUNNING.with(|r| match r.borrow().as_ref() {
         Some(r) => MenuDictation {
             phase: Some(r.flow.phase()),
+            latched: r.flow.latched(),
             recent_failure: r.flow.recent_failure(Instant::now()),
             unsent: r.flow.unsent().is_some(),
-            keys: true,
+            keys: objc2_core_graphics::CGPreflightListenEventAccess(),
             microphone: r
                 .granted
                 .as_ref()
@@ -256,15 +273,21 @@ pub fn start(
     let _ = permissions::write(&state_dir, &granted());
     // No prompt here: `utter setup` asks for every permission before utter starts, and
     // the menu's fix line opens Settings (user, 2026-12-12).
-    let tap = keytap::start(Arc::new(|input| send(Event::Key(input))), |_why| {
-        // Holds no longer start; the menu says dictation needs access or a restart.
-        TAP_STOPPED.store(true, Ordering::SeqCst);
-        DispatchQueue::main().exec_async(|| {
-            shutdown();
-            super::tray::refresh();
-        });
-    })?;
-    let mic = Mic::start(Arc::new(mic_failed));
+    let key = TriggerKey::new(first.dictation.key);
+    keytap::start(
+        key.clone(),
+        Arc::new(|input, counts| send(Event::Key(input, counts))),
+        |_why| {
+            // The key no longer works; the menu says dictation needs access or a restart.
+            // A hold is dropped; a tap's recording is typed.
+            TAP_STOPPED.store(true, Ordering::SeqCst);
+            send(Event::Key(Input::TapGone, Counts::default()));
+        },
+    )?;
+    let mic = Mic::start(
+        Arc::new(|id| mic_event(id, Event::MicReady)),
+        Arc::new(|id, e| mic_event(id, Event::MicFailed(e))),
+    );
     // Built now, hidden, inside the menu's crash guard (a crash here turns the menu bar
     // app off for the next start, rather than at every dictation).
     if let Some(mtm) = objc2::MainThreadMarker::new() {
@@ -272,22 +295,25 @@ pub fn start(
         super::indicator::set_capturable(first.dictation.capturable);
     }
     let active = Arc::new(AtomicBool::new(false));
-    let watch = session::watch(active.clone(), |input| send(Event::Key(input)));
+    let watch = session::watch(active.clone(), key.clone(), |input, counts| {
+        send(Event::Key(input, counts));
+    });
     let mut running = Running {
         flow: Flow::default(),
         env: MacEnv {
-            tap,
             mic,
             daemon,
             rt,
             pasteboard: General,
             keys: Keys,
         },
+        key,
         active,
         watch,
         state_dir,
         granted: None,
         settings: first.dictation,
+        awake: None,
         message_for: None,
     };
     running.refresh_permissions();

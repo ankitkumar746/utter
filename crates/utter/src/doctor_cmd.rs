@@ -171,7 +171,7 @@ fn permission_findings(
             Pane::Microphone,
             needs.dictation,
             false,
-            "the microphone (to record while you hold Right Option)",
+            "the microphone (to record while you dictate)",
         ),
         (
             "keys",
@@ -179,7 +179,7 @@ fn permission_findings(
             Pane::InputMonitoring,
             needs.dictation,
             true,
-            "Input Monitoring (to notice Right Option)",
+            "Input Monitoring (to notice the trigger key)",
         ),
         (
             "typing",

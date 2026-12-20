@@ -89,10 +89,12 @@ fine print and troubleshooting.
 
 Hold **Right Option** and speak; let go and utter types the text.
 
-- A quick tap, or Right Option used in a shortcut (⌥←), does nothing. Left Option never
-  dictates.
+- Prefer another key? Right Command, Fn or Left Option: pick it in the menu. For long
+  dictations, choose tap to start, tap to stop instead of holding.
+- A quick tap while in hold mode, or the key used in a shortcut (⌥←), does nothing.
 - Sounds say when it is listening, when it stops, and when something went wrong.
-- Password fields are never recorded.
+- Password fields are never recorded: utter does not start in one, and stops if one takes
+  focus.
 - To type, utter pastes the text and puts your clipboard back half a second later.
   `utter config set dictation_output clipboard` only copies it instead.
 
@@ -100,11 +102,11 @@ Dictation needs three macOS permissions, which `utter setup` asks for:
 
 | Permission | Why |
 |---|---|
-| Microphone | to record while you hold the key |
-| Input Monitoring | to notice Right Option (and nothing else you type) |
+| Microphone | to record while you dictate |
+| Input Monitoring | to notice the trigger key (never which other keys you type) |
 | Accessibility | to press ⌘V once per dictation; without it the text is left on the clipboard |
 
-**Right Option does nothing?** Switch utter on under System Settings › Privacy &
+**The trigger key does nothing?** Switch utter on under System Settings › Privacy &
 Security › Input Monitoring, then run `utter restart`. More in
 [troubleshooting](docs/guide.md#when-something-is-wrong).
 
@@ -127,7 +129,7 @@ app; [openapi.json](docs/openapi.json) describes it for tools.
 ## Privacy and security
 
 - Recordings and text stay on your Mac; the log has times and lengths, never audio or text.
-- The microphone is open only while you hold Right Option.
+- The microphone is open only while you dictate.
 - Only your macOS user can reach utter's socket, and each app needs a token you can revoke.
 - The speech worker runs in a macOS sandbox: no network, no access to your files, the
   microphone, the keyboard or the clipboard. `utter doctor` checks it.

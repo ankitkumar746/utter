@@ -155,9 +155,9 @@ pub fn setup(
     }
     if left.is_empty() {
         let try_it = if ready {
-            " Try it: hold Right Option in any text field and speak."
+            format!(" Try it: {}", how_to(ctx.home).0)
         } else {
-            ""
+            String::new()
         };
         writeln!(
             ctx.out,
@@ -169,10 +169,27 @@ pub fn setup(
     Ok(())
 }
 
+/// How to dictate with the settings now: an invitation, and the same as a description.
+fn how_to(home: &utter_core::paths::UtterHome) -> (String, String) {
+    use utter_core::config::{Config, DictationMode, load_config};
+    let c = load_config(&home.config_file()).unwrap_or_else(|_| Config::default());
+    let key = c.dictation_key.name();
+    match c.dictation_mode {
+        DictationMode::Hold => (
+            format!("hold {key} in any text field and speak."),
+            format!("hold {key}, speak, release"),
+        ),
+        DictationMode::Tap => (
+            format!("tap {key} in any text field, speak, and tap it again."),
+            format!("tap {key}, speak, tap it again"),
+        ),
+    }
+}
+
 /// One of dictation's macOS permissions, in the order setup asks for them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Perm {
-    /// Seeing Right Option.
+    /// Seeing the trigger key.
     InputMonitoring,
     /// Recording.
     Microphone,
@@ -242,7 +259,8 @@ pub fn permission_steps(
     }
     writeln!(
         ctx.out,
-        "Dictation: hold Right Option, speak, release; the text is typed where your cursor is. macOS needs three permissions for it."
+        "Dictation: {}; the text is typed where your cursor is. macOS needs three permissions for it.",
+        how_to(ctx.home).1
     )?;
     let Some(helper) = g.helper.as_mut() else {
         writeln!(
@@ -275,12 +293,12 @@ pub fn permission_steps(
         let (name, what, pane) = match which {
             Perm::InputMonitoring => (
                 "Input Monitoring",
-                "to notice Right Option",
+                "to notice the trigger key",
                 Pane::InputMonitoring,
             ),
             Perm::Microphone => (
                 "Microphone",
-                "to record while you hold it",
+                "to record while you dictate",
                 Pane::Microphone,
             ),
             Perm::Accessibility => (
@@ -514,6 +532,22 @@ mod tests {
             .expect("config")
             .model
             .map(|m| m.as_str().to_owned())
+    }
+
+    #[test]
+    fn the_instructions_follow_the_trigger_key_and_mode() {
+        let (_d, home) = home();
+        assert_eq!(how_to(&home).1, "hold Right Option, speak, release");
+        home.ensure().expect("home");
+        std::fs::write(
+            home.config_file(),
+            "dictation_key = \"fn\"\ndictation_mode = \"tap\"\n",
+        )
+        .expect("write");
+        assert_eq!(
+            how_to(&home).0,
+            "tap Fn in any text field, speak, and tap it again."
+        );
     }
 
     #[test]
