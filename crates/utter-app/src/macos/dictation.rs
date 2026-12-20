@@ -62,6 +62,7 @@ impl Env for MacEnv {
         let (reply, answer) = oneshot::channel();
         let msg = DictationMsg::Transcribe {
             audio: Arc::from(wav),
+            live: None,
             reply,
         };
         if self.daemon.try_send(msg).is_err() {
