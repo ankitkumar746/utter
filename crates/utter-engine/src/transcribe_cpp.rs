@@ -58,6 +58,9 @@ impl TranscribeCpp {
     /// messages would go to stderr, which the daemon discards anyway).
     pub fn new() -> TranscribeCpp {
         transcribe_cpp::disable_logging();
+        // The first device query builds the engine's device list. Do it here, on the one
+        // thread, before the worker's memory reporter starts reading it from another.
+        let _ = metal_in_use();
         TranscribeCpp::default()
     }
 
