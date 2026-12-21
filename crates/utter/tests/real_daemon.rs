@@ -271,7 +271,11 @@ fn real_daemon_self_tests_then_transcribes_with_trimming() {
     let (ok, out, err) = cli(&["status"]);
     assert!(ok, "{err}");
     assert!(out.contains(": ready") && out.contains(MODEL), "{out}");
-    assert!(out.contains("graphics about"), "{out}");
+    // The worker reports the graphics memory it holds: at least the model, measured.
+    assert!(
+        out.contains(" + graphics ") && !out.contains("estimate"),
+        "{out}"
+    );
     let (ok, out, err) = cli(&["log", "--tail", "3"]);
     assert!(ok && out.contains("transcribe_done"), "{out}{err}");
     eprintln!("status:\n{}", cli(&["status"]).1);
