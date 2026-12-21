@@ -39,6 +39,65 @@ pub fn trim<T: Copy + Default>(
     (out, speech)
 }
 
+/// Recordings longer than this are transcribed in pieces: the engine's working memory
+/// grows with the length of what it hears at once (about 4 MB a second on the GPU).
+pub const PIECE_MAX: usize = 30 * 16_000;
+
+/// Where to cut `audio` (16 kHz) into pieces of at most [`PIECE_MAX`]: at its quietest
+/// moment between 20 and 30 seconds into each piece, never leaving less than 10
+/// seconds for the last one. Empty when it fits in one piece.
+pub fn cuts(audio: &[f32]) -> Vec<usize> {
+    const MIN: usize = 20 * 16_000;
+    const LAST: usize = 10 * 16_000;
+    /// Loudness is compared over 100 ms, every 25 ms.
+    const WINDOW: usize = 1_600;
+    const STEP: usize = 400;
+    let mut out = Vec::new();
+    let mut start = 0;
+    while audio.len() - start > PIECE_MAX {
+        let first = start + MIN;
+        let last = ((start + PIECE_MAX).min(audio.len() - LAST) - WINDOW).max(first);
+        // Running sums of squares over the 10 seconds searched, so each window's
+        // loudness is one subtraction.
+        let mut energy = Vec::with_capacity(last + WINDOW - first + 1);
+        energy.push(0.0_f64);
+        for &s in &audio[first..last + WINDOW] {
+            let sum = energy.last().copied().unwrap_or(0.0);
+            energy.push(sum + f64::from(s) * f64::from(s));
+        }
+        let loudness = |w: usize| energy[w - first + WINDOW] - energy[w - first];
+        let windows = (first..=last).step_by(STEP);
+        let quietest = windows
+            .clone()
+            .map(loudness)
+            .min_by(f64::total_cmp)
+            .unwrap_or(0.0);
+        // The middle of the first quietest stretch (a pause of silence ties throughout).
+        let mut stretch = windows
+            .skip_while(|&w| loudness(w) > quietest)
+            .take_while(|&w| loudness(w) <= quietest);
+        let from = stretch.next().unwrap_or(first);
+        let to = stretch.last().unwrap_or(from);
+        start = ((from + to) / 2 + WINDOW / 2).min(audio.len() - LAST);
+        out.push(start);
+    }
+    out
+}
+
+/// The text of the pieces, in order, one space between them. A single piece is kept
+/// exactly as the model wrote it.
+pub fn join_pieces(texts: &[String]) -> String {
+    if let [one] = texts {
+        return one.clone();
+    }
+    texts
+        .iter()
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// The language hint to pass to the engine: the requested one if the model lists it
 /// (case-insensitive), else its base language (`en-US` -> `en`) if listed, else none.
 /// The engine refuses a hint it does not list, so anything else is not passed.
@@ -78,6 +137,78 @@ mod tests {
 
     fn langs(l: &[&str]) -> Vec<String> {
         l.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    const S: usize = 16_000;
+
+    /// Steady sound, with silence over the given ranges (in seconds).
+    fn speech(secs: f64, quiet: &[(f64, f64)]) -> Vec<f32> {
+        (0..(secs * S as f64) as usize)
+            .map(|i| {
+                let t = i as f64 / S as f64;
+                if quiet.iter().any(|&(a, b)| t >= a && t < b) {
+                    0.0
+                } else {
+                    0.3 * ((i % 37) as f32 / 37.0 - 0.5)
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pieces_join_with_one_space() {
+        let t = |v: &[&str]| join_pieces(&v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        assert_eq!(
+            t(&["So we met.", " Then we left. "]),
+            "So we met. Then we left."
+        );
+        assert_eq!(t(&["one", "", "  ", "two"]), "one two");
+        assert_eq!(
+            t(&[" Hello there."]),
+            " Hello there.",
+            "one piece: as the model wrote it"
+        );
+        assert_eq!(t(&[]), "");
+    }
+
+    #[test]
+    fn up_to_thirty_seconds_is_one_piece() {
+        assert!(cuts(&speech(30.0, &[])).is_empty());
+        assert!(cuts(&speech(2.0, &[])).is_empty());
+        assert!(cuts(&[]).is_empty());
+    }
+
+    #[test]
+    fn long_audio_is_cut_in_its_pauses() {
+        let audio = speech(70.0, &[(24.8, 25.2), (51.0, 51.4)]);
+        let found: Vec<f64> = cuts(&audio).iter().map(|&c| c as f64 / S as f64).collect();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!((found[0] - 25.0).abs() < 0.1, "{found:?}");
+        assert!((found[1] - 51.2).abs() < 0.1, "{found:?}");
+    }
+
+    #[test]
+    fn pieces_are_20_to_30_seconds_and_the_last_at_least_10() {
+        let lengths = [30.5, 31.0, 45.0, 60.0, 61.0, 125.9, 295.0, 300.0]
+            .map(|secs| (secs * S as f64) as usize);
+        for len in lengths
+            .into_iter()
+            .chain([30 * S + 1, 30 * S + 799, 60 * S + 1])
+        {
+            let audio = speech(len as f64 / S as f64 + 1e-6, &[]);
+            assert_eq!(audio.len(), len);
+            let secs = len as f64 / S as f64;
+            let mut edges = vec![0];
+            edges.extend(cuts(&audio));
+            edges.push(audio.len());
+            let lengths: Vec<usize> = edges.windows(2).map(|w| w[1] - w[0]).collect();
+            let (last, rest) = lengths.split_last().expect("pieces");
+            assert!(*last >= 10 * S && *last <= 30 * S, "{secs} s: {lengths:?}");
+            assert!(
+                rest.iter().all(|&l| (20 * S..=30 * S).contains(&l)),
+                "{secs} s: {lengths:?}"
+            );
+        }
     }
 
     #[test]

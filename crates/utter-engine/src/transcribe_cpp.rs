@@ -9,7 +9,7 @@ use transcribe_cpp::{
     StreamExtension, StreamOptions, TimestampKind, VadOptions, VadSession,
 };
 
-use crate::prep::{pick_language, reply_language, trim};
+use crate::prep::{cuts, join_pieces, pick_language, reply_language, trim};
 use crate::{
     Engine, EngineError, EngineInfo, JobOptions, LiveEnd, LiveInput, LiveIo, LoadSpec, Transcript,
     WorkerText,
@@ -190,28 +190,39 @@ impl Engine for TranscribeCpp {
             timestamps: TimestampKind::None,
             ..RunOptions::default()
         };
-        let (result, incomplete) = match loaded.session.run(&audio, &run) {
-            Ok(t) => (t, false),
-            Err(e) => match (e.kind(), e.partial()) {
-                (ErrorKind::OutputTruncated | ErrorKind::OutputRepetition, Some(partial)) => {
-                    (partial.clone(), true)
-                }
-                (
-                    ErrorKind::InputTooLong | ErrorKind::InputTooShort | ErrorKind::InvalidArgument,
-                    _,
-                ) => {
-                    return Err(EngineError::BadAudio(text(&e)));
-                }
-                _ => return Err(EngineError::Internal(text(&e))),
-            },
-        };
+        // A long recording goes in pieces cut at pauses, which keeps the engine's working
+        // memory to that of 30 seconds (a 5-minute pass at once needs 1.2 GB more).
+        let mut edges = vec![0];
+        edges.extend(cuts(&audio));
+        edges.push(audio.len());
+        let mut texts = Vec::with_capacity(edges.len() - 1);
+        let mut detected = None;
+        let mut incomplete = false;
+        for piece in edges.windows(2) {
+            let result = match loaded.session.run(&audio[piece[0]..piece[1]], &run) {
+                Ok(t) => t,
+                Err(e) => match (e.kind(), e.partial()) {
+                    (ErrorKind::OutputTruncated | ErrorKind::OutputRepetition, Some(partial)) => {
+                        incomplete = true;
+                        partial.clone()
+                    }
+                    (
+                        ErrorKind::InputTooLong
+                        | ErrorKind::InputTooShort
+                        | ErrorKind::InvalidArgument,
+                        _,
+                    ) => {
+                        return Err(EngineError::BadAudio(text(&e)));
+                    }
+                    _ => return Err(EngineError::Internal(text(&e))),
+                },
+            };
+            detected = detected.or(result.language);
+            texts.push(result.text);
+        }
         Ok(Transcript {
-            raw: result.text,
-            lang: reply_language(
-                result.language.as_deref(),
-                language.as_deref(),
-                &loaded.languages,
-            ),
+            raw: join_pieces(&texts),
+            lang: reply_language(detected.as_deref(), language.as_deref(), &loaded.languages),
             hints_used,
             speech_ms,
             incomplete,
