@@ -17,11 +17,12 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::queue::{Missed, Permit, Queue, Who};
@@ -365,6 +366,29 @@ pub struct Supervisor {
     /// The single job slot and the requests waiting for it.
     queue: Queue,
     snapshot: Arc<ArcSwap<HealthSnapshot>>,
+    memory: Arc<WorkerMemory>,
+}
+
+/// What the memory guard needs to know about the worker beyond its footprint.
+#[derive(Debug, Default)]
+pub struct WorkerMemory {
+    /// The graphics memory it last reported, in bytes (0 before a report or after it
+    /// ended).
+    graphics: AtomicU64,
+    /// The size of the model file it loads or has loaded, in bytes.
+    model: AtomicU64,
+}
+
+impl WorkerMemory {
+    /// The graphics memory the worker last reported, in bytes.
+    pub fn graphics(&self) -> u64 {
+        self.graphics.load(Ordering::SeqCst)
+    }
+
+    /// The size of the model it loads or has loaded, in bytes (0 if none or unknown).
+    pub fn model(&self) -> u64 {
+        self.model.load(Ordering::SeqCst)
+    }
 }
 
 type Reply<T> = oneshot::Sender<Result<T, JobError>>;
@@ -429,7 +453,14 @@ impl Supervisor {
             sandbox_check: SandboxCheck::NotRun,
         }));
         let sandbox_on = cfg.sandbox.is_some();
+        let memory = Arc::new(WorkerMemory::default());
+        if let Some(m) = &cfg.model {
+            memory
+                .model
+                .store(file_size(&m.model_path), Ordering::SeqCst);
+        }
         let owner = Owner {
+            memory: memory.clone(),
             sandbox: cfg.sandbox,
             sandbox_on,
             loaded_in_sandbox: false,
@@ -472,7 +503,13 @@ impl Supervisor {
             urgent,
             queue: Queue::new(10),
             snapshot,
+            memory,
         }
+    }
+
+    /// The worker's graphics memory and its model's size, for the memory guard.
+    pub fn memory(&self) -> &WorkerMemory {
+        &self.memory
     }
 
     /// The job slot and the line of requests waiting for it.
@@ -773,6 +810,7 @@ struct Worker {
 }
 
 struct Owner {
+    memory: Arc<WorkerMemory>,
     sandbox: Option<crate::sandbox::Setup>,
     /// The `worker_sandbox` setting (only with a setup).
     sandbox_on: bool,
@@ -1870,7 +1908,8 @@ impl Owner {
             }
         };
         let (frames_tx, frames) = mpsc::channel(4);
-        tokio::spawn(read_frames(stdout, frames_tx));
+        self.memory.graphics.store(0, Ordering::SeqCst);
+        tokio::spawn(read_frames(stdout, frames_tx, self.memory.clone()));
         let pid = child.id();
         self.worker = Some(Worker {
             child,
@@ -1889,6 +1928,10 @@ impl Owner {
     /// A well-formed hello with another protocol version means another build of utter;
     /// anything else first is a fault, counted as a crash.
     async fn load_step(&mut self, spec: &LoadSpec) -> LoadStep {
+        // The limits sit on top of the model: known before it loads, so a load is guarded.
+        self.memory
+            .model
+            .store(file_size(&spec.model_path), Ordering::SeqCst);
         let Some(w) = self.worker.as_mut() else {
             return LoadStep::Died;
         };
@@ -2216,8 +2259,22 @@ impl Owner {
 
 /// Reads frames from the worker's stdout into a channel, so the owner can wait on them
 /// in `select!` safely. Ends at the end of the stream; a bad frame is passed on as
-/// `Err` and ends it too.
-async fn read_frames(mut out: ChildStdout, frames: mpsc::Sender<Result<FromWorker, ()>>) {
+/// `Err` and ends it too. Memory reports are kept in `memory`, not passed on: they come
+/// at any time and answer nothing.
+async fn read_frames<R: tokio::io::AsyncRead + Unpin>(
+    mut out: R,
+    frames: mpsc::Sender<Result<FromWorker, ()>>,
+    memory: Arc<WorkerMemory>,
+) {
+    read_frames_into(&mut out, &frames, &memory).await;
+    memory.graphics.store(0, Ordering::SeqCst);
+}
+
+async fn read_frames_into<R: tokio::io::AsyncRead + Unpin>(
+    out: &mut R,
+    frames: &mpsc::Sender<Result<FromWorker, ()>>,
+    memory: &WorkerMemory,
+) {
     loop {
         let mut len = [0u8; 4];
         if out.read_exact(&mut len).await.is_err() {
@@ -2233,11 +2290,20 @@ async fn read_frames(mut out: ChildStdout, frames: mpsc::Sender<Result<FromWorke
             }
             Err(_) => Err(()),
         };
+        if let Ok(FromWorker::Memory { gpu_bytes }) = frame {
+            memory.graphics.store(gpu_bytes, Ordering::SeqCst);
+            continue;
+        }
         let bad = frame.is_err();
         if frames.send(frame).await.is_err() || bad {
             return;
         }
     }
+}
+
+/// A file's size in bytes, 0 if it cannot be read.
+fn file_size(path: &Path) -> u64 {
+    std::fs::metadata(path).map_or(0, |m| m.len())
 }
 
 async fn wait_exit(worker: &mut Option<Worker>) -> io::Result<ExitStatus> {

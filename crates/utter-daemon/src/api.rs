@@ -340,8 +340,10 @@ fn status(app: &App, req: &Request<Incoming>) -> Resp {
             "daemon_peak_mb": daemon.map(|f| mb(f.peak)),
             "worker_mb": worker.map(|f| mb(f.now)),
             "worker_peak_mb": worker.map(|f| mb(f.peak)),
-            "target_mb": mb(settings.memory.target),
-            "limit_mb": mb(settings.memory.limit),
+            // The settings are on top of the model; these are the totals in force.
+            "target_mb": mb(app.supervisor.memory().model().saturating_add(settings.memory.target)),
+            "limit_mb": mb(app.supervisor.memory().model().saturating_add(settings.memory.limit)),
+            "graphics_mb": mb(app.supervisor.memory().graphics()),
             "pressure": crate::memory::pressure().as_str(),
         },
         "speed": {

@@ -264,7 +264,7 @@ transcriptions and `utter status` says what is wrong.
 | `notifications` | true | A macOS notification when utter has a problem |
 | `log_level` | info | Lowest level written to the log |
 | `log_max_files`, `log_max_size_mb` | 5, 5 | Log files kept, and the size of each |
-| `memory_target_mb`, `memory_limit_mb` | 450, 1536 | The speech worker's normal ceiling, and the limit above which it is ended |
+| `memory_target_mb`, `memory_limit_mb` | 600, 1300 | MB on top of the model's size: the speech worker's normal ceiling (above it, one log line), and the limit above which it is ended. Both count its graphics memory |
 | `max_connections` | 3 | Connections that may wait to send their request at once |
 | `max_queued` | 10 | App requests that may wait for their turn at once (1 to 10) |
 | `worker_sandbox` | true | Run the speech worker in its sandbox (see [Privacy and security](#privacy-and-security)); keep it on |
@@ -277,6 +277,9 @@ utter was last used. If you are at the Mac then, it stays loaded longer, once: u
 `idle_unload_active_percent` of that time (150 % = 1.5 ×, so 7.5 minutes by default).
 utter reads only how many seconds ago a key or the pointer was used, never which key or
 where. When macOS is critically short of memory, the model is unloaded at once.
+If the speech worker itself runs away (its own memory plus its graphics memory more than
+`memory_limit_mb` above the model's size), it is ended, and utter starts a new one after a
+short pause.
 The count appears to pause while the Mac sleeps, so the model may still be loaded when you
 wake it. `utter status` shows when the next unload is due (the later time, once it has been put off).
 

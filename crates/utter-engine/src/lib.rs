@@ -56,6 +56,14 @@ pub trait Engine: Send {
     fn live(&mut self, opts: &JobOptions, io: &mut dyn LiveIo) -> Result<LiveEnd, EngineError>;
     /// Drops the loaded model, if any.
     fn unload(&mut self);
+    /// A function that reads the graphics memory the engine holds now, in bytes, from
+    /// any thread (`None` if it cannot tell). The default cannot.
+    fn gpu_reader(&self) -> fn() -> Option<u64> {
+        fn unknown() -> Option<u64> {
+            None
+        }
+        unknown
+    }
 }
 
 /// What a live job's input yields next. `Debug` shows only how many samples.

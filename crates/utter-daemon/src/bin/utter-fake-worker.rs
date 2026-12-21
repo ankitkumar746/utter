@@ -3,7 +3,8 @@
 //!
 //! Behaviour is chosen by the test:
 //! - the model file name: `fail-load`, `crash-load`, `hang-load`, `slow-load-<ms>`,
-//!   `cpu-backend` (reports the CPU; otherwise the GPU);
+//!   `cpu-backend` (reports the CPU; otherwise the GPU), `gpu-<mb>` (reports that much
+//!   graphics memory);
 //! - the audio: when the first sample is `0x7FAE`, the second picks a command
 //!   (1 exit, 2 hang, 3 sleep `arg * 10` ms, 4 bad audio, 5 print to stdout,
 //!   6 allocate and keep `arg` MB, 7 start a `sleep` helper process and answer its pid,
@@ -36,6 +37,16 @@ const MAGIC: i16 = 0x7FAE;
 const HANG: Duration = Duration::from_secs(600);
 /// The exit code of a simulated crash.
 const CRASH_EXIT: i32 = 70;
+
+/// The graphics memory the model holds (`gpu-<mb>` in its name), in bytes.
+static GPU: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn gpu_now() -> Option<u64> {
+    match GPU.load(std::sync::atomic::Ordering::SeqCst) {
+        0 => None,
+        bytes => Some(bytes),
+    }
+}
 
 #[derive(Debug, Default)]
 struct FakeEngine {
@@ -79,6 +90,13 @@ impl Engine for FakeEngine {
         }
         self.model = Some(spec.model_id.clone());
         self.vad = spec.vad_path.is_some();
+        let gpu_mb = name
+            .split("gpu-")
+            .nth(1)
+            .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|digits| digits.parse::<u64>().ok())
+            .unwrap_or(0);
+        GPU.store(gpu_mb << 20, std::sync::atomic::Ordering::SeqCst);
         Ok(EngineInfo {
             model_id: spec.model_id.clone(),
             languages: vec!["en".into()],
@@ -179,6 +197,9 @@ impl Engine for FakeEngine {
         }
     }
 
+    fn gpu_reader(&self) -> fn() -> Option<u64> {
+        gpu_now
+    }
     fn unload(&mut self) {
         self.model = None;
         self.held.clear();

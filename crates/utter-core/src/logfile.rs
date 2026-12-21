@@ -105,8 +105,17 @@ pub enum LogEvent {
     },
     /// The worker went over the memory target (once per worker).
     MemoryOverTarget {
-        /// Its footprint in MB.
+        /// Its footprint plus its graphics memory, in MB.
         mb: u64,
+        /// The graphics part, in MB.
+        graphics_mb: u64,
+    },
+    /// The worker went over the memory limit and is being ended.
+    MemoryOverLimit {
+        /// Its footprint plus its graphics memory, in MB.
+        mb: u64,
+        /// The graphics part, in MB.
+        graphics_mb: u64,
     },
     /// The model was loaded.
     ModelLoaded {
@@ -223,6 +232,7 @@ impl LogEvent {
             LogEvent::SelfTestDone { .. } => "self_test_done",
             LogEvent::PressureChanged { .. } => "pressure_changed",
             LogEvent::MemoryOverTarget { .. } => "memory_over_target",
+            LogEvent::MemoryOverLimit { .. } => "memory_over_limit",
             LogEvent::ModelLoaded { .. } => "model_loaded",
             LogEvent::ModelUnloadExtended { .. } => "model_unload_extended",
             LogEvent::SpawnFailed { .. } => "spawn_failed",
@@ -290,7 +300,11 @@ impl LogEvent {
                 ("ms_per_s", ms_per_s.map_or(Value::Null, Value::Num)),
             ],
             LogEvent::PressureChanged { level } => vec![("pressure", Value::Str(level))],
-            LogEvent::MemoryOverTarget { mb } => vec![("mb", Value::Num(*mb))],
+            LogEvent::MemoryOverTarget { mb, graphics_mb }
+            | LogEvent::MemoryOverLimit { mb, graphics_mb } => vec![
+                ("mb", Value::Num(*mb)),
+                ("graphics_mb", Value::Num(*graphics_mb)),
+            ],
             LogEvent::TranscribeFailed { client, id, code } => vec![
                 ("client", Value::Str(client.as_str())),
                 ("id", Value::Str(id.as_str())),
@@ -660,7 +674,14 @@ mod tests {
                 ms_per_s: Some(40),
             },
             LogEvent::PressureChanged { level: "warning" },
-            LogEvent::MemoryOverTarget { mb: 900 },
+            LogEvent::MemoryOverTarget {
+                mb: 900,
+                graphics_mb: 700,
+            },
+            LogEvent::MemoryOverLimit {
+                mb: 2100,
+                graphics_mb: 1800,
+            },
             LogEvent::ModelRefused { reason: "missing" },
             LogEvent::ClientsUnreadable,
             LogEvent::JobStopRequested,
@@ -713,6 +734,7 @@ mod tests {
             LogEvent::DictationFailed { .. } => 27,
             LogEvent::ModelUnloadExtended { .. } => 28,
             LogEvent::LiveFailed { .. } => 29,
+            LogEvent::MemoryOverLimit { .. } => 30,
         }
     }
 
@@ -721,7 +743,7 @@ mod tests {
         let mut seen: Vec<usize> = all_events().iter().map(kind).collect();
         seen.sort_unstable();
         seen.dedup();
-        assert_eq!(seen, (0..30).collect::<Vec<_>>());
+        assert_eq!(seen, (0..31).collect::<Vec<_>>());
     }
 
     #[test]

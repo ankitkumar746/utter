@@ -18,7 +18,7 @@ pub use crate::types::{EngineInfo, ErrorCode, JobOptions, ModelId, Transcript};
 /// The pipe protocol's version. The worker sends it first; the daemon refuses a worker
 /// with a different one (it is a different build of utter). Version 2 added the live
 /// (streaming) frames.
-pub const PROTO_VERSION: u32 = 2;
+pub const PROTO_VERSION: u32 = 3;
 
 /// Largest JSON header accepted, in bytes. A job with 200 hints of 64 characters that
 /// all need escaping comes to about 77 KB.
@@ -190,6 +190,13 @@ pub enum FromWorker {
     LiveCancelled {
         /// The job's ID.
         job_id: TranscriptionId,
+    },
+    /// The graphics memory the worker's engine holds now (not in its footprint). Sent
+    /// every 250 ms while a load or a job runs and once after each, at any time between
+    /// other frames; it answers nothing.
+    Memory {
+        /// Bytes in use on the graphics processor.
+        gpu_bytes: u64,
     },
 }
 
@@ -583,8 +590,21 @@ mod tests {
     }
 
     #[test]
-    fn proto_version_is_two() {
-        assert_eq!(PROTO_VERSION, 2);
+    fn proto_version_is_three() {
+        assert_eq!(PROTO_VERSION, 3);
+    }
+
+    #[test]
+    fn memory_frames_round_trip() {
+        let msg = FromWorker::Memory {
+            gpu_bytes: 731_357_568,
+        };
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &msg, &[]).expect("write");
+        let (back, payload): (FromWorker, Vec<u8>) =
+            read_frame(&mut Cursor::new(buf)).expect("read");
+        assert_eq!(back, msg);
+        assert!(payload.is_empty());
     }
 
     #[test]

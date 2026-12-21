@@ -1098,9 +1098,13 @@ async fn watch_memory(app: Arc<App>, poll: Duration, mut stop: watch::Receiver<b
         let snap = app.supervisor.snapshot();
         let pid = snap.worker_pid;
         let loaded = snap.loaded;
+        let graphics = app.supervisor.memory().graphics();
+        let model = app.supervisor.memory().model();
         let reading = blocking(move || Reading {
             pressure: pressure(),
             worker: pid.and_then(|p| footprint(p).map(|f| (p, f))),
+            graphics,
+            model,
             loaded,
             at: std::time::Instant::now(),
         })
@@ -1118,7 +1122,8 @@ async fn watch_memory(app: Arc<App>, poll: Duration, mut stop: watch::Receiver<b
                 }
                 Act::Log(event) => {
                     let level = match event {
-                        LogEvent::PressureChanged { level: "critical" } => LogLevel::Warn,
+                        LogEvent::PressureChanged { level: "critical" }
+                        | LogEvent::MemoryOverLimit { .. } => LogLevel::Warn,
                         _ => LogLevel::Info,
                     };
                     app.logger.log(level, event);

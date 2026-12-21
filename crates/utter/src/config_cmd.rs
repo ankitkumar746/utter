@@ -98,11 +98,13 @@ pub fn set(
         )));
     }
     let text = config::value_text(s, value).map_err(CmdError)?;
-    // The limit ends the worker at once, even mid-job; the worker peaks near 450 MB on a
-    // 5-minute recording (measured 2026-12-06), so a lower limit would end real jobs.
+    // The limit ends the worker at once, even mid-job. On top of the model, a long
+    // recording needs about 450 MB: the worker's own peak (about 250 MB) plus the graphics
+    // memory of a 30-second piece and live words (about 160 MB), measured 2026-12-21.
+    // The floor keeps room above that.
     if s.key == "memory_limit_mb" && text.parse::<u32>().is_ok_and(|mb| mb < MIN_LIMIT_MB) {
         return Err(CmdError(format!(
-            "memory_limit_mb must be at least {MIN_LIMIT_MB} here: utter ends the worker above it, even in the middle of a recording, and a long recording needs about 450 MB. To go lower anyway, edit {} by hand",
+            "memory_limit_mb must be at least {MIN_LIMIT_MB} here: utter ends the worker above it, even in the middle of a recording, and a long recording needs about 450 MB on top of the model. To go lower anyway, edit {} by hand",
             home.config_file().display()
         )));
     }

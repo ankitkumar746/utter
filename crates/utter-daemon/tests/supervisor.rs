@@ -1904,3 +1904,27 @@ fn live_text_debug_shows_only_its_length() {
     let shown = format!("{:?}", LiveText("my secret".into()));
     assert!(!shown.contains("secret") && shown.contains('9'), "{shown}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_workers_graphics_memory_and_the_models_size_reach_the_memory_guard() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let model = dir.path().join("gpu-200.gguf");
+    std::fs::write(&model, vec![0u8; 12_345]).expect("model file");
+    let (cfg, _) = config(Some(LoadSpec {
+        model_path: model,
+        ..spec("unused", "m-1")
+    }));
+    let s = Supervisor::new(cfg);
+    assert_eq!(s.memory().graphics(), 0);
+    s.transcribe(plain()).await.expect("job");
+    wait_for("the report after the job", || {
+        s.memory().graphics() == 200 << 20
+    })
+    .await;
+    assert_eq!(s.memory().model(), 12_345);
+    s.request_unload();
+    wait_for("nothing once the worker is gone", || {
+        s.memory().graphics() == 0
+    })
+    .await;
+}
