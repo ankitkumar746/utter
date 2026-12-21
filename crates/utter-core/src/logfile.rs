@@ -163,6 +163,11 @@ pub enum LogEvent {
         /// Why, as a fixed name.
         reason: &'static str,
     },
+    /// Live words stopped early; the dictation itself goes on.
+    LiveFailed {
+        /// Why, as a fixed name.
+        reason: &'static str,
+    },
     /// Entries that were not utter's own dictations were deleted at start.
     HistoryCleared {
         /// How many entries were deleted.
@@ -230,6 +235,7 @@ impl LogEvent {
             LogEvent::HistoryCleared { .. } => "history_cleared",
             LogEvent::SandboxChecked { .. } => "sandbox_checked",
             LogEvent::DictationFailed { .. } => "dictation_failed",
+            LogEvent::LiveFailed { .. } => "live_failed",
             LogEvent::HistorySkipped { .. } => "history_skipped",
             LogEvent::ClientsLoaded { .. } => "clients_loaded",
             LogEvent::ConfigReloaded => "config_reloaded",
@@ -324,6 +330,7 @@ impl LogEvent {
             }
             LogEvent::HistorySkipped { id } => vec![("id", Value::Str(id.as_str()))],
             LogEvent::HistoryCleared { count } => vec![("count", Value::Num(*count as u64))],
+            LogEvent::LiveFailed { reason } => vec![("reason", Value::Str(reason))],
             LogEvent::DictationFailed { id, reason } => {
                 vec![
                     ("id", Value::Str(id.as_str())),
@@ -662,6 +669,9 @@ mod tests {
                 result: "leaked",
                 first: Some("tcp"),
             },
+            LogEvent::LiveFailed {
+                reason: "no_streaming",
+            },
             LogEvent::DictationFailed {
                 id: crate::ids::id_from_parts(1, [0; 10]),
                 reason: "busy",
@@ -702,6 +712,7 @@ mod tests {
             LogEvent::SandboxChecked { .. } => 26,
             LogEvent::DictationFailed { .. } => 27,
             LogEvent::ModelUnloadExtended { .. } => 28,
+            LogEvent::LiveFailed { .. } => 29,
         }
     }
 
@@ -710,7 +721,7 @@ mod tests {
         let mut seen: Vec<usize> = all_events().iter().map(kind).collect();
         seen.sort_unstable();
         seen.dedup();
-        assert_eq!(seen, (0..29).collect::<Vec<_>>());
+        assert_eq!(seen, (0..30).collect::<Vec<_>>());
     }
 
     #[test]

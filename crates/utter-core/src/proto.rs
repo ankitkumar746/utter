@@ -16,8 +16,9 @@ use crate::ids::TranscriptionId;
 pub use crate::types::{EngineInfo, ErrorCode, JobOptions, ModelId, Transcript};
 
 /// The pipe protocol's version. The worker sends it first; the daemon refuses a worker
-/// with a different one (it is a different build of utter).
-pub const PROTO_VERSION: u32 = 1;
+/// with a different one (it is a different build of utter). Version 2 added the live
+/// (streaming) frames.
+pub const PROTO_VERSION: u32 = 2;
 
 /// Largest JSON header accepted, in bytes. A job with 200 hints of 64 characters that
 /// all need escaping comes to about 77 KB.
@@ -84,6 +85,33 @@ pub enum ToWorker {
     },
     /// Exit cleanly.
     Shutdown,
+    /// Start a live (streaming) job. Audio follows in `LiveFeed` frames; the job ends
+    /// with `LiveFinish` (answered by `Done`) or `LiveCancel` (answered by
+    /// `LiveCancelled`). While it runs, the worker serves nothing else: a `Load`,
+    /// `Transcribe`, `Shutdown` or another `LiveBegin` ends it as a cancel.
+    LiveBegin {
+        /// The job's ID.
+        job_id: TranscriptionId,
+        /// The options (the language; hints and silence trimming are not used live).
+        opts: JobOptions,
+    },
+    /// More audio for the live job, as the payload (raw little-endian i16 samples).
+    LiveFeed {
+        /// The job's ID.
+        job_id: TranscriptionId,
+        /// Payload length in bytes.
+        payload_len: u64,
+    },
+    /// No more audio: finish the live job and answer `Done`.
+    LiveFinish {
+        /// The job's ID.
+        job_id: TranscriptionId,
+    },
+    /// Drop the live job; the worker answers `LiveCancelled`.
+    LiveCancel {
+        /// The job's ID.
+        job_id: TranscriptionId,
+    },
 }
 
 /// A message header that announces how many payload bytes follow it.
@@ -95,8 +123,14 @@ pub trait Frame {
 impl Frame for ToWorker {
     fn payload_len(&self) -> u64 {
         match self {
-            ToWorker::Transcribe { payload_len, .. } => *payload_len,
-            ToWorker::Load(_) | ToWorker::Shutdown => 0,
+            ToWorker::Transcribe { payload_len, .. } | ToWorker::LiveFeed { payload_len, .. } => {
+                *payload_len
+            }
+            ToWorker::Load(_)
+            | ToWorker::Shutdown
+            | ToWorker::LiveBegin { .. }
+            | ToWorker::LiveFinish { .. }
+            | ToWorker::LiveCancel { .. } => 0,
         }
     }
 }
@@ -144,6 +178,18 @@ pub enum FromWorker {
         code: ErrorCode,
         /// The engine's description, for debugging only.
         message: WorkerText,
+    },
+    /// The live job's full text so far. Sent only when it changed; for display only.
+    LiveText {
+        /// The job's ID.
+        job_id: TranscriptionId,
+        /// All the text so far (it may be revised, not only extended).
+        text: WorkerText,
+    },
+    /// The live job was cancelled (by `LiveCancel`, or by another request taking over).
+    LiveCancelled {
+        /// The job's ID.
+        job_id: TranscriptionId,
     },
 }
 
@@ -534,6 +580,96 @@ mod tests {
             let _: Result<(ToWorker, Vec<u8>), _> = read_frame(&mut r);
             let _: Result<(FromWorker, Vec<u8>), _> = read_frame(&mut r);
         }
+    }
+
+    #[test]
+    fn proto_version_is_two() {
+        assert_eq!(PROTO_VERSION, 2);
+    }
+
+    #[test]
+    fn live_frames_round_trip() {
+        let id = id_from_parts(5, [3; 10]);
+        let samples: Vec<i16> = vec![5, -5, i16::MAX];
+        let payload = samples_to_bytes(&samples);
+        let to = [
+            ToWorker::LiveBegin {
+                job_id: id.clone(),
+                opts: opts(),
+            },
+            ToWorker::LiveFeed {
+                job_id: id.clone(),
+                payload_len: payload.len() as u64,
+            },
+            ToWorker::LiveFinish { job_id: id.clone() },
+            ToWorker::LiveCancel { job_id: id.clone() },
+        ];
+        let mut buf = Vec::new();
+        for m in &to {
+            let p: &[u8] = if m.payload_len() > 0 { &payload } else { &[] };
+            write_frame(&mut buf, m, p).expect("write");
+        }
+        let mut r = Cursor::new(buf);
+        for m in &to {
+            let (back, got): (ToWorker, Vec<u8>) = read_frame(&mut r).expect("read");
+            assert_eq!(&back, m);
+            assert_eq!(got.len() as u64, m.payload_len());
+        }
+        let from = [
+            FromWorker::LiveText {
+                job_id: id.clone(),
+                text: WorkerText::new("hello wor"),
+            },
+            FromWorker::LiveCancelled { job_id: id },
+        ];
+        let mut buf = Vec::new();
+        for m in &from {
+            write_frame(&mut buf, m, &[]).expect("write");
+        }
+        let mut r = Cursor::new(buf);
+        for m in &from {
+            let (back, got): (FromWorker, Vec<u8>) = read_frame(&mut r).expect("read");
+            assert_eq!(&back, m);
+            assert!(got.is_empty());
+        }
+    }
+
+    #[test]
+    fn live_feed_payload_must_match_header() {
+        let msg = ToWorker::LiveFeed {
+            job_id: id_from_parts(1, [0; 10]),
+            payload_len: 4,
+        };
+        let mut buf = Vec::new();
+        assert!(write_frame(&mut buf, &msg, &[0; 2]).is_err());
+        let over = ToWorker::LiveFeed {
+            job_id: id_from_parts(1, [0; 10]),
+            payload_len: MAX_PAYLOAD_BYTES + 1,
+        };
+        let r: Result<(ToWorker, Vec<u8>), _> = read_frame(&mut Cursor::new(raw_frame(&over, &[])));
+        assert!(matches!(r, Err(FrameError::TooLarge)));
+    }
+
+    #[test]
+    fn live_text_never_shows_in_debug() {
+        let id = id_from_parts(5, [3; 10]);
+        let text = FromWorker::LiveText {
+            job_id: id.clone(),
+            text: WorkerText::new("my secret dictation"),
+        };
+        let shown = format!("{text:?}");
+        assert!(!shown.contains("secret"), "{shown}");
+        assert!(shown.contains("19 chars"), "{shown}");
+        let begin = ToWorker::LiveBegin {
+            job_id: id,
+            opts: JobOptions {
+                lang: Some("secretlang".into()),
+                hints: vec!["secrethint".into()],
+                trim_silence: false,
+            },
+        };
+        let shown = format!("{begin:?}");
+        assert!(!shown.contains("secret"), "{shown}");
     }
 
     #[test]

@@ -13,9 +13,9 @@ use objc2::runtime::Bool;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSBackingStoreType, NSBezierPath, NSColor, NSEvent, NSFont, NSImage, NSImageView,
-    NSLineBreakMode, NSLineCapStyle, NSPanel, NSScreen, NSStatusWindowLevel, NSTextField, NSView,
-    NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowSharingType, NSWindowStyleMask,
-    NSWorkspace,
+    NSLineBreakMode, NSLineCapStyle, NSPanel, NSScreen, NSStatusWindowLevel, NSTextAlignment,
+    NSTextField, NSView, NSWindowAnimationBehavior, NSWindowCollectionBehavior,
+    NSWindowSharingType, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_foundation::{CFRetained, CGFloat};
 use objc2_core_graphics::CGColor;
@@ -23,10 +23,14 @@ use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::{CALayer, CATransaction};
 
 use crate::indicator::{
-    self, BAR_COUNT, BAR_MIN, HEIGHT, Level, Show, TEXT_X, WIDTH, capsule_width, text_room,
+    self, BAR_COUNT, BAR_MIN, HEIGHT, Level, Show, TEXT_X, WIDTH, WORDS_BARS_Y, WORDS_MARGIN,
+    WORDS_TEXT_Y, WORDS_WIDTH, capsule_height, capsule_width, text_room,
 };
 
 const RADIUS: CGFloat = 19.0;
+const WORDS_RADIUS: CGFloat = 24.0;
+const MESSAGE_FONT: CGFloat = 12.0;
+const WORDS_FONT: CGFloat = 13.0;
 const GAP_ABOVE_DOCK: CGFloat = 15.0;
 const LOGO_SIZE: CGFloat = 24.0;
 const LOGO_CENTRE_X: CGFloat = 23.0;
@@ -36,6 +40,10 @@ const BAR_PITCH: CGFloat = 12.0;
 const DOT_SIZE: CGFloat = 8.0;
 const DOT_PITCH: CGFloat = 14.0;
 const FRAME: Duration = Duration::from_millis(33);
+/// Words slide at the display's usual rate.
+const WORDS_FRAME: Duration = Duration::from_millis(16);
+/// The faded left edge of the words.
+const FADE: CGFloat = 26.0;
 
 /// On every desktop (Space) and over full-screen apps. `CanJoinAllApplications` is what
 /// Apple's DTS adds for a panel that must follow the user to every Space
@@ -67,10 +75,10 @@ pub fn install(mtm: MainThreadMarker, level: Level) {
     PANEL.with(|slot| *slot.borrow_mut() = Some(panel));
 }
 
-/// Shows `what` (main thread). Does nothing before [`install`]. If the capsule is busy
+/// Shows `what`, with `words` for [`Show::Words`] (main thread). Does nothing before [`install`]. If the capsule is busy
 /// (AppKit re-entered it while drawing), `retry` runs on the next turn to work out the
 /// state again, so a stale one is never replayed.
-pub fn set(what: Show, retry: fn()) {
+pub fn set(what: Show, words: &str, retry: fn()) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
@@ -83,11 +91,14 @@ pub fn set(what: Show, retry: fn()) {
             p.wanted = what;
             p.enter(what, mtm);
         }
+        if what == Show::Words {
+            p.say(words);
+        }
         let animated = p.frame();
         Some(p.ticker.shown(animated))
     });
     match start {
-        Some(true) => after_main(FRAME, tick),
+        Some(true) => after_main(frame_time(what), tick),
         Some(false) => {}
         None if PANEL.with(|slot| slot.try_borrow().is_err()) => {
             DispatchQueue::main().exec_async(retry);
@@ -119,22 +130,26 @@ pub(crate) fn after_main(delay: Duration, f: impl FnOnce() + Send + 'static) {
     let _ = DispatchQueue::main().after(when, f);
 }
 
+fn frame_time(what: Show) -> Duration {
+    if what == Show::Words {
+        WORDS_FRAME
+    } else {
+        FRAME
+    }
+}
+
 /// One frame; re-arms itself while something is shown.
 fn tick() {
     let again = PANEL.with(|slot| {
         let Ok(mut guard) = slot.try_borrow_mut() else {
-            return true;
+            return Some(FRAME);
         };
-        match guard.as_mut() {
-            Some(p) => {
-                let animated = p.frame();
-                p.ticker.ticked(animated)
-            }
-            None => false,
-        }
+        let p = guard.as_mut()?;
+        let animated = p.frame();
+        p.ticker.ticked(animated).then(|| frame_time(p.wanted))
     });
-    if again {
-        after_main(FRAME, tick);
+    if let Some(wait) = again {
+        after_main(wait, tick);
     }
 }
 
@@ -147,6 +162,15 @@ struct Panel {
     logo_white: Retained<NSImage>,
     logo_red: Retained<NSImage>,
     label: Retained<NSTextField>,
+    /// The live words: a line that slides inside a clipped room, with a faded left edge.
+    room: Retained<NSView>,
+    words: Retained<NSTextField>,
+    /// Measures text in the words' font (never shown).
+    ruler: Retained<NSTextField>,
+    shown_words: String,
+    words_x: CGFloat,
+    words_target: CGFloat,
+    last_frame: Instant,
     bars: Vec<Retained<CALayer>>,
     dots: Vec<Retained<CALayer>>,
     bar_colours: Vec<CFRetained<CGColor>>,
@@ -200,7 +224,7 @@ impl Panel {
             bar_colours.push(rgba((r, g, b, 1.0)));
             let bar = CALayer::new();
             bar.setCornerRadius(BAR_WIDTH / 2.0);
-            bar.setPosition(NSPoint::new(bar_x(i), HEIGHT / 2.0));
+            bar.setPosition(NSPoint::new(bar_x(i, BARS_CENTRE_X), HEIGHT / 2.0));
             bar.setBounds(size_rect(BAR_WIDTH, CGFloat::from(BAR_MIN)));
             bar.setHidden(true);
             root.addSublayer(&bar);
@@ -236,14 +260,45 @@ impl Panel {
         content.addSubview(&logo);
 
         let label = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-        // 0.23 is NSFontWeightMedium (reading the extern static would need `unsafe`).
-        label.setFont(Some(&NSFont::systemFontOfSize_weight(12.0, 0.23)));
-        label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         label.setHidden(true);
         content.addSubview(&label);
 
+        let room = NSView::initWithFrame(
+            NSView::alloc(mtm),
+            NSRect::new(
+                NSPoint::new(WORDS_MARGIN, WORDS_TEXT_Y - 11.0),
+                NSSize::new(WORDS_WIDTH - 2.0 * WORDS_MARGIN, 22.0),
+            ),
+        );
+        room.setWantsLayer(true);
+        if let Some(layer) = room.layer() {
+            layer.setMasksToBounds(true);
+        }
+        room.setHidden(true);
+        let words_font = NSFont::systemFontOfSize_weight(WORDS_FONT, 0.23);
+        let line = || {
+            let t = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+            t.setFont(Some(&words_font));
+            t.setLineBreakMode(NSLineBreakMode::ByClipping);
+            t.setTextColor(Some(&ns_rgb(TEXT)));
+            t
+        };
+        let words = line();
+        room.addSubview(&words);
+        let fade = NSImageView::imageViewWithImage(&fade_image(22.0), mtm);
+        fade.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(FADE, 22.0)));
+        room.addSubview(&fade);
+        content.addSubview(&room);
+
         panel.setContentView(Some(&content));
         Panel {
+            room,
+            words,
+            ruler: line(),
+            shown_words: String::new(),
+            words_x: 0.0,
+            words_target: 0.0,
+            last_frame: Instant::now(),
             level,
             panel,
             root,
@@ -266,6 +321,7 @@ impl Panel {
 
     /// Draws one frame; whether anything is shown (so whether another frame is needed).
     fn frame(&mut self) -> bool {
+        let now = Instant::now();
         let t = if self.still {
             0.0
         } else {
@@ -286,7 +342,12 @@ impl Panel {
                 }
                 !self.still
             }
-            Show::Listening => {
+            Show::Listening | Show::Words => {
+                if self.wanted == Show::Words {
+                    let dt = self.last_frame.elapsed().as_secs_f64();
+                    self.words_x = indicator::slide(self.words_x, self.words_target, dt);
+                    self.place_words();
+                }
                 self.smoothed = indicator::smooth(self.smoothed, self.level.get());
                 for (i, bar) in self.bars.iter().enumerate() {
                     let h = indicator::listening_height(i, t, self.smoothed);
@@ -306,23 +367,45 @@ impl Panel {
             }
         };
         CATransaction::commit();
+        self.last_frame = now;
         animated
     }
 
     fn enter(&mut self, next: Show, mtm: MainThreadMarker) {
         let was_hidden = !self.panel.isVisible();
-        self.since = Instant::now();
-        self.smoothed = 0.0;
+        // The bars keep moving with the voice when the words come.
+        if next != Show::Words {
+            self.since = Instant::now();
+            self.smoothed = 0.0;
+        }
+        // Words of an earlier state do not stay behind.
+        self.label.setStringValue(&NSString::from_str(""));
+        self.words.setStringValue(&NSString::from_str(""));
+        self.shown_words.clear();
+        self.room.setHidden(next != Show::Words);
         if next == Show::Hidden {
             self.panel.orderOut(None);
             return;
         }
         self.still = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
 
-        let bars_on = matches!(next, Show::Loading | Show::Listening);
+        let words = next == Show::Words;
+        let bars_on = words || matches!(next, Show::Loading | Show::Listening);
+        let (bars_x, bars_y) = if words {
+            (WORDS_WIDTH / 2.0, WORDS_BARS_Y)
+        } else {
+            (BARS_CENTRE_X, HEIGHT / 2.0)
+        };
         CATransaction::begin();
         CATransaction::setDisableActions(true);
-        for (bar, colour) in self.bars.iter().zip(&self.bar_colours) {
+        self.root
+            .setCornerRadius(if words { WORDS_RADIUS } else { RADIUS });
+        // Opaque under the words, so their faded edge is the capsule's own colour.
+        let (r, g, b, a) = CAPSULE;
+        self.root
+            .setBackgroundColor(Some(&rgba((r, g, b, if words { 1.0 } else { a }))));
+        for (i, (bar, colour)) in self.bars.iter().zip(&self.bar_colours).enumerate() {
+            bar.setPosition(NSPoint::new(bar_x(i, bars_x), bars_y));
             bar.setHidden(!bars_on);
             if next == Show::Loading {
                 bar.setBackgroundColor(Some(&self.bar_grey));
@@ -350,6 +433,7 @@ impl Panel {
                 bar.setHidden(true);
             }
         }
+        self.logo.setHidden(words);
         self.logo.setImage(Some(if failed {
             &self.logo_red
         } else {
@@ -357,6 +441,8 @@ impl Panel {
         }));
         let width = match text {
             Some(text) => {
+                self.style_label(MESSAGE_FONT, NSLineBreakMode::ByTruncatingTail);
+                self.label.setAlignment(NSTextAlignment::Left);
                 self.label.setStringValue(&NSString::from_str(text));
                 self.label
                     .setTextColor(Some(&ns_rgb(if failed { PALE_RED } else { TEXT })));
@@ -370,12 +456,16 @@ impl Panel {
                 self.label.setHidden(false);
                 width
             }
+            None if words => {
+                self.label.setHidden(true);
+                WORDS_WIDTH
+            }
             None => {
                 self.label.setHidden(true);
                 WIDTH
             }
         };
-        self.resize_and_place(width, was_hidden, mtm);
+        self.resize_and_place(size_rect(width, capsule_height(next)), was_hidden, mtm);
         if was_hidden {
             if !self.panel.isOnActiveSpace() {
                 // Still tied to another desktop: bring it to this one, then let it join
@@ -394,11 +484,55 @@ impl Panel {
         }
     }
 
+    fn style_label(&self, size: CGFloat, cut: NSLineBreakMode) {
+        // 0.23 is NSFontWeightMedium (reading the extern static would need `unsafe`).
+        self.label
+            .setFont(Some(&NSFont::systemFontOfSize_weight(size, 0.23)));
+        self.label.setLineBreakMode(cut);
+    }
+
+    /// New live words. The words already on screen stay where they are, and the line
+    /// slides (in [`Panel::frame`]) to show the new ones.
+    fn say(&mut self, text: &str) {
+        if text == self.shown_words {
+            return;
+        }
+        let kept = indicator::kept_from(&self.shown_words, text)
+            .map(|i| self.width_of(&self.shown_words[i..]));
+        let old_width = self.words.frame().size.width;
+        self.words.setStringValue(&NSString::from_str(text));
+        self.words.sizeToFit();
+        let room = self.room.frame().size.width;
+        self.words_target = indicator::words_x(self.words.frame().size.width, room);
+        self.words_x = match kept {
+            // The words still shown start where they were.
+            Some(kept) => self.words_x + (old_width - kept),
+            None => self.words_target,
+        };
+        if self.still {
+            self.words_x = self.words_target;
+        }
+        self.shown_words = text.to_owned();
+        self.place_words();
+    }
+
+    fn place_words(&self) {
+        let height = self.words.frame().size.height;
+        let room = self.room.frame().size.height;
+        self.words
+            .setFrameOrigin(NSPoint::new(self.words_x, ((room - height) / 2.0).round()));
+    }
+
+    fn width_of(&self, text: &str) -> CGFloat {
+        self.ruler.setStringValue(&NSString::from_str(text));
+        self.ruler.sizeToFit();
+        self.ruler.frame().size.width
+    }
+
     /// Sets the size and the place in one step (no frame drawn in between): bottom
     /// centre, 15 pt above the Dock, on the screen with the mouse pointer when it
     /// appears, then on the same screen (it does not follow the pointer).
-    fn resize_and_place(&self, width: CGFloat, appearing: bool, mtm: MainThreadMarker) {
-        let rect = size_rect(width, HEIGHT);
+    fn resize_and_place(&self, rect: NSRect, appearing: bool, mtm: MainThreadMarker) {
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         self.root.setFrame(rect);
@@ -420,7 +554,7 @@ impl Panel {
             Some(screen) => {
                 let area = screen.visibleFrame();
                 NSPoint::new(
-                    indicator::centred_x(area.origin.x, area.size.width, width),
+                    indicator::centred_x(area.origin.x, area.size.width, rect.size.width),
                     (area.origin.y + GAP_ABOVE_DOCK).round(),
                 )
             }
@@ -460,8 +594,33 @@ fn contains(r: NSRect, p: NSPoint) -> bool {
         && p.y < r.origin.y + r.size.height
 }
 
-fn bar_x(i: usize) -> CGFloat {
-    BARS_CENTRE_X + (i as CGFloat - (BAR_COUNT as CGFloat - 1.0) / 2.0) * BAR_PITCH
+fn bar_x(i: usize, centre: CGFloat) -> CGFloat {
+    centre + (i as CGFloat - (BAR_COUNT as CGFloat - 1.0) / 2.0) * BAR_PITCH
+}
+
+/// The capsule's colour fading out to the right, over the start of the words.
+fn fade_image(height: CGFloat) -> Retained<NSImage> {
+    let draw = RcBlock::new(move |_rect: NSRect| -> Bool {
+        const STEPS: u8 = 26;
+        for i in 0..STEPS {
+            let t = f64::from(i) / f64::from(STEPS);
+            let (r, g, b, _) = CAPSULE;
+            NSColor::colorWithSRGBRed_green_blue_alpha(
+                f64::from(r) / 255.0,
+                f64::from(g) / 255.0,
+                f64::from(b) / 255.0,
+                (1.0 - t).powi(2),
+            )
+            .setFill();
+            let step = FADE / CGFloat::from(STEPS);
+            NSBezierPath::fillRect(NSRect::new(
+                NSPoint::new(CGFloat::from(i) * step, 0.0),
+                NSSize::new(step + 0.5, height),
+            ));
+        }
+        Bool::YES
+    });
+    NSImage::imageWithSize_flipped_drawingHandler(NSSize::new(FADE, height), false, &draw)
 }
 
 /// The logo as a resolution-independent image: AppKit calls the block whenever it needs

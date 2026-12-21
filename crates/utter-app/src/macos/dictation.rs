@@ -9,13 +9,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use dispatch2::DispatchQueue;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use utter_daemon::app_status::{AppStatus, DictationSettings};
-use utter_daemon::dictation::{DictationError, DictationMsg};
+use utter_daemon::dictation::{DictationError, DictationMsg, LiveStart, LiveWords, live_words};
+use utter_daemon::supervisor::LiveText;
 
 use super::awake::Awake;
 use super::keytap::{self, TapError, TriggerKey};
-use super::mic::Mic;
+use super::mic::{Feed, Mic};
 use super::pasteboard::General;
 use super::post::Keys;
 use super::{session, sounds};
@@ -26,23 +27,85 @@ use crate::output::{Pasteboard, Poster};
 use crate::permissions::{self, Grant, Permissions};
 use crate::ptt::{Counts, Input};
 
+/// The shortest time between two changes of the live words.
+const WORDS_PAUSE: Duration = Duration::from_millis(50);
+
+/// The daemon's channels for dictations and for live words.
+#[derive(Debug)]
+pub struct Channels {
+    /// Dictations.
+    pub dictation: mpsc::Sender<DictationMsg>,
+    /// Live words.
+    pub live: mpsc::Sender<LiveStart>,
+}
+
+/// Passes live words on until they end. The main thread gets one text at a time, however
+/// fast they come, so they can never hold up the key or the screen lock.
+async fn show_words(id: u64, texts: &mut watch::Receiver<LiveText>) {
+    let mut last = String::new();
+    while texts.changed().await.is_ok() {
+        let text = crate::live::shown(&texts.borrow_and_update().0);
+        if text == last {
+            continue;
+        }
+        last.clone_from(&text);
+        let (taken, done) = oneshot::channel();
+        mic_event(id, Event::LiveText(LiveText(text)), move || {
+            let _ = taken.send(());
+        });
+        let _ = done.await;
+        tokio::time::sleep(WORDS_PAUSE).await;
+    }
+}
+
 struct MacEnv {
     mic: Mic,
-    daemon: mpsc::Sender<DictationMsg>,
+    /// The recording's number, and its live words before [`Env::live_begin`].
+    recording: u64,
+    live_ready: Option<(LiveWords, LiveStart, oneshot::Receiver<()>)>,
+    /// Its live words. Dropping them stops them.
+    live: Option<LiveWords>,
+    /// The last dictation the daemon answered.
+    answered: watch::Sender<u64>,
+    to: Channels,
     rt: tokio::runtime::Handle,
     pasteboard: General,
     keys: Keys,
 }
 
 impl Env for MacEnv {
-    fn mic_open(&mut self) -> Result<(), MicError> {
-        self.mic.open();
+    fn mic_open(&mut self, live: bool) -> Result<(), MicError> {
+        self.live = None;
+        self.live_ready = None;
+        let mut feed: Option<Feed> = None;
+        if live {
+            let (mut to_engine, words, start) = live_words();
+            // Dropped with the feed, or here when the live words fell behind.
+            let (open, stopped) = oneshot::channel::<()>();
+            let mut open = Some(open);
+            feed = Some(Box::new(move |piece| {
+                let on = to_engine.send(piece);
+                if !on {
+                    open = None;
+                }
+                on && open.is_some()
+            }));
+            self.live_ready = Some((words, start, stopped));
+        }
+        self.recording = self.mic.open(feed);
         Ok(())
     }
     fn mic_stop(&mut self) -> Result<Vec<i16>, MicError> {
-        self.mic.stop()
+        self.live_ready = None;
+        let samples = self.mic.stop();
+        if !samples.as_ref().is_ok_and(|s| !s.is_empty()) {
+            self.live = None; // nothing will be sent
+        }
+        samples
     }
     fn mic_discard(&mut self) {
+        self.live_ready = None;
+        self.live = None;
         self.mic.discard();
     }
     fn play(&mut self, sound: Sound) {
@@ -56,19 +119,45 @@ impl Env for MacEnv {
         s.on_console && !s.locked
     }
     fn warm(&mut self) {
-        let _ = self.daemon.try_send(DictationMsg::Warm);
+        let _ = self.to.dictation.try_send(DictationMsg::Warm);
     }
-    fn transcribe(&mut self, seq: u64, wav: Vec<u8>) -> bool {
+    fn live_begin(&mut self, after: u64) {
+        let Some((words, start, stopped)) = self.live_ready.take() else {
+            return;
+        };
+        let (id, mut texts) = (self.recording, words.texts.clone());
+        self.live = Some(words);
+        let to = self.to.live.clone();
+        let mut answered = self.answered.subscribe();
+        self.rt.spawn(async move {
+            if answered.wait_for(|seq| *seq >= after).await.is_err()
+                || to.send(start).await.is_err()
+            {
+                return; // utter is stopping
+            }
+            tokio::select! {
+                () = show_words(id, &mut texts) => {}
+                // The microphone's side gave up (it fell too far behind).
+                _ = stopped => {}
+            }
+            // Over: while the recording goes on, the capsule shows bars again.
+            mic_event(id, Event::LiveText(LiveText::default()), || {});
+        });
+    }
+    fn transcribe(&mut self, seq: u64, wav: Vec<u8>, paste_live: bool) -> bool {
         let (reply, answer) = oneshot::channel();
         let msg = DictationMsg::Transcribe {
             audio: Arc::from(wav),
+            live: self.live.take().map(|words| words.end(paste_live)),
             reply,
         };
-        if self.daemon.try_send(msg).is_err() {
+        if self.to.dictation.try_send(msg).is_err() {
             return false;
         }
+        let answered = self.answered.clone();
         self.rt.spawn(async move {
             let result = answer.await.unwrap_or(Err(DictationError::ShuttingDown));
+            answered.send_replace(seq);
             send(Event::Transcribed(seq, result));
         });
         true
@@ -109,7 +198,8 @@ thread_local! {
 static TAP_STOPPED: AtomicBool = AtomicBool::new(false);
 
 /// What the microphone did in recording `id`, ignored when that one is already over.
-fn mic_event(id: u64, event: Event) {
+/// `then` runs after it, on the main thread.
+fn mic_event(id: u64, event: Event, then: impl FnOnce() + Send + 'static) {
     DispatchQueue::main().exec_async(move || {
         let current = RUNNING.with(|r| {
             r.borrow()
@@ -119,6 +209,7 @@ fn mic_event(id: u64, event: Event) {
         if current {
             handle(event);
         }
+        then();
     });
 }
 
@@ -184,18 +275,24 @@ fn handle(event: Event) {
 
 /// Shows dictation's state in the floating capsule (main thread).
 fn refresh_indicator() {
-    let what = if TAP_STOPPED.load(Ordering::SeqCst) {
-        Show::Hidden
+    let hidden = (Show::Hidden, String::new());
+    let (what, words) = if TAP_STOPPED.load(Ordering::SeqCst) {
+        hidden
     } else {
         RUNNING.with(|r| match r.try_borrow().ok().as_deref() {
-            Some(Some(r)) if r.settings.indicator => indicator::show(
-                Some(r.flow.phase()),
-                r.flow.failed_within(Instant::now(), r.settings.message_for),
-            ),
-            _ => Show::Hidden,
+            Some(Some(r)) if r.settings.indicator => {
+                let words = r.flow.live_words();
+                let what = indicator::show(
+                    Some(r.flow.phase()),
+                    r.flow.failed_within(Instant::now(), r.settings.message_for),
+                    words.is_some(),
+                );
+                (what, words.unwrap_or_default().to_owned())
+            }
+            _ => hidden,
         })
     };
-    super::indicator::set(what, refresh_indicator);
+    super::indicator::set(what, &words, refresh_indicator);
 }
 
 /// The menu's dictation side now (main thread). Before dictation starts, or when it
@@ -266,7 +363,7 @@ impl Running {
 /// refuses the key tap (no Input Monitoring).
 pub fn start(
     first: &AppStatus,
-    daemon: mpsc::Sender<DictationMsg>,
+    to: Channels,
     rt: tokio::runtime::Handle,
     state_dir: PathBuf,
 ) -> Result<(), TapError> {
@@ -285,8 +382,8 @@ pub fn start(
         },
     )?;
     let mic = Mic::start(
-        Arc::new(|id| mic_event(id, Event::MicReady)),
-        Arc::new(|id, e| mic_event(id, Event::MicFailed(e))),
+        Arc::new(|id| mic_event(id, Event::MicReady, || {})),
+        Arc::new(|id, e| mic_event(id, Event::MicFailed(e), || {})),
     );
     // Built now, hidden, inside the menu's crash guard (a crash here turns the menu bar
     // app off for the next start, rather than at every dictation).
@@ -302,7 +399,11 @@ pub fn start(
         flow: Flow::default(),
         env: MacEnv {
             mic,
-            daemon,
+            recording: 0,
+            live_ready: None,
+            live: None,
+            answered: watch::Sender::new(0),
+            to,
             rt,
             pasteboard: General,
             keys: Keys,
@@ -356,5 +457,5 @@ pub fn shutdown() {
             r.flow.shutdown(&mut r.env);
         }
     });
-    super::indicator::set(Show::Hidden, refresh_indicator);
+    super::indicator::set(Show::Hidden, "", refresh_indicator);
 }

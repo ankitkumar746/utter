@@ -909,7 +909,10 @@ fn menu_and_daemon(
             state_dir,
             config_file,
         },
-        link.dictation,
+        utter_app::Channels {
+            dictation: link.dictation,
+            live: link.live,
+        },
     ) {
         eprintln!("utter: no menu bar icon ({e})");
     }

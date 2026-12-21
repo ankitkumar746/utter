@@ -186,7 +186,10 @@ pub struct Control {
     shutdown: mpsc::UnboundedReceiver<()>,
     stop_job: mpsc::UnboundedReceiver<()>,
     status: Option<watch::Sender<Option<AppStatus>>>,
-    dictation: Option<mpsc::Receiver<crate::dictation::DictationMsg>>,
+    dictation: Option<(
+        mpsc::Receiver<crate::dictation::DictationMsg>,
+        mpsc::Receiver<crate::dictation::LiveStart>,
+    )>,
 }
 
 /// The menu bar app's side of a daemon started with [`control_with_app`].
@@ -198,6 +201,9 @@ pub struct AppLink {
     pub status: watch::Receiver<Option<AppStatus>>,
     /// Dictations for the daemon (answered one at a time; one more may wait).
     pub dictation: mpsc::Sender<crate::dictation::DictationMsg>,
+    /// Live words for a recording that has just begun. Apart from `dictation`, so they
+    /// never take the place of a recording waiting there.
+    pub live: mpsc::Sender<crate::dictation::LiveStart>,
 }
 
 /// Sends reload and shutdown requests to a running daemon.
@@ -254,8 +260,17 @@ pub fn control_with_app() -> (ControlHandle, Control, AppLink) {
     let (tx, status) = watch::channel(None);
     control.status = Some(tx);
     let (dictation, requests) = mpsc::channel(1);
-    control.dictation = Some(requests);
-    (handle, control, AppLink { status, dictation })
+    let (live, live_requests) = mpsc::channel(4);
+    control.dictation = Some((requests, live_requests));
+    (
+        handle,
+        control,
+        AppLink {
+            status,
+            dictation,
+            live,
+        },
+    )
 }
 
 /// Connects SIGHUP to reload, SIGTERM and SIGINT to shutdown, and SIGUSR1 to stopping
@@ -350,6 +365,7 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
         spawn_lock: Some(spawn_lock.clone()),
         changed: Some(changed.clone()),
         sandbox: opts.sandbox.clone(),
+        live_step_limit: crate::supervisor::LIVE_STEP_LIMIT,
         presence: opts.presence.clone(),
     }));
     let keep_warm = Arc::new(AtomicBool::new(false));
@@ -423,7 +439,12 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
         ));
     }
     let (stop_tx, stop_rx) = watch::channel(false);
-    if let Some(requests) = control.dictation.take() {
+    if let Some((requests, live)) = control.dictation.take() {
+        tokio::spawn(crate::dictation::serve_live(
+            app.clone(),
+            live,
+            stop_rx.clone(),
+        ));
         tokio::spawn(crate::dictation::serve(
             app.clone(),
             requests,
@@ -461,15 +482,18 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
     let mut tick = tokio::time::interval(opts.poll);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        let forced;
         tokio::select! {
             Some(()) = control.shutdown.recv() => break,
-            Some(()) = control.reload.recv() => {
-                watcher = daemon.reload(watcher, true).await;
-            }
-            _ = tick.tick() => {
-                watcher = daemon.reload(watcher, false).await;
-            }
+            Some(()) = control.reload.recv() => forced = true,
+            _ = tick.tick() => forced = false,
         }
+        // A model change waits for the running job, which with live words is a whole
+        // recording: stopping does not wait for that.
+        watcher = tokio::select! {
+            Some(()) = control.shutdown.recv() => break,
+            watcher = daemon.reload(watcher, forced) => watcher,
+        };
     }
 
     // Shutdown: no new connections, then the running job gets its grace.
@@ -837,6 +861,7 @@ impl Daemon {
                 on: c.dictation,
                 key: c.dictation_key,
                 mode: c.dictation_mode,
+                live: c.dictation_live,
                 sounds: c.sounds,
                 output: c.dictation_output,
                 indicator: c.dictation_indicator,

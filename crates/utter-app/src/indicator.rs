@@ -26,6 +26,8 @@ pub enum Show {
     Loading,
     /// Recording: bars follow the voice.
     Listening,
+    /// Recording, with live words above the bars (the words come separately).
+    Words,
     /// Waiting for the text: three pulsing dots.
     Transcribing,
     /// A short message, with the logo red when `failed`.
@@ -37,11 +39,12 @@ pub const LOADING_TEXT: &str = "loading…";
 
 /// What to show for the dictation `phase` (`None`: dictation not running);
 /// `failed_recently`: the last failure is newer than the message time (setting
-/// `indicator_message_seconds`).
-pub fn show(phase: Option<Phase>, failed_recently: bool) -> Show {
+/// `indicator_message_seconds`); `words`: there are live words.
+pub fn show(phase: Option<Phase>, failed_recently: bool, words: bool) -> Show {
     match phase {
         None | Some(Phase::Off | Phase::Idle) => Show::Hidden,
         Some(Phase::Loading) => Show::Loading,
+        Some(Phase::Listening) if words => Show::Words,
         Some(Phase::Listening) => Show::Listening,
         Some(Phase::Transcribing) => Show::Transcribing,
         Some(Phase::Failed(f)) if failed_recently => Show::Message {
@@ -60,6 +63,55 @@ pub const MAX_WIDTH: f64 = 360.0;
 /// Where a message's text starts (right of the logo), and the room kept after it.
 pub const TEXT_X: f64 = 44.0;
 pub const TEXT_RIGHT: f64 = 16.0;
+
+/// The capsule with live words: a line of words above the bars (user, 2026-12-20).
+pub const WORDS_WIDTH: f64 = 360.0;
+pub const WORDS_HEIGHT: f64 = 56.0;
+/// The room kept on each side of the words.
+pub const WORDS_MARGIN: f64 = 20.0;
+/// The middle of the bars, and of the line of words, from the bottom.
+pub const WORDS_BARS_Y: f64 = 17.0;
+pub const WORDS_TEXT_Y: f64 = 37.0;
+
+/// Where a line of words `text_width` wide starts in a room `room` wide: centred while
+/// it fits, then its end against the right edge (older words go out on the left).
+pub fn words_x(text_width: f64, room: f64) -> f64 {
+    if text_width <= room {
+        ((room - text_width) / 2.0).round()
+    } else {
+        room - text_width.ceil()
+    }
+}
+
+/// Where `old` text goes on in `new`: the first byte of `old` from which the rest of it
+/// starts `new` (its words that are still shown). At least half of `old` must go on, so
+/// a letter or two that happen to match do not count. `None` if not.
+pub fn kept_from(old: &str, new: &str) -> Option<usize> {
+    old.char_indices()
+        .map(|(i, _)| i)
+        .take_while(|&i| i <= old.len() / 2)
+        .find(|&i| new.starts_with(&old[i..]))
+}
+
+/// One frame of the words sliding to `target`: about 95 % of the way in 0.27 s, at any
+/// frame rate, landing on it exactly.
+pub fn slide(x: f64, target: f64, dt: f64) -> f64 {
+    let next = x + (target - x) * (1.0 - (-dt.max(0.0) / 0.09).exp());
+    if (target - next).abs() < 0.25 {
+        target
+    } else {
+        next
+    }
+}
+
+/// The capsule's height for `what`.
+pub fn capsule_height(what: Show) -> f64 {
+    if what == Show::Words {
+        WORDS_HEIGHT
+    } else {
+        HEIGHT
+    }
+}
 
 /// The capsule's width: the usual one, or wider for a message `text_width` points wide,
 /// up to [`MAX_WIDTH`] (the text is then cut short with "…").
@@ -210,25 +262,91 @@ mod tests {
 
     #[test]
     fn each_phase_has_its_view() {
-        assert_eq!(show(None, false), Show::Hidden);
-        assert_eq!(show(Some(Phase::Off), false), Show::Hidden);
-        assert_eq!(show(Some(Phase::Idle), false), Show::Hidden);
-        assert_eq!(show(Some(Phase::Loading), false), Show::Loading);
-        assert_eq!(show(Some(Phase::Listening), false), Show::Listening);
-        assert_eq!(show(Some(Phase::Transcribing), false), Show::Transcribing);
+        assert_eq!(show(None, false, false), Show::Hidden);
+        assert_eq!(show(Some(Phase::Off), false, false), Show::Hidden);
+        assert_eq!(show(Some(Phase::Idle), false, false), Show::Hidden);
+        assert_eq!(show(Some(Phase::Loading), false, false), Show::Loading);
+        assert_eq!(show(Some(Phase::Listening), false, false), Show::Listening);
+        assert_eq!(
+            show(Some(Phase::Transcribing), false, false),
+            Show::Transcribing
+        );
+    }
+
+    #[test]
+    fn words_are_centred_until_full_then_keep_their_end_in_view() {
+        assert_eq!(words_x(100.0, 320.0), 110.0);
+        assert_eq!(words_x(320.0, 320.0), 0.0);
+        assert_eq!(words_x(500.4, 320.0), -181.0);
+    }
+
+    #[test]
+    fn words_still_shown_are_found_in_the_new_text() {
+        assert_eq!(kept_from("so let's", "so let's move"), Some(0));
+        assert_eq!(
+            kept_from("é so let's", "so let's move"),
+            Some(3),
+            "front cut off"
+        );
+        assert_eq!(
+            kept_from("so let's", "so lets move"),
+            None,
+            "a word changed"
+        );
+        assert_eq!(
+            kept_from("ab cd", "d is new"),
+            None,
+            "one letter is no match"
+        );
+        assert_eq!(kept_from("", "a"), None);
+    }
+
+    #[test]
+    fn words_slide_smoothly_and_land_exactly() {
+        let mut x = 0.0;
+        let mut seen = vec![];
+        // Two thirds of a second at 60 frames a second.
+        for _ in 0..40 {
+            x = slide(x, -60.0, 1.0 / 60.0);
+            seen.push(x);
+        }
+        assert!(seen.windows(2).all(|w| w[1] <= w[0]), "one way only");
+        assert!(
+            (seen[0] - -10.4).abs() < 1.0,
+            "a small first step: {}",
+            seen[0]
+        );
+        assert_eq!(*seen.last().expect("last"), -60.0);
+        assert_eq!(slide(5.0, 5.0, 0.016), 5.0);
+        assert_eq!(slide(0.0, -60.0, -1.0), 0.0, "time never runs back");
+    }
+
+    #[test]
+    fn live_words_change_the_capsule_only_while_listening() {
+        assert_eq!(show(Some(Phase::Listening), false, true), Show::Words);
+        for phase in [Phase::Idle, Phase::Loading, Phase::Transcribing] {
+            assert_eq!(
+                show(Some(phase), false, true),
+                show(Some(phase), false, false)
+            );
+        }
+        assert!(capsule_height(Show::Words) > capsule_height(Show::Listening));
+        // The tallest bar stays below the words (13 pt text is about 16 pt high).
+        assert!(WORDS_BARS_Y + f64::from(BAR_MAX) / 2.0 <= WORDS_TEXT_Y - 8.0);
+        assert!(WORDS_BARS_Y - f64::from(BAR_MAX) / 2.0 >= 6.0);
     }
 
     #[test]
     fn failures_show_the_menus_words_while_recent() {
         let empty = Phase::Failed(Failure::Daemon(DictationError::Empty));
         assert_eq!(
-            show(Some(empty), true),
+            show(Some(empty), true, false),
             Show::Message {
                 text: "Heard nothing",
                 failed: true
             }
         );
-        assert_eq!(show(Some(empty), false), Show::Hidden, "after 5 s");
+        assert_eq!(show(Some(empty), false, false), Show::Hidden, "after 5 s");
         for f in [
             Failure::SecureInput,
             Failure::Mic(MicError::Lost),
@@ -236,7 +354,7 @@ mod tests {
             Failure::Daemon(DictationError::Busy),
             Failure::NotDelivered(crate::output::Reason::NoPostAccess),
         ] {
-            let Show::Message { text, failed } = show(Some(Phase::Failed(f)), true) else {
+            let Show::Message { text, failed } = show(Some(Phase::Failed(f)), true, false) else {
                 panic!("{f:?} must show");
             };
             assert!(failed, "{f:?}");
@@ -247,9 +365,11 @@ mod tests {
     #[test]
     fn a_clipboard_not_put_back_is_not_shown_as_a_failure() {
         // The text was typed (user, 2026-12-12: white logo).
-        let Show::Message { failed, .. } =
-            show(Some(Phase::Failed(Failure::ClipboardNotRestored)), true)
-        else {
+        let Show::Message { failed, .. } = show(
+            Some(Phase::Failed(Failure::ClipboardNotRestored)),
+            true,
+            false,
+        ) else {
             panic!("shown");
         };
         assert!(!failed);

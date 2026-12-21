@@ -132,6 +132,9 @@ pub fn set(
             "Note: utter now deletes kept recordings beyond the newest {new}."
         )?;
     }
+    if s.key == "dictation_live" && text == "\"paste\"" {
+        writeln!(io.err, "Note: {}", config::DictationLive::PASTE_WARNING)?;
+    }
     if s.key == "idle_unload_minutes" && text == "0" {
         let model = current(home)
             .ok()
@@ -173,6 +176,17 @@ mod tests {
             String::from_utf8(err).expect("utf8"),
             r,
         )
+    }
+
+    #[test]
+    fn pasting_live_words_warns_about_accuracy() {
+        let (_d, home) = home();
+        let (out, err, r) = run(|io| set(&home, &[], "dictation_live", "paste", io));
+        r.expect("set");
+        assert!(out.contains("dictation_live = paste"), "{out}");
+        assert!(err.contains("1.8% of words"), "{err}");
+        let (_, err, _) = run(|io| set(&home, &[], "dictation_live", "preview", io));
+        assert_eq!(err, "");
     }
 
     #[test]

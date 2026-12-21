@@ -280,3 +280,137 @@ fn a_checked_model_loads_only_while_it_matches_the_record() {
         "a file that no longer matches is refused"
     );
 }
+
+/// Feeds a recording to a live job in 100 ms pieces, as the microphone would, and keeps
+/// every text the engine reports.
+struct Replay {
+    pieces: std::vec::IntoIter<Vec<i16>>,
+    texts: Vec<String>,
+}
+
+impl utter_engine::LiveIo for Replay {
+    fn next(&mut self) -> Result<utter_engine::LiveInput, EngineError> {
+        Ok(match self.pieces.next() {
+            Some(piece) => utter_engine::LiveInput::Audio(piece),
+            None => utter_engine::LiveInput::Finish,
+        })
+    }
+    fn text(&mut self, text: &str) {
+        self.texts.push(text.to_owned());
+    }
+}
+
+#[test]
+#[ignore = "needs the installed model; run with `just test-model`"]
+fn live_transcription_streams_a_public_clip_in_100_ms_pieces() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/golden/public");
+    let wav = std::fs::read(dir.join("121-127105-0000.wav")).expect("golden clip");
+    let range = utter_core::wav::parse_wav_range(&wav).expect("wav").pcm;
+    let samples: Vec<i16> = wav[range]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| i16::from_le_bytes(*b))
+        .collect();
+    let reference = utter_core::wer::Reference::parse(
+        "IT WAS THIS OBSERVATION THAT DREW FROM DOUGLAS NOT IMMEDIATELY BUT LATER IN THE \
+         EVENING A REPLY THAT HAD THE INTERESTING CONSEQUENCE TO WHICH I CALL ATTENTION",
+    )
+    .expect("reference");
+
+    let mut engine = TranscribeCpp::new();
+    let info = load(&mut engine, &spec(None));
+    assert!(info.supports_streaming, "this model streams");
+    let mut io = Replay {
+        pieces: samples
+            .chunks(1600)
+            .map(<[i16]>::to_vec)
+            .collect::<Vec<_>>()
+            .into_iter(),
+        texts: Vec::new(),
+    };
+    let job = JobOptions {
+        hints: vec!["ignored while streaming".into()],
+        trim_silence: true,
+        ..JobOptions::default()
+    };
+    let end = engine.live(&job, &mut io).expect("live");
+    let utter_engine::LiveEnd::Finished(t) = end else {
+        panic!("expected a finished job");
+    };
+
+    assert!(
+        !io.texts.is_empty(),
+        "text appeared while the audio was fed"
+    );
+    for pair in io.texts.windows(2) {
+        assert_ne!(pair[0], pair[1], "a repeat is not reported");
+        assert!(
+            pair[1].starts_with(&pair[0]),
+            "the text only grows: {:?} then {:?}",
+            pair[0].len(),
+            pair[1].len()
+        );
+    }
+    let score = reference.score(&t.raw);
+    assert!(
+        score.errors <= 2,
+        "{} errors in {} words: {:?}",
+        score.errors,
+        score.words,
+        t.raw
+    );
+    assert!(!t.hints_used, "hints are not used while streaming");
+    assert_eq!(t.speech_ms, None, "silence is not trimmed while streaming");
+    assert_eq!(t.lang, "en");
+}
+
+/// Five minutes (the longest dictation) of the public clips, one after another.
+fn five_minutes() -> Vec<i16> {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/golden/public");
+    let mut clips: Vec<PathBuf> = std::fs::read_dir(dir)
+        .expect("golden clips")
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "wav"))
+        .collect();
+    clips.sort();
+    let mut all = Vec::new();
+    for path in clips.iter().cycle() {
+        let wav = std::fs::read(path).expect("clip");
+        let range = utter_core::wav::parse_wav_range(&wav).expect("wav").pcm;
+        all.extend(
+            wav[range]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| i16::from_le_bytes(*b)),
+        );
+        if all.len() >= 4_800_000 {
+            break;
+        }
+    }
+    all.truncate(4_800_000);
+    all
+}
+
+#[test]
+#[ignore = "needs the installed model; run with `just test-model`"]
+fn live_transcription_keeps_up_for_five_minutes() {
+    let samples = five_minutes();
+    let mut engine = TranscribeCpp::new();
+    load(&mut engine, &spec(None));
+    let mut io = Replay {
+        pieces: samples
+            .chunks(1600)
+            .map(<[i16]>::to_vec)
+            .collect::<Vec<_>>()
+            .into_iter(),
+        texts: Vec::new(),
+    };
+    let start = std::time::Instant::now();
+    let end = engine.live(&JobOptions::default(), &mut io).expect("live");
+    let took = start.elapsed();
+    assert!(matches!(end, utter_engine::LiveEnd::Finished(ref t) if t.raw.len() > 1000));
+    eprintln!("live: 300 s of speech in {:.1} s", took.as_secs_f32());
+    assert!(took.as_secs() < 200, "fell behind: {took:?}");
+}

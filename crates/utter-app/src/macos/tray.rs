@@ -13,7 +13,9 @@ use tray_icon::{TrayIcon, TrayIconBuilder};
 use utter_daemon::app_status::{AppStatus, DaemonPhase};
 use utter_daemon::daemon::ControlHandle;
 
-use crate::menu::{Change, Icon, MenuView, Pane, SettingMenu, changes, setting_menus, view};
+use crate::menu::{
+    Change, Icon, MenuView, Pane, SettingMenu, changes, needs_paste_window, setting_menus, view,
+};
 
 /// AppKit's `NSPasteboardTypeString`. Reading the AppKit constant is an unsafe extern
 /// static, so the value is written out (the M0 spike checked it matches).
@@ -107,6 +109,7 @@ pub fn build(
     handle: ControlHandle,
     history: PathBuf,
     config_file: PathBuf,
+    state_dir: PathBuf,
 ) -> Result<(), String> {
     // Before dictation starts: the menu shows its line once it does.
     let shown = view(first, &crate::macos::dictation::menu_state());
@@ -154,6 +157,14 @@ pub fn build(
                 open_pane(pane);
             }
         } else if let Some((key, value)) = setting_clicked(&e) {
+            let live = UI.with(|ui| ui.borrow().as_ref().map(|ui| ui.last.dictation.live));
+            if live.is_some_and(|now| needs_paste_window(key, &value, now)) {
+                // macOS ticked the choice already; it is not made until the answer.
+                tick(key, None);
+                if !super::ask::paste_live(&state_dir) {
+                    return;
+                }
+            }
             // Show the choice at once; the daemon applies the file within about 2 s.
             tick(key, Some(&value));
             let file = config_file.clone();

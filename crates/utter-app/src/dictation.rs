@@ -10,9 +10,10 @@
 
 use std::time::{Duration, Instant};
 
-use utter_core::config::Output as OutputKind;
+use utter_core::config::{DictationLive, Output as OutputKind};
 use utter_daemon::app_status::AppStatus;
 use utter_daemon::dictation::{Dictated, DictationError};
+use utter_daemon::supervisor::LiveText;
 
 use crate::output::{Output, Pasteboard, Pasted, Poster, RESTORE_DELAY, Reason, Restored, clean};
 use crate::ptt::{Action, Counts, Input, Ptt};
@@ -89,6 +90,8 @@ pub enum Event {
     Status(AppStatus),
     /// The daemon answered dictation `seq`.
     Transcribed(u64, Result<Dictated, DictationError>),
+    /// The live words of the recording that is on; empty when they stopped.
+    LiveText(LiveText),
     /// The microphone is open and recording.
     MicReady,
     /// The microphone could not open, or failed during a recording.
@@ -100,8 +103,9 @@ pub enum Event {
 /// Everything the flow acts on.
 pub trait Env {
     /// Opens the microphone and starts recording. It may also fail later, through
-    /// [`Event::MicFailed`] (opening a device can take seconds).
-    fn mic_open(&mut self) -> Result<(), MicError>;
+    /// [`Event::MicFailed`] (opening a device can take seconds). `live`: keep it ready for
+    /// [`Env::live_begin`] too.
+    fn mic_open(&mut self, live: bool) -> Result<(), MicError>;
     /// Stops recording: 16 kHz mono samples (what was captured before a failure too).
     fn mic_stop(&mut self) -> Result<Vec<i16>, MicError>;
     /// Stops recording and drops the audio.
@@ -114,8 +118,13 @@ pub trait Env {
     fn session_ok(&self) -> bool;
     /// Asks the daemon to load the model.
     fn warm(&mut self);
-    /// Sends a recording; false if the daemon's queue is full.
-    fn transcribe(&mut self, seq: u64, wav: Vec<u8>) -> bool;
+    /// Asks the daemon for live words of the recording that is on, from its start, as
+    /// [`Event::LiveText`]. It also loads the model. They wait until the dictations up to
+    /// `after` are answered: those need the engine first.
+    fn live_begin(&mut self, after: u64);
+    /// Sends a recording; false if the daemon's queue is full. `paste_live`: its live
+    /// words are the text, if they worked.
+    fn transcribe(&mut self, seq: u64, wav: Vec<u8>, paste_live: bool) -> bool;
     /// The clipboard and the key poster.
     fn output(&mut self) -> (&mut dyn Pasteboard, &dyn Poster);
     /// Sends [`Event::RestoreDue`]`(timer)` after `delay`.
@@ -144,8 +153,14 @@ enum Hold {
 pub struct Flow {
     ptt: Ptt,
     hold: Hold,
+    /// Live words for this recording, as set when it began.
+    live: DictationLive,
+    /// Its live words so far, as one line.
+    words: String,
     status: Option<AppStatus>,
     output: Output,
+    /// The last dictation the daemon took.
+    sent: u64,
     /// The last dictation sent.
     seq: u64,
     /// Results up to this one are not typed (interrupted after they were sent).
@@ -172,6 +187,7 @@ impl std::fmt::Debug for Flow {
         f.debug_struct("Flow")
             .field("ptt", &self.ptt)
             .field("hold", &self.hold)
+            .field("words", &self.words.chars().count())
             .field("seq", &self.seq)
             .field("waiting", &self.waiting)
             .field("failed", &self.failed)
@@ -186,8 +202,11 @@ impl Default for Flow {
         Flow {
             ptt: Ptt::default(),
             hold: Hold::None,
+            live: DictationLive::Off,
+            words: String::new(),
             status: None,
             output: Output::default(),
+            sent: 0,
             seq: 0,
             drop_upto: 0,
             waiting: 0,
@@ -244,6 +263,11 @@ impl Flow {
     /// When the last dictation failed (none once a new hold starts).
     pub fn failed_at(&self) -> Option<Instant> {
         self.failed.and(self.failed_at)
+    }
+
+    /// The live words to show: while recording, once there are any.
+    pub fn live_words(&self) -> Option<&str> {
+        (self.phase() == Phase::Listening && !self.words.is_empty()).then_some(&self.words)
     }
 
     /// Text that could not be typed (until the next dictation).
@@ -308,6 +332,10 @@ impl Flow {
             self.ptt.reset();
             self.hold = Hold::None;
         }
+        if !matches!(self.hold, Hold::Recording { .. }) {
+            // Nothing said stays in memory longer than the recording.
+            self.words = String::new();
+        }
         if let Some(status) = &self.status {
             self.ptt.set_mode(status.dictation.mode);
         }
@@ -346,6 +374,11 @@ impl Flow {
                     return;
                 }
                 self.deliver(env, result);
+            }
+            Event::LiveText(text) => {
+                if let Hold::Recording { .. } = self.hold {
+                    self.words = crate::live::shown(&text.0);
+                }
             }
             Event::MicReady => {
                 if let Hold::Recording { ready, .. } = &mut self.hold {
@@ -409,10 +442,15 @@ impl Flow {
         match action {
             Action::OpenMic => {
                 self.failed = None;
+                self.words.clear();
+                self.live = self
+                    .status
+                    .as_ref()
+                    .map_or(DictationLive::Off, |s| crate::live::wanted(&s.dictation));
                 self.hold = if env.secure_input() {
                     Hold::Refused(Failure::SecureInput)
                 } else {
-                    match env.mic_open() {
+                    match env.mic_open(self.live != DictationLive::Off) {
                         Ok(()) => Hold::Recording {
                             confirmed: false,
                             ready: false,
@@ -433,7 +471,9 @@ impl Flow {
                     };
                     // A dictation in flight already loads the model, and a Warm would
                     // take the daemon's one queue slot from the next recording.
-                    if !self.loaded() && self.waiting == 0 {
+                    if self.live != DictationLive::Off {
+                        env.live_begin(self.sent);
+                    } else if !self.loaded() && self.waiting == 0 {
                         env.warm();
                     }
                     self.maybe_start(env);
@@ -502,7 +542,9 @@ impl Flow {
             return;
         }
         self.seq += 1;
-        if env.transcribe(self.seq, utter_core::wav::wav_bytes(&samples)) {
+        let paste_live = self.live == DictationLive::Paste;
+        if env.transcribe(self.seq, utter_core::wav::wav_bytes(&samples), paste_live) {
+            self.sent = self.seq;
             self.waiting += 1;
         } else {
             self.fail(env, Failure::Daemon(DictationError::Busy));

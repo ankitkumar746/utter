@@ -11,12 +11,13 @@ use handy_recorder::{AudioChunk, CollectingSink, ErrorKind, Recorder, RecorderCo
 
 use crate::dictation::MicError;
 use crate::indicator::{self, Level};
+use crate::live::{Pieces, to_i16};
 
 /// The longest the main thread waits for the samples at the end of a hold.
 const STOP_WAIT: Duration = Duration::from_secs(2);
 
 enum Cmd {
-    Open(u64),
+    Open(u64, Option<Feed>),
     Stop(mpsc::Sender<Result<Vec<i16>, MicError>>),
     Discard,
 }
@@ -48,19 +49,17 @@ fn mic_error(kind: ErrorKind) -> MicError {
     }
 }
 
-/// -1.0..=1.0 to 16-bit.
-fn to_i16(samples: &[f32]) -> Vec<i16> {
-    samples
-        .iter()
-        .map(|s| (s.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16)
-        .collect()
-}
+/// Takes the pieces of a recording as it runs (for live words), until it returns false.
+/// Called on the recorder's thread, so it must not wait.
+pub type Feed = Box<dyn FnMut(Vec<i16>) -> bool + Send>;
 
 /// Records like [`CollectingSink`] and publishes how loud each chunk is (one number;
-/// for the indicator). Nothing else leaves the recording.
+/// for the indicator). With live words on, the samples also go to utter's own engine as
+/// they come; nothing else leaves the recording.
 struct LevelSink {
     inner: CollectingSink,
     level: Level,
+    pieces: Pieces<Feed>,
 }
 
 impl Sink for LevelSink {
@@ -70,6 +69,7 @@ impl Sink for LevelSink {
             .saturating_mul(usize::from(chunk.channels));
         let samples = chunk.samples.get(..real).unwrap_or(chunk.samples);
         self.level.set(indicator::level(samples));
+        self.pieces.push(samples);
         self.inner.process_chunk(chunk);
     }
 }
@@ -93,10 +93,12 @@ impl Mic {
         self.level.clone()
     }
 
-    /// Opens the device and starts recording (returns at once).
-    pub fn open(&self) {
+    /// Opens the device and starts recording (returns at once, with the hold's number).
+    /// `feed` gets the samples as they come too.
+    pub fn open(&self, feed: Option<Feed>) -> u64 {
         let id = self.hold.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.cmds.send(Cmd::Open(id));
+        let _ = self.cmds.send(Cmd::Open(id, feed));
+        id
     }
 
     /// Stops and returns the samples, closing the device.
@@ -130,7 +132,7 @@ fn run(
     let mut open: Option<Recorder<LevelSink>> = None;
     for cmd in rx {
         match cmd {
-            Cmd::Open(id) => {
+            Cmd::Open(id, feed) => {
                 open = None;
                 // The old recorder is gone: start the new hold from silence.
                 level.set(0.0);
@@ -150,6 +152,7 @@ fn run(
                     r.start(LevelSink {
                         inner: CollectingSink::new(),
                         level: level.clone(),
+                        pieces: Pieces::new(feed),
                     })
                     .map(|()| r)
                     .map_err(Into::into)
@@ -171,7 +174,11 @@ fn run(
                 let result = match open.take() {
                     Some(r) => r
                         .stop()
-                        .map(|s| to_i16(&s.sink.inner.into_samples()))
+                        .map(|s| {
+                            // Before the reply: the live words end after their last piece.
+                            s.sink.pieces.finish();
+                            to_i16(&s.sink.inner.into_samples())
+                        })
                         .map_err(|e| mic_error(e.kind())),
                     None => Err(MicError::Lost),
                 };
@@ -201,9 +208,11 @@ mod tests {
     #[test]
     fn the_level_sink_keeps_every_sample_and_publishes_only_a_level() {
         let level = Level::default();
+        let (tx, fed) = mpsc::channel();
         let mut sink = LevelSink {
             inner: CollectingSink::new(),
             level: level.clone(),
+            pieces: Pieces::new(Some(Box::new(move |p| tx.send(p).is_ok()) as Feed)),
         };
         let loud = [0.5f32; 480];
         sink.process_chunk(AudioChunk {
@@ -223,6 +232,8 @@ mod tests {
             valid_frames: 10,
         });
         assert!((level.get() - 0.5).abs() < 0.02, "{}", level.get());
+        sink.pieces.finish();
+        assert_eq!(fed.iter().flatten().count(), 490, "live words get the same");
         assert_eq!(sink.inner.into_samples().len(), 490);
     }
 

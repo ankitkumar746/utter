@@ -57,6 +57,8 @@ pub struct Config {
     pub dictation_key: DictationKey,
     /// Hold the key while speaking, or tap it to start and stop.
     pub dictation_mode: DictationMode,
+    /// Whether words show while the user speaks.
+    pub dictation_live: DictationLive,
     /// Start, stop and failure sounds for dictation.
     pub sounds: bool,
     /// Where a dictation goes: typed into the focused app, or only the clipboard.
@@ -114,6 +116,7 @@ impl Default for Config {
             dictation: true,
             dictation_key: DictationKey::RightOption,
             dictation_mode: DictationMode::Hold,
+            dictation_live: DictationLive::Off,
             sounds: true,
             dictation_output: Output::Type,
             dictation_indicator: true,
@@ -212,6 +215,35 @@ impl DictationMode {
         match self {
             DictationMode::Hold => "hold",
             DictationMode::Tap => "tap",
+        }
+    }
+}
+
+/// Whether words show while the user speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DictationLive {
+    /// No live words (the default).
+    Off,
+    /// Live words in the capsule; the text typed comes from a full pass at the end.
+    Preview,
+    /// Live words in the capsule, and they are what is typed (less accurate).
+    Paste,
+}
+
+impl DictationLive {
+    /// What to know before turning on `Paste` (measured on 1148 words of public
+    /// recordings, 2026-12-19: 21 wrong live, 13 with the full pass).
+    pub const PASTE_WARNING: &'static str = "Text appears almost at once, but with more \
+        mistakes. In utter's own test, 1.8% of words came out wrong, against 1.1% normally: \
+        about 60% more mistakes. Your own speech may do better or worse.";
+
+    /// The value as written in settings.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DictationLive::Off => "off",
+            DictationLive::Preview => "preview",
+            DictationLive::Paste => "paste",
         }
     }
 }
@@ -322,6 +354,7 @@ const RULES: &[(&str, &str)] = &[
         "must be right_option, right_command, fn or left_option",
     ),
     ("dictation_mode", "must be hold or tap"),
+    ("dictation_live", "must be off, preview or paste"),
     ("sounds", "must be true or false"),
     (
         "dictation_output",
@@ -441,6 +474,11 @@ pub const SETTINGS: &[Setting] = &[
         key: "dictation_mode",
         kind: Kind::Choice(&["hold", "tap"]),
         about: "hold: hold the key while speaking; tap: tap to start, tap again to stop",
+    },
+    Setting {
+        key: "dictation_live",
+        kind: Kind::Choice(&["off", "preview", "paste"]),
+        about: "words while you speak: off, preview (shown only), paste (typed, less accurate)",
     },
     Setting {
         key: "dictation_output",
@@ -585,6 +623,7 @@ impl Config {
             "dictation" => self.dictation.to_string(),
             "dictation_key" => self.dictation_key.as_str().to_owned(),
             "dictation_mode" => self.dictation_mode.as_str().to_owned(),
+            "dictation_live" => self.dictation_live.as_str().to_owned(),
             "sounds" => self.sounds.to_string(),
             "dictation_output" => self.dictation_output.as_str().to_owned(),
             "dictation_indicator" => self.dictation_indicator.to_string(),
@@ -1367,6 +1406,11 @@ mod tests {
         let c = Config::default();
         assert_eq!(c.dictation_key, DictationKey::RightOption);
         assert_eq!(c.dictation_mode, DictationMode::Hold);
+        assert_eq!(c.dictation_live, DictationLive::Off);
+        let live = parse_config("dictation_live = \"paste\"\n").expect("ok");
+        assert_eq!(live.dictation_live, DictationLive::Paste);
+        assert_eq!(live.value_of("dictation_live").as_deref(), Some("paste"));
+        assert!(parse_config("dictation_live = \"on\"\n").is_err());
         for key in DictationKey::ALL {
             let set = parse_config(&format!("dictation_key = \"{}\"\n", key.as_str()));
             assert_eq!(set.expect("parse").dictation_key, key);

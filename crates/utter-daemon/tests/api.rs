@@ -71,6 +71,7 @@ async fn start_with(model: Option<&str>, settings: ApiSettings) -> Env {
         changed: None,
         sandbox: None,
         presence: None,
+        live_step_limit: utter_daemon::supervisor::LIVE_STEP_LIMIT,
     }));
     let logger = Logger::start(
         LogWriter::open(&home.logs_dir(), 2, 5_000_000, LogLevel::Debug).expect("log"),

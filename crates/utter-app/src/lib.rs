@@ -8,6 +8,7 @@ pub mod handover;
 mod icons;
 pub mod indicator;
 pub mod keys;
+pub mod live;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod menu;
@@ -16,7 +17,7 @@ pub mod permissions;
 pub mod ptt;
 
 #[cfg(target_os = "macos")]
-pub use run::{MenuFiles, exit_process, run_menu};
+pub use run::{Channels, MenuFiles, exit_process, run_menu};
 
 #[cfg(target_os = "macos")]
 mod run {
@@ -27,6 +28,7 @@ mod run {
     use utter_daemon::app_status::AppStatus;
     use utter_daemon::daemon::ControlHandle;
 
+    pub use crate::macos::dictation::Channels;
     use crate::macos::tray;
 
     /// The files the menu bar app reads and writes.
@@ -50,7 +52,7 @@ mod run {
         rt: &tokio::runtime::Handle,
         handle: ControlHandle,
         files: MenuFiles,
-        dictation: tokio::sync::mpsc::Sender<utter_daemon::dictation::DictationMsg>,
+        to: Channels,
     ) -> Result<(), String> {
         use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
         let mtm = objc2::MainThreadMarker::new().ok_or("not on the main thread")?;
@@ -65,16 +67,13 @@ mod run {
         } = files;
         dispatch2::DispatchQueue::main().exec_async(move || {
             crate::crash_guard::begin(&state_dir);
-            match tray::build(&first, handle, history, config_file) {
+            match tray::build(&first, handle, history, config_file, state_dir.clone()) {
                 // Dictation only with the icon (user call): the menu is where it explains
                 // itself. A crash while starting it counts as a menu crash.
                 Ok(()) => {
-                    if let Err(e) = crate::macos::dictation::start(
-                        &first,
-                        dictation,
-                        dictation_rt,
-                        state_dir.clone(),
-                    ) {
+                    if let Err(e) =
+                        crate::macos::dictation::start(&first, to, dictation_rt, state_dir.clone())
+                    {
                         eprintln!("utter: dictation is off: no key access ({e:?})");
                     }
                 }
