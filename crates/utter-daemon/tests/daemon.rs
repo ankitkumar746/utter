@@ -1065,13 +1065,13 @@ async fn a_worker_whose_graphics_memory_runs_away_is_ended() {
     wait_state(&h.home, "ready").await;
     let (status, body) = transcribe(&h.home, &h.token, &command_wav(6, 1)).await;
     assert!(status == 500 || status == 200, "{status} {body}");
-    let err = wait_state(&h.home, "error").await;
-    assert!(
-        err["detail"]
-            .as_str()
-            .is_some_and(|s| s.contains("memory limit")),
-        "{err}"
-    );
+    // The log, not the state: the error state lasts only the 500 ms cool-down here,
+    // short enough to miss on a busy machine.
+    let until = Instant::now() + Duration::from_secs(10);
+    while log_count(&h.home, "\"memory_limit\"") < 1 {
+        assert!(Instant::now() < until, "the worker is ended for memory");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert!(log_count(&h.home, "\"memory_over_limit\"") >= 1);
     assert!(log_count(&h.home, "\"graphics_mb\":3000") >= 1);
     d.handle.shutdown();
