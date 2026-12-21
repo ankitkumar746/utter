@@ -13,6 +13,7 @@ enum Call {
     PasteLive,
     MicStop,
     MicDiscard,
+    LiveDrop,
     Play(Sound),
     Warm,
     Send(u64, usize),
@@ -147,6 +148,9 @@ impl Env for Fake {
     }
     fn warm(&mut self) {
         self.calls.push(Call::Warm);
+    }
+    fn live_drop(&mut self) {
+        self.calls.push(Call::LiveDrop);
     }
     fn live_begin(&mut self, after: u64) {
         self.live_after = Some(after);
@@ -1031,4 +1035,15 @@ fn a_quiet_room_is_still_sent_for_transcription() {
     t.env.samples = Ok(room);
     t.dictate();
     assert!(t.env.calls.iter().any(|c| matches!(c, Call::Send(..))));
+}
+
+#[test]
+fn a_recording_that_is_not_sent_ends_its_live_words() {
+    for samples in [vec![0_i16; 16_000], Vec::new()] {
+        let mut t = live(DictationLive::Preview);
+        t.env.samples = Ok(samples);
+        t.dictate();
+        assert!(t.env.has(&Call::LiveDrop), "else they hold the engine");
+        assert!(!t.env.calls.iter().any(|c| matches!(c, Call::Send(..))));
+    }
 }

@@ -134,6 +134,8 @@ pub trait Env {
     /// [`Event::LiveText`]. It also loads the model. They wait until the dictations up to
     /// `after` are answered: those need the engine first.
     fn live_begin(&mut self, after: u64);
+    /// Ends this recording's live words without a text: nothing will be sent.
+    fn live_drop(&mut self);
     /// Sends a recording; false if the daemon's queue is full. `paste_live`: its live
     /// words are the text, if they worked.
     fn transcribe(&mut self, seq: u64, wav: Vec<u8>, paste_live: bool) -> bool;
@@ -549,13 +551,17 @@ impl Flow {
 
     fn send(&mut self, env: &mut dyn Env, mut samples: Vec<i16>) {
         samples.truncate(MAX_SAMPLES);
-        if samples.is_empty() {
-            self.fail(env, Failure::Mic(MicError::NoSound));
-            return;
-        }
         // A working mic always picks up some sound, even in a quiet room.
-        if samples.iter().all(|&s| s == 0) {
-            self.fail(env, Failure::Mic(MicError::Muted));
+        let unusable = if samples.is_empty() {
+            Some(MicError::NoSound)
+        } else if samples.iter().all(|&s| s == 0) {
+            Some(MicError::Muted)
+        } else {
+            None
+        };
+        if let Some(e) = unusable {
+            env.live_drop(); // nothing is sent, so nothing else ends them
+            self.fail(env, Failure::Mic(e));
             return;
         }
         self.seq += 1;
