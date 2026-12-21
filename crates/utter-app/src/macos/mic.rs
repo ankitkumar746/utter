@@ -2,9 +2,9 @@
 //! can take seconds (Bluetooth), and the main thread must not wait for it. The device is
 //! open only during a hold, so macOS's microphone indicator shows only then.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use handy_recorder::{AudioChunk, CollectingSink, ErrorKind, Recorder, RecorderConfig, Sink};
@@ -33,6 +33,8 @@ pub struct Mic {
     cmds: mpsc::Sender<Cmd>,
     hold: Arc<AtomicU64>,
     level: Level,
+    /// The name of the mic last opened or last failing (shown with a mic problem).
+    name: Arc<Mutex<Option<String>>>,
 }
 
 impl std::fmt::Debug for Mic {
@@ -45,7 +47,12 @@ fn mic_error(kind: ErrorKind) -> MicError {
     match kind {
         ErrorKind::PermissionDenied => MicError::Denied,
         ErrorKind::DeviceUnavailable => MicError::NoDevice,
-        _ => MicError::Lost,
+        ErrorKind::DeviceBusy => MicError::Busy,
+        ErrorKind::OpenTimedOut => MicError::SlowStart,
+        ErrorKind::NoAudio | ErrorKind::Stalled => MicError::NoSound,
+        ErrorKind::DeviceLost => MicError::Disconnected,
+        ErrorKind::StreamInvalidated => MicError::Changed,
+        _ => MicError::Failed,
     }
 }
 
@@ -82,10 +89,34 @@ impl Mic {
         let thread_hold = hold.clone();
         let level = Level::default();
         let thread_level = level.clone();
+        let name = Arc::new(Mutex::new(None));
+        let thread_name = name.clone();
         let _ = std::thread::Builder::new()
             .name("utter-mic".into())
-            .spawn(move || run(rx, thread_hold, on_ready, on_fail, thread_level));
-        Mic { cmds, hold, level }
+            .spawn(move || {
+                run(
+                    rx,
+                    thread_hold,
+                    on_ready,
+                    on_fail,
+                    thread_level,
+                    thread_name,
+                )
+            });
+        Mic {
+            cmds,
+            hold,
+            level,
+            name,
+        }
+    }
+
+    /// The name of the mic last opened, or of the one that last failed.
+    pub fn name(&self) -> Option<String> {
+        self.name
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// The voice level of the current recording, 0..1 (0 when not recording).
@@ -105,7 +136,7 @@ impl Mic {
     pub fn stop(&self) -> Result<Vec<i16>, MicError> {
         let (tx, rx) = mpsc::channel();
         let _ = self.cmds.send(Cmd::Stop(tx));
-        let result = rx.recv_timeout(STOP_WAIT).unwrap_or(Err(MicError::Lost));
+        let result = rx.recv_timeout(STOP_WAIT).unwrap_or(Err(MicError::Failed));
         self.hold.fetch_add(1, Ordering::SeqCst);
         result
     }
@@ -128,7 +159,15 @@ fn run(
     on_ready: OnReady,
     on_fail: OnFail,
     level: Level,
+    name: Arc<Mutex<Option<String>>>,
 ) {
+    let named = move |device: Option<&handy_recorder::InputDevice>| {
+        if let Some(d) = device {
+            *name
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(d.name.clone());
+        }
+    };
     let mut open: Option<Recorder<LevelSink>> = None;
     for cmd in rx {
         match cmd {
@@ -148,6 +187,10 @@ fn run(
                             fail(id, mic_error(e.kind()));
                         }
                     });
+                match &opened {
+                    Ok(r) => named(Some(&r.info().device)),
+                    Err(e) => named(e.device()),
+                }
                 match opened.and_then(|r| {
                     r.start(LevelSink {
                         inner: CollectingSink::new(),
@@ -180,7 +223,7 @@ fn run(
                             to_i16(&s.sink.inner.into_samples())
                         })
                         .map_err(|e| mic_error(e.kind())),
-                    None => Err(MicError::Lost),
+                    None => Err(MicError::NoSound),
                 };
                 level.set(0.0);
                 let _ = reply.send(result);
@@ -239,8 +282,19 @@ mod tests {
 
     #[test]
     fn recorder_errors_map_to_reasons() {
-        assert_eq!(mic_error(ErrorKind::PermissionDenied), MicError::Denied);
-        assert_eq!(mic_error(ErrorKind::DeviceUnavailable), MicError::NoDevice);
-        assert_eq!(mic_error(ErrorKind::DeviceLost), MicError::Lost);
+        for (kind, want) in [
+            (ErrorKind::PermissionDenied, MicError::Denied),
+            (ErrorKind::DeviceUnavailable, MicError::NoDevice),
+            (ErrorKind::DeviceBusy, MicError::Busy),
+            (ErrorKind::OpenTimedOut, MicError::SlowStart),
+            (ErrorKind::NoAudio, MicError::NoSound),
+            (ErrorKind::Stalled, MicError::NoSound),
+            (ErrorKind::DeviceLost, MicError::Disconnected),
+            (ErrorKind::StreamInvalidated, MicError::Changed),
+            (ErrorKind::SinkStalled, MicError::Failed),
+            (ErrorKind::Backend, MicError::Failed),
+        ] {
+            assert_eq!(mic_error(kind), want, "{kind:?}");
+        }
     }
 }

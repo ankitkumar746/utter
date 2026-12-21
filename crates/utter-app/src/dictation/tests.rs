@@ -357,10 +357,13 @@ fn the_microphone_lost_mid_hold_drops_the_dictation_and_the_next_works() {
     let mut t = T::new(true);
     t.key(Input::TriggerDown);
     t.wait(TAP);
-    t.ev(Event::MicFailed(MicError::Lost));
+    t.ev(Event::MicFailed(MicError::Disconnected));
     assert!(t.env.has(&Call::MicDiscard));
     t.key(Input::TriggerUp);
-    assert_eq!(t.flow.phase(), Phase::Failed(Failure::Mic(MicError::Lost)));
+    assert_eq!(
+        t.flow.phase(),
+        Phase::Failed(Failure::Mic(MicError::Disconnected))
+    );
     assert!(!t.env.calls.iter().any(|c| matches!(c, Call::Send(..))));
     t.dictate();
     assert!(t.env.has(&Call::Send(1, 44 + 32_000)));
@@ -556,7 +559,7 @@ fn a_mic_that_fails_to_open_after_key_down_fails_only_once_confirmed() {
 #[test]
 fn a_mic_failure_when_no_hold_is_ignored() {
     let mut t = T::new(true);
-    t.ev(Event::MicFailed(MicError::Lost));
+    t.ev(Event::MicFailed(MicError::Failed));
     assert!(t.env.sounds().is_empty());
     assert_eq!(t.flow.phase(), Phase::Idle);
 }
@@ -784,7 +787,7 @@ fn a_tap_refused_by_a_password_field_does_not_leave_a_recording_on() {
 fn a_microphone_lost_in_tap_mode_ends_the_recording_and_types_what_was_said() {
     let mut t = tapping();
     tap(&mut t);
-    t.ev(Event::MicFailed(MicError::Lost));
+    t.ev(Event::MicFailed(MicError::Failed));
     assert!(!t.flow.key_active());
     assert_eq!(t.env.sounds(), vec![Sound::Start, Sound::Fail]);
     assert!(t.env.has(&Call::Send(1, 44 + 32_000)));
@@ -798,8 +801,8 @@ fn a_microphone_lost_in_tap_mode_ends_the_recording_and_types_what_was_said() {
 fn a_microphone_lost_with_nothing_captured_only_fails() {
     let mut t = tapping();
     tap(&mut t);
-    t.env.samples = Err(MicError::Lost);
-    t.ev(Event::MicFailed(MicError::Lost));
+    t.env.samples = Err(MicError::Failed);
+    t.ev(Event::MicFailed(MicError::Failed));
     assert_eq!(t.env.sounds(), vec![Sound::Start, Sound::Fail], "once");
     assert!(!t.env.calls.iter().any(|c| matches!(c, Call::Send(..))));
 }
@@ -998,4 +1001,34 @@ fn a_dropped_recording_leaves_no_words_behind() {
     t.key(Input::SessionLost);
     assert!(t.env.has(&Call::MicDiscard));
     assert!(t.flow.words.is_empty() && t.flow.words.capacity() == 0);
+}
+
+#[test]
+fn a_mic_that_sends_only_zeros_is_called_muted_and_nothing_is_sent() {
+    let mut t = T::new(true);
+    t.env.samples = Ok(vec![0; 16_000]);
+    t.dictate();
+    assert_eq!(t.flow.phase(), Phase::Failed(Failure::Mic(MicError::Muted)));
+    assert!(!t.env.calls.iter().any(|c| matches!(c, Call::Send(..))));
+}
+
+#[test]
+fn a_mic_that_sends_nothing_is_called_no_sound() {
+    let mut t = T::new(true);
+    t.env.samples = Ok(Vec::new());
+    t.dictate();
+    assert_eq!(
+        t.flow.phase(),
+        Phase::Failed(Failure::Mic(MicError::NoSound))
+    );
+}
+
+#[test]
+fn a_quiet_room_is_still_sent_for_transcription() {
+    let mut t = T::new(true);
+    let mut room = vec![0_i16; 16_000];
+    room[8_000] = 1;
+    t.env.samples = Ok(room);
+    t.dictate();
+    assert!(t.env.calls.iter().any(|c| matches!(c, Call::Send(..))));
 }

@@ -43,8 +43,20 @@ pub enum MicError {
     NoDevice,
     /// Microphone access is not allowed.
     Denied,
-    /// It failed or was lost (unplugged, AirPods away).
-    Lost,
+    /// Another app has the mic to itself.
+    Busy,
+    /// It did not finish opening in time (often Bluetooth).
+    SlowStart,
+    /// It sent no sound: nothing at all, or it stalled.
+    NoSound,
+    /// It went away: unplugged, AirPods out of range.
+    Disconnected,
+    /// The mic in use changed during the recording.
+    Changed,
+    /// It sent only exact silence (muted, or input volume at zero).
+    Muted,
+    /// Any other failure.
+    Failed,
 }
 
 /// Why a dictation gave no text, as the menu tells it.
@@ -538,7 +550,12 @@ impl Flow {
     fn send(&mut self, env: &mut dyn Env, mut samples: Vec<i16>) {
         samples.truncate(MAX_SAMPLES);
         if samples.is_empty() {
-            self.fail(env, Failure::Daemon(DictationError::Empty));
+            self.fail(env, Failure::Mic(MicError::NoSound));
+            return;
+        }
+        // A working mic always picks up some sound, even in a quiet room.
+        if samples.iter().all(|&s| s == 0) {
+            self.fail(env, Failure::Mic(MicError::Muted));
             return;
         }
         self.seq += 1;

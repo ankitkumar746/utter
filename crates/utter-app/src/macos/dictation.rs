@@ -320,6 +320,7 @@ pub fn menu_state() -> MenuDictation {
                 .granted
                 .as_ref()
                 .is_none_or(|g| g.post_events != Grant::Denied),
+            mic: r.env.mic.name(),
         },
         None => MenuDictation {
             phase: None,

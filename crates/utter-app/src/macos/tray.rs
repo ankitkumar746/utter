@@ -114,7 +114,7 @@ pub fn build(
     // Before dictation starts: the menu shows its line once it does.
     let shown = view(first, &crate::macos::dictation::menu_state());
     let status = MenuItem::new(shown.status, false, None);
-    let dictation = MenuItem::new(shown.dictation, false, None);
+    let dictation = MenuItem::new(&shown.dictation, false, None);
     let fix = MenuItem::new("", true, None);
     let copy = MenuItem::new("Copy last transcript", shown.copy_enabled, None);
     let quit = MenuItem::new("Quit utter", shown.quit_enabled, None);

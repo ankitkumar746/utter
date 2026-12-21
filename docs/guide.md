@@ -331,6 +331,13 @@ Dictation in particular:
 - **"Not dictating into a password field" everywhere:** another app has turned on
   secure keyboard input, for example Terminal's Secure Keyboard Entry (Terminal menu);
   turn it off there.
+- **Mic messages** (the menu adds the mic's name):
+  - *Another app is using the mic*: an app has it to itself (some call and recording apps); quit it or switch its mic.
+  - *The mic took too long to start*: usually Bluetooth; try again, or pick another input in System Settings > Sound.
+  - *No sound came from the mic* or *The mic was disconnected*: check it is plugged in, or that the AirPods are in range.
+  - *The mic is silent: muted?*: the mic sends pure silence; check its mute switch and the input volume in System Settings > Sound.
+  - *The mic changed while recording*: macOS switched the input (for example AirPods connected); dictate again.
+  - *Heard but no speech detected*: the mic works, but no words were found; speak closer or louder.
 - `utter status` shows `dictation  on — Microphone ✓ · Input Monitoring ✓ ·
   Accessibility ✓` when all three are allowed.
 

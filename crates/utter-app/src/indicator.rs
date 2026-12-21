@@ -342,14 +342,14 @@ mod tests {
         assert_eq!(
             show(Some(empty), true, false),
             Show::Message {
-                text: "Heard nothing",
+                text: "Heard but no speech detected",
                 failed: true
             }
         );
         assert_eq!(show(Some(empty), false, false), Show::Hidden, "after 5 s");
         for f in [
             Failure::SecureInput,
-            Failure::Mic(MicError::Lost),
+            Failure::Mic(MicError::NoSound),
             Failure::Interrupted,
             Failure::Daemon(DictationError::Busy),
             Failure::NotDelivered(crate::output::Reason::NoPostAccess),
