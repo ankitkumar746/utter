@@ -1994,7 +1994,7 @@ checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 
 [[package]]
 name = "utter"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "clap",
  "getrandom",
@@ -2015,7 +2015,7 @@ dependencies = [
 
 [[package]]
 name = "utter-app"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "block2",
  "core-foundation",
@@ -2040,7 +2040,7 @@ dependencies = [
 
 [[package]]
 name = "utter-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "getrandom",
  "proptest",
@@ -2057,7 +2057,7 @@ dependencies = [
 
 [[package]]
 name = "utter-daemon"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -2080,7 +2080,7 @@ dependencies = [
 
 [[package]]
 name = "utter-engine"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "tempfile",
  "thiserror 2.0.21",
