@@ -58,6 +58,9 @@ impl TranscribeCpp {
     /// messages would go to stderr, which the daemon discards anyway).
     pub fn new() -> TranscribeCpp {
         transcribe_cpp::disable_logging();
+        // The first device query builds the engine's device list. Do it here, on the one
+        // thread, before the worker's memory reporter starts reading it from another.
+        let _ = metal_in_use();
         TranscribeCpp::default()
     }
 
@@ -77,7 +80,26 @@ fn text(e: &transcribe_cpp::Error) -> WorkerText {
     WorkerText::new(e.to_string())
 }
 
+/// The Metal memory this process holds (the engine's weights and working buffers):
+/// what each Metal device reports as total minus free. Reading it takes microseconds.
+fn metal_in_use() -> Option<u64> {
+    let metal: Vec<_> = transcribe_cpp::devices()
+        .into_iter()
+        .filter(|d| d.kind == "metal")
+        .collect();
+    (!metal.is_empty()).then(|| {
+        metal
+            .iter()
+            .map(|d| d.memory_total.saturating_sub(d.memory_free))
+            .sum()
+    })
+}
+
 impl Engine for TranscribeCpp {
+    fn gpu_reader(&self) -> fn() -> Option<u64> {
+        metal_in_use
+    }
+
     fn load(&mut self, spec: &LoadSpec) -> Result<EngineInfo, EngineError> {
         self.loaded = None;
         // With a check, the file must match what utter verified just before the load and

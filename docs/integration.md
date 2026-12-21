@@ -349,7 +349,8 @@ served; one sent with `wait_ms: 0` gets 429, so don't combine the two. A warm-up
 ## Live numbers: `GET /v1/status`
 
 Needs a token. Gives what `utter status` shows: state, model, memory (utter's and the
-speech worker's, now and peak, the user's target and limit, macOS's memory pressure),
+speech worker's, now and peak, the worker's graphics memory `graphics_mb`, the target and
+limit in force (the user's settings plus the model's size), macOS's memory pressure),
 the speed utter has learned on this Mac, the time limit for a 1-minute clip, the last
 job, the seconds until an idle unload, how many requests are waiting (`queued`), and
 your own app's wait limit (`wait_ms`). It is for people and tools; its fields may grow,

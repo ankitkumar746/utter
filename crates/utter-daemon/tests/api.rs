@@ -1304,8 +1304,10 @@ async fn status_shows_memory_speed_and_model() {
     );
     assert!(b["memory"]["worker_mb"].as_u64().is_some(), "{b}");
     assert!(b["memory"]["worker_peak_mb"].as_u64().is_some(), "{b}");
-    assert_eq!(b["memory"]["target_mb"], 450, "{b}");
-    assert_eq!(b["memory"]["limit_mb"], 1536, "{b}");
+    // On top of the model, whose file is missing here (0 MB); this fake has no graphics.
+    assert_eq!(b["memory"]["target_mb"], 600, "{b}");
+    assert_eq!(b["memory"]["limit_mb"], 1300, "{b}");
+    assert_eq!(b["memory"]["graphics_mb"], 0, "{b}");
     assert!(b["memory"]["pressure"].is_string(), "{b}");
     assert!(b["speed"]["ms_per_s"].as_u64().is_some(), "{b}");
     assert_eq!(b["speed"]["samples"], 0, "{b}");
@@ -1805,4 +1807,20 @@ async fn the_openapi_file_matches_what_utter_answers() {
         keys(&refused.body),
         keys(&schema(&spec, "Error")["properties"])
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_shows_the_graphics_memory_the_worker_reports() {
+    let env = start("gpu-200.gguf").await;
+    transcribe(&env, &plain_wav()).await;
+    let auth = format!("Authorization: Bearer {}\r\n", env.token);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let b = get(&env, "/v1/status", &auth).await.body;
+        if b["memory"]["graphics_mb"] == 200 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{b}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }

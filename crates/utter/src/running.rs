@@ -251,8 +251,13 @@ fn write_details(
         .filter(|_| loaded)
         .and_then(|id| list.iter().find(|e| e.id == id))
         .map(|e| e.graphics_mb);
+    let measured = m["graphics_mb"].as_u64().filter(|&g| g > 0 && loaded);
     let mut memory = Vec::new();
     match (worker, graphics) {
+        (Some(wk), _) if let Some(gr) = measured => memory.push(format!(
+            "{} MB for the model: worker {wk} MB + graphics {gr} MB",
+            gr + wk
+        )),
         (Some(wk), Some(gr)) if gr > 0 => memory.push(format!(
             "about {} MB for the model: worker {wk} MB + graphics about {gr} MB (estimate)",
             u64::from(gr) + wk
@@ -464,6 +469,31 @@ mod tests {
         );
         assert!(out.contains("62.2 s of audio in 1.6 s, 3 min ago"), "{out}");
         assert!(err.is_empty(), "{err}");
+    }
+
+    #[test]
+    fn status_shows_the_measured_graphics_memory_when_the_daemon_reports_it() {
+        let mut body = status_body(utter_core::BUILD_ID);
+        body["memory"]["graphics_mb"] = json!(697);
+        let f = fake_utter(move |_| json_reply(200, &body));
+        let home = UtterHome::at(f.socket.parent().expect("dir"));
+        let c = Client::with_token(f.socket.clone(), Some("t".into()));
+        let (out, _, r) = run(|io| {
+            status(
+                &home,
+                &c,
+                utter_core::models::LIST,
+                io,
+                false,
+                &View::default(),
+            )
+        });
+        r.expect("status");
+        assert!(
+            out.contains("887 MB for the model: worker 190 MB + graphics 697 MB;"),
+            "{out}"
+        );
+        assert!(!out.contains("estimate"), "{out}");
     }
 
     #[test]

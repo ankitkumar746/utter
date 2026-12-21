@@ -122,9 +122,9 @@ pub fn footprint(pid: u32) -> Option<Footprint> {
 /// The memory settings in force.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// The worker's normal peak (`memory_target_mb`), in bytes.
+    /// The worker's normal peak above the model's size (`memory_target_mb`), in bytes.
     pub target: u64,
-    /// Runaway protection (`memory_limit_mb`), in bytes.
+    /// Runaway protection above the model's size (`memory_limit_mb`), in bytes.
     pub limit: u64,
     /// `idle_unload_minutes = 0`: the model is kept loaded.
     pub unload_off: bool,
@@ -133,8 +133,8 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Limits {
-            target: 450 << 20,
-            limit: 1536 << 20,
+            target: 600 << 20,
+            limit: 1300 << 20,
             unload_off: false,
         }
     }
@@ -147,6 +147,11 @@ pub struct Reading {
     pub pressure: Pressure,
     /// The worker, if one runs: its process ID and footprint.
     pub worker: Option<(u32, Footprint)>,
+    /// The graphics memory the worker last reported, in bytes (not in its footprint).
+    pub graphics: u64,
+    /// The size of the model it loads or has loaded, in bytes (0 with none): the
+    /// limits are on top of it.
+    pub model: u64,
     /// A model is loaded.
     pub loaded: bool,
     /// When the reading was taken.
@@ -213,16 +218,26 @@ impl Policy {
             }
         }
         if let Some((pid, fp)) = r.worker {
-            if fp.now > limits.limit {
+            // Its graphics memory is not in its footprint; the model's own size is
+            // expected, so the limits sit on top of it.
+            let used = fp.now.saturating_add(r.graphics);
+            if used > r.model.saturating_add(limits.limit) {
                 if self.ended != Some(pid) {
                     self.ended = Some(pid);
+                    acts.push(Act::Log(LogEvent::MemoryOverLimit {
+                        mb: used >> 20,
+                        graphics_mb: r.graphics >> 20,
+                    }));
                     acts.push(Act::EndWorker(pid));
                 }
                 return acts;
             }
-            if fp.now > limits.target && self.noted != Some(pid) {
+            if used > r.model.saturating_add(limits.target) && self.noted != Some(pid) {
                 self.noted = Some(pid);
-                acts.push(Act::Log(LogEvent::MemoryOverTarget { mb: fp.now >> 20 }));
+                acts.push(Act::Log(LogEvent::MemoryOverTarget {
+                    mb: used >> 20,
+                    graphics_mb: r.graphics >> 20,
+                }));
             }
             if r.pressure == Pressure::Critical && r.loaded && self.unloading != Some(pid) {
                 self.unloading = Some(pid);
@@ -264,8 +279,47 @@ mod tests {
                 )
             }),
             loaded,
+            graphics: 0,
+            model: 0,
             at: base(),
         }
+    }
+
+    #[test]
+    fn graphics_memory_counts_and_the_limits_sit_on_top_of_the_model() {
+        let model = 697 * MB;
+        let with = |footprint_mb: u64, graphics_mb: u64| Reading {
+            graphics: graphics_mb * MB,
+            model,
+            ..reading(Pressure::Normal, Some(footprint_mb), true)
+        };
+        let l = limits(false); // 450 and 1536 on top of the model
+        // A normal job: 250 MB + 820 MB of graphics = 1070 MB, under 697 + 450.
+        assert!(actions(&Policy::default().step(&with(250, 820), &l)).is_empty());
+        let over_target = Policy::default().step(&with(250, 1000), &l);
+        assert!(
+            over_target.iter().any(|a| matches!(
+                a,
+                Act::Log(LogEvent::MemoryOverTarget {
+                    mb: 1250,
+                    graphics_mb: 1000
+                })
+            )),
+            "{over_target:?}"
+        );
+        assert!(actions(&over_target).is_empty(), "the target only logs");
+        // Graphics running away: 300 + 2000 > 697 + 1536.
+        let runaway = Policy::default().step(&with(300, 2000), &l);
+        assert_eq!(actions(&runaway), vec![&Act::EndWorker(42)]);
+        assert!(
+            runaway.contains(&Act::Log(LogEvent::MemoryOverLimit {
+                mb: 2300,
+                graphics_mb: 2000
+            })),
+            "the ending is logged with both numbers: {runaway:?}"
+        );
+        // The same without a model would have been over long before; with it, not yet.
+        assert!(actions(&Policy::default().step(&with(300, 1900), &l)).is_empty());
     }
 
     fn base() -> Instant {
@@ -328,7 +382,10 @@ mod tests {
             p.step(&over, &l)[..],
             [
                 Act::Log(LogEvent::PressureChanged { .. }),
-                Act::Log(LogEvent::MemoryOverTarget { mb: 600 })
+                Act::Log(LogEvent::MemoryOverTarget {
+                    mb: 600,
+                    graphics_mb: 0
+                })
             ]
         ));
         assert!(p.step(&over, &l).is_empty(), "noted once");

@@ -3,6 +3,8 @@
 
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::process::ExitCode;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use utter_core::ids::TranscriptionId;
@@ -35,7 +37,7 @@ pub enum WorkerError {
 /// daemon is expected to hold the worker for the whole recording, so this is a safety
 /// net, not a feature. The end of the input mid-stream ends the worker cleanly, with no
 /// reply; a broken frame is an error as at any other time.
-pub fn run_worker<E: Engine, R: Read, W: Write>(
+pub fn run_worker<E: Engine, R: Read, W: Write + Send>(
     engine: E,
     input: R,
     output: W,
@@ -46,125 +48,233 @@ pub fn run_worker<E: Engine, R: Read, W: Write>(
 /// [`run_worker`] announcing a chosen protocol version and build (for tests of version
 /// mismatch).
 #[doc(hidden)]
-pub fn run_worker_as<E: Engine, R: Read, W: Write>(
+pub fn run_worker_as<E: Engine, R: Read, W: Write + Send>(
     mut engine: E,
     input: R,
-    mut output: W,
+    output: W,
     proto: u32,
     build: &str,
 ) -> Result<(), WorkerError> {
-    let mut input = BufReader::new(input);
-    send(
-        &mut output,
-        &FromWorker::Hello {
-            proto,
-            build: build.to_owned(),
-        },
-    )?;
-    let mut loaded = false;
-    // A request that interrupted a live job, to be served next.
-    let mut pending: Option<(ToWorker, Vec<u8>)> = None;
-    loop {
-        let (request, payload) = match pending.take() {
-            Some(frame) => frame,
-            None => match read_frame::<_, ToWorker>(&mut input) {
-                Ok(frame) => frame,
-                Err(FrameError::Eof) => break,
-                Err(e) => {
-                    engine.unload();
-                    return Err(e.into());
-                }
-            },
+    let gpu = engine.gpu_reader();
+    let output = Mutex::new(output);
+    let busy = AtomicBool::new(false);
+    let ended = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let reporter = scope.spawn(|| report_memory(&output, &busy, &ended, gpu));
+        let wake = || reporter.thread().unpark();
+        let worker = Serve {
+            output: &output,
+            busy: &busy,
+            wake: &wake,
+            gpu,
         };
-        let reply = match request {
-            ToWorker::Load(spec) => {
-                let start = Instant::now();
-                match engine.load(&spec) {
-                    Ok(info) => {
-                        loaded = true;
-                        FromWorker::Loaded {
-                            info,
-                            load_ms: elapsed_ms(start),
-                        }
-                    }
+        // Stops the reporter however `run` ends, a panic included, so the scope can end.
+        let _stop = EndReporter(&ended, &wake);
+        worker.run(&mut engine, input, proto, build)
+    })
+}
+
+/// Ends the memory reporter when dropped.
+struct EndReporter<'a>(&'a AtomicBool, &'a dyn Fn());
+
+impl Drop for EndReporter<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+        (self.1)();
+    }
+}
+
+/// How often the graphics memory is reported while busy.
+const MEMORY_EVERY: Duration = Duration::from_millis(250);
+
+/// Sends [`FromWorker::Memory`] every [`MEMORY_EVERY`] while `busy`, on a thread of its
+/// own so a long engine call still reports. Asleep (parked) while idle.
+fn report_memory<W: Write>(
+    output: &Mutex<W>,
+    busy: &AtomicBool,
+    ended: &AtomicBool,
+    gpu: fn() -> Option<u64>,
+) {
+    loop {
+        if ended.load(Ordering::SeqCst) {
+            return;
+        }
+        if !busy.load(Ordering::SeqCst) {
+            std::thread::park();
+            continue;
+        }
+        std::thread::park_timeout(MEMORY_EVERY);
+        // Checked while holding the pipe: the main thread marks the job over before it
+        // writes the reply and the report after it, so a reading from the job can never
+        // land after them.
+        let mut out = output
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if busy.load(Ordering::SeqCst)
+            && !ended.load(Ordering::SeqCst)
+            && let Some(gpu_bytes) = gpu()
+        {
+            // A broken pipe is the main thread's to notice.
+            let _ = write_frame(&mut *out, &FromWorker::Memory { gpu_bytes }, &[]);
+        }
+    }
+}
+
+/// The worker's side of the pipe, shared with the memory reporter.
+struct Serve<'a, W: Write> {
+    output: &'a Mutex<W>,
+    busy: &'a AtomicBool,
+    wake: &'a dyn Fn(),
+    gpu: fn() -> Option<u64>,
+}
+
+impl<W: Write> Serve<'_, W> {
+    /// Marks a load or a job as running (the reporter reports) or over.
+    fn busy(&self, on: bool) {
+        self.busy.store(on, Ordering::SeqCst);
+        if on {
+            (self.wake)();
+        }
+    }
+
+    /// The graphics memory now, once (after a load or a job).
+    fn report(&self) -> Result<(), WorkerError> {
+        match (self.gpu)() {
+            Some(gpu_bytes) => send(self.output, &FromWorker::Memory { gpu_bytes }),
+            None => Ok(()),
+        }
+    }
+
+    fn run<E: Engine, R: Read>(
+        &self,
+        engine: &mut E,
+        input: R,
+        proto: u32,
+        build: &str,
+    ) -> Result<(), WorkerError> {
+        let mut input = BufReader::new(input);
+        let output = self.output;
+        send(
+            output,
+            &FromWorker::Hello {
+                proto,
+                build: build.to_owned(),
+            },
+        )?;
+        let mut loaded = false;
+        // A request that interrupted a live job, to be served next.
+        let mut pending: Option<(ToWorker, Vec<u8>)> = None;
+        loop {
+            let (request, payload) = match pending.take() {
+                Some(frame) => frame,
+                None => match read_frame::<_, ToWorker>(&mut input) {
+                    Ok(frame) => frame,
+                    Err(FrameError::Eof) => break,
                     Err(e) => {
-                        loaded = false;
-                        FromWorker::Failed {
-                            job_id: None,
-                            code: e.code(),
-                            message: e.text().clone(),
-                        }
+                        engine.unload();
+                        return Err(e.into());
                     }
-                }
-            }
-            ToWorker::Transcribe { job_id, opts, .. } => {
-                let failed = |code, text: &str| FromWorker::Failed {
-                    job_id: Some(job_id.clone()),
-                    code,
-                    message: WorkerText::new(text),
-                };
-                match (loaded, bytes_to_samples(&payload)) {
-                    (false, _) => failed(ErrorCode::NotReady, "no model loaded"),
-                    (true, None) => failed(ErrorCode::BadAudio, "odd number of audio bytes"),
-                    (true, Some(samples)) => {
-                        let start = Instant::now();
-                        match engine.transcribe(&samples, &opts) {
-                            Ok(transcript) => FromWorker::Done {
-                                job_id: job_id.clone(),
-                                transcript,
-                                compute_ms: elapsed_ms(start),
-                            },
-                            Err(e) => FromWorker::Failed {
-                                job_id: Some(job_id.clone()),
+                },
+            };
+            let reply = match request {
+                ToWorker::Load(spec) => {
+                    let start = Instant::now();
+                    self.busy(true);
+                    let loaded_now = engine.load(&spec);
+                    self.busy(false);
+                    match loaded_now {
+                        Ok(info) => {
+                            loaded = true;
+                            FromWorker::Loaded {
+                                info,
+                                load_ms: elapsed_ms(start),
+                            }
+                        }
+                        Err(e) => {
+                            loaded = false;
+                            FromWorker::Failed {
+                                job_id: None,
                                 code: e.code(),
                                 message: e.text().clone(),
-                            },
+                            }
                         }
                     }
                 }
-            }
-            ToWorker::LiveBegin { job_id, opts } => {
-                if !loaded {
-                    FromWorker::Failed {
-                        job_id: Some(job_id),
-                        code: ErrorCode::NotReady,
-                        message: WorkerText::new("no model loaded"),
-                    }
-                } else {
-                    let mut io = WorkerLiveIo {
-                        input: &mut input,
-                        output: &mut output,
-                        job_id: job_id.clone(),
-                        last_text: None,
-                        finish_at: None,
-                        stop: None,
+                ToWorker::Transcribe { job_id, opts, .. } => {
+                    let failed = |code, text: &str| FromWorker::Failed {
+                        job_id: Some(job_id.clone()),
+                        code,
+                        message: WorkerText::new(text),
                     };
-                    let outcome = engine.live(&opts, &mut io);
-                    let WorkerLiveIo {
-                        finish_at, stop, ..
-                    } = io;
-                    match stop {
-                        Some(Stop::Eof) => break,
-                        Some(Stop::Failed(e)) => {
-                            engine.unload();
-                            return Err(e);
+                    match (loaded, bytes_to_samples(&payload)) {
+                        (false, _) => failed(ErrorCode::NotReady, "no model loaded"),
+                        (true, None) => failed(ErrorCode::BadAudio, "odd number of audio bytes"),
+                        (true, Some(samples)) => {
+                            let start = Instant::now();
+                            self.busy(true);
+                            let result = engine.transcribe(&samples, &opts);
+                            self.busy(false);
+                            match result {
+                                Ok(transcript) => FromWorker::Done {
+                                    job_id: job_id.clone(),
+                                    transcript,
+                                    compute_ms: elapsed_ms(start),
+                                },
+                                Err(e) => FromWorker::Failed {
+                                    job_id: Some(job_id.clone()),
+                                    code: e.code(),
+                                    message: e.text().clone(),
+                                },
+                            }
                         }
-                        Some(Stop::Request(frame)) => pending = Some(frame),
-                        None => {}
                     }
-                    live_reply(job_id, outcome, finish_at)
                 }
-            }
-            // Leftovers of a live job that ended (or failed), or frames for another job.
-            ToWorker::LiveFeed { .. }
-            | ToWorker::LiveFinish { .. }
-            | ToWorker::LiveCancel { .. } => continue,
-            ToWorker::Shutdown => break,
-        };
-        send(&mut output, &reply)?;
+                ToWorker::LiveBegin { job_id, opts } => {
+                    if !loaded {
+                        FromWorker::Failed {
+                            job_id: Some(job_id),
+                            code: ErrorCode::NotReady,
+                            message: WorkerText::new("no model loaded"),
+                        }
+                    } else {
+                        let mut io = WorkerLiveIo {
+                            input: &mut input,
+                            output,
+                            job_id: job_id.clone(),
+                            last_text: None,
+                            finish_at: None,
+                            stop: None,
+                        };
+                        self.busy(true);
+                        let outcome = engine.live(&opts, &mut io);
+                        self.busy(false);
+                        let WorkerLiveIo {
+                            finish_at, stop, ..
+                        } = io;
+                        match stop {
+                            Some(Stop::Eof) => break,
+                            Some(Stop::Failed(e)) => {
+                                engine.unload();
+                                return Err(e);
+                            }
+                            Some(Stop::Request(frame)) => pending = Some(frame),
+                            None => {}
+                        }
+                        live_reply(job_id, outcome, finish_at)
+                    }
+                }
+                // Leftovers of a live job that ended (or failed), or frames for another job.
+                ToWorker::LiveFeed { .. }
+                | ToWorker::LiveFinish { .. }
+                | ToWorker::LiveCancel { .. } => continue,
+                ToWorker::Shutdown => break,
+            };
+            send(output, &reply)?;
+            self.report()?;
+        }
+        engine.unload();
+        Ok(())
     }
-    engine.unload();
-    Ok(())
 }
 
 /// Why a live job's input stopped before its own `LiveFinish` or `LiveCancel`.
@@ -180,7 +290,7 @@ enum Stop {
 /// The pipe as one live job sees it.
 struct WorkerLiveIo<'a, R: Read, W: Write> {
     input: &'a mut BufReader<R>,
-    output: &'a mut W,
+    output: &'a Mutex<W>,
     job_id: TranscriptionId,
     /// The last text sent, so a repeat is dropped.
     last_text: Option<String>,
@@ -329,8 +439,12 @@ fn kill_self() {
     std::process::exit(1);
 }
 
-fn send<W: Write>(output: &mut W, reply: &FromWorker) -> Result<(), WorkerError> {
-    write_frame(output, reply, &[]).map_err(WorkerError::Write)
+/// Writes one frame, whole, while holding the pipe (the reporter writes too).
+fn send<W: Write>(output: &Mutex<W>, reply: &FromWorker) -> Result<(), WorkerError> {
+    let mut out = output
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    write_frame(&mut *out, reply, &[]).map_err(WorkerError::Write)
 }
 
 fn elapsed_ms(start: Instant) -> u64 {
@@ -445,6 +559,120 @@ mod tests {
             replies.push(h);
         }
         (result, replies)
+    }
+
+    /// A [`TestEngine`] that holds 42 MB of graphics memory, and whose jobs with a first
+    /// sample of -2 take 700 ms.
+    #[derive(Debug, Default)]
+    struct GpuEngine(TestEngine);
+
+    fn forty_two_mb() -> Option<u64> {
+        Some(42 << 20)
+    }
+
+    impl Engine for GpuEngine {
+        fn load(&mut self, spec: &LoadSpec) -> Result<EngineInfo, EngineError> {
+            self.0.load(spec)
+        }
+        fn transcribe(&mut self, s: &[i16], o: &JobOptions) -> Result<Transcript, EngineError> {
+            if s.first() == Some(&-2) {
+                std::thread::sleep(Duration::from_millis(700));
+            }
+            self.0.transcribe(s, o)
+        }
+        fn live(&mut self, o: &JobOptions, io: &mut dyn LiveIo) -> Result<LiveEnd, EngineError> {
+            self.0.live(o, io)
+        }
+        fn unload(&mut self) {
+            self.0.unload();
+        }
+        fn gpu_reader(&self) -> fn() -> Option<u64> {
+            forty_two_mb
+        }
+    }
+
+    #[test]
+    fn graphics_memory_is_reported_while_busy_and_after_each_reply() {
+        let mut input = Vec::new();
+        for (h, p) in [(ToWorker::Load(spec()), vec![]), job(&[-2, 1, 2])] {
+            write_frame(&mut input, &h, &p).expect("frame");
+        }
+        let mut output = Vec::new();
+        run_worker(GpuEngine::default(), Cursor::new(input), &mut output).expect("run");
+        let mut replies = Vec::new();
+        let mut r = Cursor::new(output);
+        while let Ok((h, _)) = read_frame::<_, FromWorker>(&mut r) {
+            replies.push(h);
+        }
+        let memory = FromWorker::Memory {
+            gpu_bytes: 42 << 20,
+        };
+        let loaded = replies
+            .iter()
+            .position(|f| matches!(f, FromWorker::Loaded { .. }));
+        let done = replies
+            .iter()
+            .position(|f| matches!(f, FromWorker::Done { .. }));
+        let (loaded, done) = (loaded.expect("loaded"), done.expect("done"));
+        assert_eq!(replies[loaded + 1], memory, "once after the load");
+        let during = replies[loaded + 2..done]
+            .iter()
+            .filter(|f| **f == memory)
+            .count();
+        assert!(during >= 2, "every 250 ms of a 700 ms job: {during}");
+        assert_eq!(replies.get(done + 1), Some(&memory), "once after the job");
+        assert_eq!(replies.len(), done + 2, "nothing while idle");
+    }
+
+    #[test]
+    fn an_engine_panic_mid_job_does_not_leave_the_reporter_running() {
+        #[derive(Debug, Default)]
+        struct Panics(GpuEngine);
+        impl Engine for Panics {
+            fn load(&mut self, spec: &LoadSpec) -> Result<EngineInfo, EngineError> {
+                self.0.load(spec)
+            }
+            fn transcribe(&mut self, _: &[i16], _: &JobOptions) -> Result<Transcript, EngineError> {
+                panic!("engine bug");
+            }
+            fn live(
+                &mut self,
+                o: &JobOptions,
+                io: &mut dyn LiveIo,
+            ) -> Result<LiveEnd, EngineError> {
+                self.0.live(o, io)
+            }
+            fn unload(&mut self) {}
+            fn gpu_reader(&self) -> fn() -> Option<u64> {
+                forty_two_mb
+            }
+        }
+        let mut input = Vec::new();
+        for (h, p) in [(ToWorker::Load(spec()), vec![]), job(&[1, 2])] {
+            write_frame(&mut input, &h, &p).expect("frame");
+        }
+        let (done_tx, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut output = Vec::new();
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_worker(Panics::default(), Cursor::new(input), &mut output)
+            }));
+            let _ = done_tx.send(r.is_err());
+        });
+        let panicked = done
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the worker ends instead of waiting for its reporter");
+        assert!(panicked);
+    }
+
+    #[test]
+    fn an_engine_without_a_reading_sends_no_memory_frames() {
+        let (_, replies) = run(&[(ToWorker::Load(spec()), vec![]), job(&[1, 2, 3])]);
+        assert!(
+            !replies
+                .iter()
+                .any(|f| matches!(f, FromWorker::Memory { .. }))
+        );
     }
 
     #[test]

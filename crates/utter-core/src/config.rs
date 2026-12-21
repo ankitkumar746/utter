@@ -42,9 +42,11 @@ pub struct Config {
     pub log_max_size_mb: u32,
     /// Show a macOS notification when utter enters the `error` state.
     pub notifications: bool,
-    /// The worker's normal memory ceiling ("request"), in MB.
+    /// The speech worker's normal memory ceiling, in MB on top of the model's size
+    /// (its own memory plus its graphics memory); above it, one log line.
     pub memory_target_mb: u32,
-    /// The worker's runaway limit, in MB; the worker is ended above it.
+    /// The speech worker's runaway limit, in MB on top of the model's size; the worker
+    /// is ended above it.
     pub memory_limit_mb: u32,
     /// Connections that may wait to send their request at once (2 to 64).
     pub max_connections: u32,
@@ -109,8 +111,8 @@ impl Default for Config {
             log_max_files: 5,
             log_max_size_mb: 5,
             notifications: true,
-            memory_target_mb: 450,
-            memory_limit_mb: 1536,
+            memory_target_mb: 600,
+            memory_limit_mb: 1300,
             max_connections: 3,
             worker_sandbox: true,
             dictation: true,
@@ -528,12 +530,12 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "memory_target_mb",
         kind: Kind::Number,
-        about: "the worker's normal memory ceiling in MB",
+        about: "the speech worker's normal memory ceiling, in MB on top of the model",
     },
     Setting {
         key: "memory_limit_mb",
         kind: Kind::Number,
-        about: "the worker is ended above this, in MB; above memory_target_mb",
+        about: "the speech worker is ended above this, in MB on top of the model; above memory_target_mb",
     },
     Setting {
         key: "max_connections",
@@ -1101,8 +1103,8 @@ mod tests {
         assert_eq!(c.log_max_files, 5);
         assert_eq!(c.log_max_size_mb, 5);
         assert!(c.notifications);
-        assert_eq!(c.memory_target_mb, 450);
-        assert_eq!(c.memory_limit_mb, 1536);
+        assert_eq!(c.memory_target_mb, 600, "on top of the model");
+        assert_eq!(c.memory_limit_mb, 1300, "on top of the model");
         assert!(
             c.worker_sandbox,
             "the worker sandbox is on unless turned off"
