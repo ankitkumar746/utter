@@ -52,20 +52,21 @@ pub fn cuts(audio: &[f32]) -> Vec<usize> {
     /// Loudness is compared over 100 ms, every 25 ms.
     const WINDOW: usize = 1_600;
     const STEP: usize = 400;
-    // Running sums of squares, so each window's loudness is one subtraction.
-    let mut energy = Vec::with_capacity(audio.len() + 1);
-    energy.push(0.0_f64);
-    for &s in audio {
-        let last = energy.last().copied().unwrap_or(0.0);
-        energy.push(last + f64::from(s) * f64::from(s));
-    }
-    let loudness = |start: usize| energy[start + WINDOW] - energy[start];
     let mut out = Vec::new();
     let mut start = 0;
     while audio.len() - start > PIECE_MAX {
         let first = start + MIN;
-        let last = (start + PIECE_MAX).min(audio.len() - LAST) - WINDOW;
-        let windows = (first..=last.max(first)).step_by(STEP);
+        let last = ((start + PIECE_MAX).min(audio.len() - LAST) - WINDOW).max(first);
+        // Running sums of squares over the 10 seconds searched, so each window's
+        // loudness is one subtraction.
+        let mut energy = Vec::with_capacity(last + WINDOW - first + 1);
+        energy.push(0.0_f64);
+        for &s in &audio[first..last + WINDOW] {
+            let sum = energy.last().copied().unwrap_or(0.0);
+            energy.push(sum + f64::from(s) * f64::from(s));
+        }
+        let loudness = |w: usize| energy[w - first + WINDOW] - energy[w - first];
+        let windows = (first..=last).step_by(STEP);
         let quietest = windows
             .clone()
             .map(loudness)
@@ -77,14 +78,18 @@ pub fn cuts(audio: &[f32]) -> Vec<usize> {
             .take_while(|&w| loudness(w) <= quietest);
         let from = stretch.next().unwrap_or(first);
         let to = stretch.last().unwrap_or(from);
-        start = (from + to) / 2 + WINDOW / 2;
+        start = ((from + to) / 2 + WINDOW / 2).min(audio.len() - LAST);
         out.push(start);
     }
     out
 }
 
-/// The text of the pieces, in order, one space between them.
+/// The text of the pieces, in order, one space between them. A single piece is kept
+/// exactly as the model wrote it.
 pub fn join_pieces(texts: &[String]) -> String {
+    if let [one] = texts {
+        return one.clone();
+    }
     texts
         .iter()
         .map(|t| t.trim())
@@ -158,7 +163,11 @@ mod tests {
             "So we met. Then we left."
         );
         assert_eq!(t(&["one", "", "  ", "two"]), "one two");
-        assert_eq!(t(&["only"]), "only");
+        assert_eq!(
+            t(&[" Hello there."]),
+            " Hello there.",
+            "one piece: as the model wrote it"
+        );
         assert_eq!(t(&[]), "");
     }
 
@@ -180,8 +189,15 @@ mod tests {
 
     #[test]
     fn pieces_are_20_to_30_seconds_and_the_last_at_least_10() {
-        for secs in [30.5, 31.0, 45.0, 60.0, 61.0, 125.9, 295.0, 300.0] {
-            let audio = speech(secs, &[]);
+        let lengths = [30.5, 31.0, 45.0, 60.0, 61.0, 125.9, 295.0, 300.0]
+            .map(|secs| (secs * S as f64) as usize);
+        for len in lengths
+            .into_iter()
+            .chain([30 * S + 1, 30 * S + 799, 60 * S + 1])
+        {
+            let audio = speech(len as f64 / S as f64 + 1e-6, &[]);
+            assert_eq!(audio.len(), len);
+            let secs = len as f64 / S as f64;
             let mut edges = vec![0];
             edges.extend(cuts(&audio));
             edges.push(audio.len());
