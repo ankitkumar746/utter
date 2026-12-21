@@ -43,8 +43,20 @@ pub enum MicError {
     NoDevice,
     /// Microphone access is not allowed.
     Denied,
-    /// It failed or was lost (unplugged, AirPods away).
-    Lost,
+    /// Another app has the mic to itself.
+    Busy,
+    /// It did not finish opening in time (often Bluetooth).
+    SlowStart,
+    /// It sent no sound: nothing at all, or it stalled.
+    NoSound,
+    /// It went away: unplugged, AirPods out of range.
+    Disconnected,
+    /// The mic in use changed during the recording.
+    Changed,
+    /// It sent only exact silence (muted, or input volume at zero).
+    Muted,
+    /// Any other failure.
+    Failed,
 }
 
 /// Why a dictation gave no text, as the menu tells it.
@@ -122,6 +134,8 @@ pub trait Env {
     /// [`Event::LiveText`]. It also loads the model. They wait until the dictations up to
     /// `after` are answered: those need the engine first.
     fn live_begin(&mut self, after: u64);
+    /// Ends this recording's live words without a text: nothing will be sent.
+    fn live_drop(&mut self);
     /// Sends a recording; false if the daemon's queue is full. `paste_live`: its live
     /// words are the text, if they worked.
     fn transcribe(&mut self, seq: u64, wav: Vec<u8>, paste_live: bool) -> bool;
@@ -392,8 +406,11 @@ impl Flow {
                     self.hold = Hold::None;
                     let samples = env.mic_stop().unwrap_or_default();
                     self.fail(env, Failure::Mic(e));
-                    if !samples.is_empty() {
+                    // Only real sound is worth sending; else the mic's failure stands.
+                    if samples.iter().any(|&s| s != 0) {
                         self.send(env, samples);
+                    } else {
+                        env.live_drop();
                     }
                 }
             }
@@ -537,8 +554,17 @@ impl Flow {
 
     fn send(&mut self, env: &mut dyn Env, mut samples: Vec<i16>) {
         samples.truncate(MAX_SAMPLES);
-        if samples.is_empty() {
-            self.fail(env, Failure::Daemon(DictationError::Empty));
+        // A working mic always picks up some sound, even in a quiet room.
+        let unusable = if samples.is_empty() {
+            Some(MicError::NoSound)
+        } else if samples.iter().all(|&s| s == 0) {
+            Some(MicError::Muted)
+        } else {
+            None
+        };
+        if let Some(e) = unusable {
+            env.live_drop(); // nothing is sent, so nothing else ends them
+            self.fail(env, Failure::Mic(e));
             return;
         }
         self.seq += 1;

@@ -103,6 +103,10 @@ impl Env for MacEnv {
         }
         samples
     }
+    fn live_drop(&mut self) {
+        self.live_ready = None;
+        self.live = None;
+    }
     fn mic_discard(&mut self) {
         self.live_ready = None;
         self.live = None;
@@ -320,6 +324,7 @@ pub fn menu_state() -> MenuDictation {
                 .granted
                 .as_ref()
                 .is_none_or(|g| g.post_events != Grant::Denied),
+            mic: r.env.mic.name(),
         },
         None => MenuDictation {
             phase: None,

@@ -26,6 +26,8 @@ pub struct Dictation {
     pub microphone: bool,
     /// Accessibility granted (for typing).
     pub post: bool,
+    /// The name of the mic last opened, for the menu's line about a mic problem.
+    pub mic: Option<String>,
 }
 
 impl Default for Dictation {
@@ -38,6 +40,7 @@ impl Default for Dictation {
             keys: true,
             microphone: true,
             post: true,
+            mic: None,
         }
     }
 }
@@ -91,7 +94,7 @@ pub struct MenuView {
     /// The icon.
     pub icon: Icon,
     /// The dictation line, which cannot be clicked.
-    pub dictation: &'static str,
+    pub dictation: String,
     /// A clickable line that opens the Settings pane for a missing permission.
     pub fix: Option<(&'static str, Pane)>,
     /// Whether "Copy last transcript" can be clicked.
@@ -144,10 +147,44 @@ pub fn view(status: &AppStatus, dictation: &Dictation) -> MenuView {
     MenuView {
         status: text,
         icon: own_icon.unwrap_or(icon),
-        dictation: line,
+        dictation: with_mic_name(line, dictation),
         fix: fix(dictation),
         copy_enabled: (status.has_last || dictation.unsent) && !stopping,
         quit_enabled: !stopping,
+    }
+}
+
+/// The longest mic name shown; longer ones end in "…".
+const MIC_NAME: usize = 32;
+
+/// A mic problem's line names the mic, when it is about a mic that was there.
+fn with_mic_name(line: &'static str, d: &Dictation) -> String {
+    match (d.phase, d.mic.as_deref()) {
+        (
+            Some(Phase::Failed(Failure::Mic(
+                MicError::Busy
+                | MicError::SlowStart
+                | MicError::NoSound
+                | MicError::Disconnected
+                | MicError::Muted
+                | MicError::Failed,
+            ))),
+            Some(name),
+        ) if !name.trim().is_empty() => {
+            // One line, and a lone & would be taken as a menu shortcut marker.
+            let name: String = name
+                .trim()
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            let short: String = if name.chars().count() > MIC_NAME {
+                name.chars().take(MIC_NAME - 1).chain(['…']).collect()
+            } else {
+                name
+            };
+            format!("{line} ({})", short.replace('&', "&&"))
+        }
+        _ => line.to_owned(),
     }
 }
 
@@ -186,11 +223,17 @@ fn how_to(key: DictationKey, mode: DictationMode) -> &'static str {
 
 pub(crate) fn failure_text(f: Failure) -> &'static str {
     match f {
-        Failure::Mic(MicError::Denied) => "Dictation failed: microphone access is off",
-        Failure::Mic(MicError::NoDevice) => "Dictation failed: no microphone",
-        Failure::Mic(MicError::Lost) => "Dictation failed: the microphone stopped",
+        Failure::Mic(MicError::Denied) => "Mic access is off",
+        Failure::Mic(MicError::NoDevice) => "No mic found",
+        Failure::Mic(MicError::Busy) => "Another app is using the mic",
+        Failure::Mic(MicError::SlowStart) => "The mic took too long to start",
+        Failure::Mic(MicError::NoSound) => "No sound came from the mic",
+        Failure::Mic(MicError::Disconnected) => "The mic was disconnected",
+        Failure::Mic(MicError::Changed) => "The mic changed while recording",
+        Failure::Mic(MicError::Muted) => "The mic is silent: muted?",
+        Failure::Mic(MicError::Failed) => "The mic stopped working",
         Failure::SecureInput => "Not dictating into a password field",
-        Failure::Daemon(DictationError::Empty) => "Heard nothing",
+        Failure::Daemon(DictationError::Empty) => "Heard but no speech detected",
         Failure::Daemon(DictationError::Busy) => "Dictation failed: utter was busy",
         Failure::Daemon(DictationError::TooLong) => "Dictation failed: over 5 minutes",
         Failure::Daemon(DictationError::NoModel) => "Dictation failed: no model chosen",
@@ -365,14 +408,14 @@ fn unload_choices(current: u32) -> Vec<(String, u32, bool)> {
 }
 
 /// One change to make to the menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
     /// New status line.
     Status(&'static str),
     /// New icon.
     Icon(Icon),
     /// New dictation line.
-    Dictation(&'static str),
+    Dictation(String),
     /// The permission line shown, changed or removed.
     Fix(Option<(&'static str, Pane)>),
     /// Copy clickable or not.
@@ -393,7 +436,7 @@ pub fn changes(shown: &MenuView, wanted: &MenuView) -> Vec<Change> {
         out.push(Change::Icon(wanted.icon));
     }
     if shown.dictation != wanted.dictation {
-        out.push(Change::Dictation(wanted.dictation));
+        out.push(Change::Dictation(wanted.dictation.clone()));
     }
     if shown.fix != wanted.fix {
         out.push(Change::Fix(wanted.fix));
@@ -579,28 +622,76 @@ mod tests {
         ];
         for (phase, text, icon) in rows {
             let v = dictating(phase);
-            assert_eq!((v.dictation, v.icon), (text, icon), "{phase:?}");
+            assert_eq!((v.dictation.as_str(), v.icon), (text, icon), "{phase:?}");
             assert_eq!(v.status, "utter: ready");
         }
     }
 
     #[test]
+    fn a_mic_problem_names_the_mic_in_the_menu() {
+        let line = |e, mic: Option<&str>| {
+            view(
+                &ready(),
+                &Dictation {
+                    phase: Some(Phase::Failed(Failure::Mic(e))),
+                    mic: mic.map(str::to_owned),
+                    ..Dictation::default()
+                },
+            )
+            .dictation
+        };
+        assert_eq!(
+            line(MicError::NoSound, Some("AirPods Pro")),
+            "No sound came from the mic (AirPods Pro)"
+        );
+        assert_eq!(
+            line(MicError::Muted, Some("USB Mic")),
+            "The mic is silent: muted? (USB Mic)"
+        );
+        assert_eq!(line(MicError::NoSound, None), "No sound came from the mic");
+        assert_eq!(line(MicError::Denied, Some("USB Mic")), "Mic access is off");
+        assert_eq!(line(MicError::NoDevice, Some("USB Mic")), "No mic found");
+        assert_eq!(
+            line(MicError::NoSound, Some("AT&T\nMic")),
+            "No sound came from the mic (AT&&T Mic)",
+            "the menu would drop a lone & and break the line"
+        );
+        let long = "x".repeat(80);
+        assert!(
+            line(MicError::Busy, Some(&long)).chars().count() <= 70,
+            "a long name is shortened"
+        );
+    }
+
+    #[test]
     fn a_failed_dictation_says_why_with_a_short_attention_icon() {
         let rows = [
+            (Failure::Mic(MicError::Denied), "Mic access is off"),
+            (Failure::Mic(MicError::NoDevice), "No mic found"),
+            (Failure::Mic(MicError::Busy), "Another app is using the mic"),
             (
-                Failure::Mic(MicError::Denied),
-                "Dictation failed: microphone access is off",
+                Failure::Mic(MicError::SlowStart),
+                "The mic took too long to start",
             ),
             (
-                Failure::Mic(MicError::NoDevice),
-                "Dictation failed: no microphone",
+                Failure::Mic(MicError::NoSound),
+                "No sound came from the mic",
             ),
             (
-                Failure::Mic(MicError::Lost),
-                "Dictation failed: the microphone stopped",
+                Failure::Mic(MicError::Disconnected),
+                "The mic was disconnected",
             ),
+            (
+                Failure::Mic(MicError::Changed),
+                "The mic changed while recording",
+            ),
+            (Failure::Mic(MicError::Muted), "The mic is silent: muted?"),
+            (Failure::Mic(MicError::Failed), "The mic stopped working"),
             (Failure::SecureInput, "Not dictating into a password field"),
-            (Failure::Daemon(DictationError::Empty), "Heard nothing"),
+            (
+                Failure::Daemon(DictationError::Empty),
+                "Heard but no speech detected",
+            ),
             (
                 Failure::Daemon(DictationError::Busy),
                 "Dictation failed: utter was busy",
