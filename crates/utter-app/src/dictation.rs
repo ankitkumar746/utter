@@ -406,8 +406,11 @@ impl Flow {
                     self.hold = Hold::None;
                     let samples = env.mic_stop().unwrap_or_default();
                     self.fail(env, Failure::Mic(e));
-                    if !samples.is_empty() {
+                    // Only real sound is worth sending; else the mic's failure stands.
+                    if samples.iter().any(|&s| s != 0) {
                         self.send(env, samples);
+                    } else {
+                        env.live_drop();
                     }
                 }
             }

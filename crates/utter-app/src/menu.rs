@@ -171,13 +171,18 @@ fn with_mic_name(line: &'static str, d: &Dictation) -> String {
             ))),
             Some(name),
         ) if !name.trim().is_empty() => {
-            let name = name.trim();
+            // One line, and a lone & would be taken as a menu shortcut marker.
+            let name: String = name
+                .trim()
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
             let short: String = if name.chars().count() > MIC_NAME {
                 name.chars().take(MIC_NAME - 1).chain(['…']).collect()
             } else {
-                name.to_owned()
+                name
             };
-            format!("{line} ({short})")
+            format!("{line} ({})", short.replace('&', "&&"))
         }
         _ => line.to_owned(),
     }
@@ -646,6 +651,11 @@ mod tests {
         assert_eq!(line(MicError::NoSound, None), "No sound came from the mic");
         assert_eq!(line(MicError::Denied, Some("USB Mic")), "Mic access is off");
         assert_eq!(line(MicError::NoDevice, Some("USB Mic")), "No mic found");
+        assert_eq!(
+            line(MicError::NoSound, Some("AT&T\nMic")),
+            "No sound came from the mic (AT&&T Mic)",
+            "the menu would drop a lone & and break the line"
+        );
         let long = "x".repeat(80);
         assert!(
             line(MicError::Busy, Some(&long)).chars().count() <= 70,

@@ -2,7 +2,7 @@
 //! can take seconds (Bluetooth), and the main thread must not wait for it. The device is
 //! open only during a hold, so macOS's microphone indicator shows only then.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -35,12 +35,29 @@ pub struct Mic {
     level: Level,
     /// The name of the mic last opened or last failing (shown with a mic problem).
     name: Arc<Mutex<Option<String>>>,
+    /// A device is being opened (which can take seconds with Bluetooth).
+    opening: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for Mic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Mic")
     }
+}
+
+/// What a stop that got no answer in time means: the mic was still opening (often
+/// Bluetooth), or something else went wrong.
+fn stop_timed_out(opening: bool) -> MicError {
+    if opening {
+        MicError::SlowStart
+    } else {
+        MicError::Failed
+    }
+}
+
+/// What a stop with no recorder means: the open failed (its reason), else no sound.
+fn no_recorder(failed_open: Option<MicError>) -> MicError {
+    failed_open.unwrap_or(MicError::NoSound)
 }
 
 fn mic_error(kind: ErrorKind) -> MicError {
@@ -88,26 +105,22 @@ impl Mic {
         let hold = Arc::new(AtomicU64::new(0));
         let thread_hold = hold.clone();
         let level = Level::default();
-        let thread_level = level.clone();
         let name = Arc::new(Mutex::new(None));
-        let thread_name = name.clone();
+        let opening = Arc::new(AtomicBool::new(false));
+        let thread = Shared {
+            level: level.clone(),
+            name: name.clone(),
+            opening: opening.clone(),
+        };
         let _ = std::thread::Builder::new()
             .name("utter-mic".into())
-            .spawn(move || {
-                run(
-                    rx,
-                    thread_hold,
-                    on_ready,
-                    on_fail,
-                    thread_level,
-                    thread_name,
-                )
-            });
+            .spawn(move || run(rx, thread_hold, on_ready, on_fail, thread));
         Mic {
             cmds,
             hold,
             level,
             name,
+            opening,
         }
     }
 
@@ -136,7 +149,9 @@ impl Mic {
     pub fn stop(&self) -> Result<Vec<i16>, MicError> {
         let (tx, rx) = mpsc::channel();
         let _ = self.cmds.send(Cmd::Stop(tx));
-        let result = rx.recv_timeout(STOP_WAIT).unwrap_or(Err(MicError::Failed));
+        let result = rx
+            .recv_timeout(STOP_WAIT)
+            .unwrap_or_else(|_| Err(stop_timed_out(self.opening.load(Ordering::SeqCst))));
         self.hold.fetch_add(1, Ordering::SeqCst);
         result
     }
@@ -153,26 +168,38 @@ impl Mic {
     }
 }
 
+/// What the mic thread shares with [`Mic`].
+struct Shared {
+    level: Level,
+    name: Arc<Mutex<Option<String>>>,
+    opening: Arc<AtomicBool>,
+}
+
 fn run(
     rx: mpsc::Receiver<Cmd>,
     hold: Arc<AtomicU64>,
     on_ready: OnReady,
     on_fail: OnFail,
-    level: Level,
-    name: Arc<Mutex<Option<String>>>,
+    shared: Shared,
 ) {
+    let Shared {
+        level,
+        name,
+        opening,
+    } = shared;
     let named = move |device: Option<&handy_recorder::InputDevice>| {
-        if let Some(d) = device {
-            *name
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(d.name.clone());
-        }
+        *name
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = device.map(|d| d.name.clone());
     };
+    // Why the last open failed, for a stop that finds no recorder.
+    let mut failed_open = None;
     let mut open: Option<Recorder<LevelSink>> = None;
     for cmd in rx {
         match cmd {
             Cmd::Open(id, feed) => {
                 open = None;
+                failed_open = None;
                 // The old recorder is gone: start the new hold from silence.
                 level.set(0.0);
                 if hold.load(Ordering::SeqCst) != id {
@@ -181,12 +208,15 @@ fn run(
                 }
                 let fail = on_fail.clone();
                 let current = hold.clone();
+                named(None); // a failure before the open says no older mic's name
+                opening.store(true, Ordering::SeqCst);
                 let opened =
                     Recorder::open_with_failure_handler(RecorderConfig::speech(), move |e| {
                         if current.load(Ordering::SeqCst) == id {
                             fail(id, mic_error(e.kind()));
                         }
                     });
+                opening.store(false, Ordering::SeqCst);
                 match &opened {
                     Ok(r) => named(Some(&r.info().device)),
                     Err(e) => named(e.device()),
@@ -207,6 +237,7 @@ fn run(
                     }
                     Ok(_) => {}
                     Err(e) => {
+                        failed_open = Some(mic_error(e.kind()));
                         if hold.load(Ordering::SeqCst) == id {
                             on_fail(id, mic_error(e.kind()));
                         }
@@ -223,7 +254,7 @@ fn run(
                             to_i16(&s.sink.inner.into_samples())
                         })
                         .map_err(|e| mic_error(e.kind())),
-                    None => Err(MicError::NoSound),
+                    None => Err(no_recorder(failed_open.take())),
                 };
                 level.set(0.0);
                 let _ = reply.send(result);
@@ -239,6 +270,14 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_while_the_mic_is_still_opening_says_so() {
+        assert_eq!(stop_timed_out(true), MicError::SlowStart);
+        assert_eq!(stop_timed_out(false), MicError::Failed);
+        assert_eq!(no_recorder(Some(MicError::Busy)), MicError::Busy);
+        assert_eq!(no_recorder(None), MicError::NoSound);
+    }
 
     #[test]
     fn samples_are_scaled_and_clamped() {

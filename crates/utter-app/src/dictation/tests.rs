@@ -1047,3 +1047,17 @@ fn a_recording_that_is_not_sent_ends_its_live_words() {
         assert!(!t.env.calls.iter().any(|c| matches!(c, Call::Send(..))));
     }
 }
+
+#[test]
+fn a_mic_lost_in_tap_mode_after_only_silence_fails_once_with_the_real_reason() {
+    let mut t = tapping();
+    tap(&mut t);
+    t.env.samples = Ok(vec![0; 8_000]);
+    t.ev(Event::MicFailed(MicError::Disconnected));
+    assert_eq!(t.env.sounds(), vec![Sound::Start, Sound::Fail], "once");
+    assert_eq!(
+        t.flow.phase(),
+        Phase::Failed(Failure::Mic(MicError::Disconnected))
+    );
+    assert!(!t.env.calls.iter().any(|c| matches!(c, Call::Send(..))));
+}
