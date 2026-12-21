@@ -360,7 +360,10 @@ utter models remove <model>       # delete a model you no longer use (not the ac
 You can keep several models downloaded; one is active at a time. Switching waits for a
 transcription in progress, then unloads the old model; the next request loads the new
 one. Memory includes the part the graphics processor holds, which macOS counts as system
-("wired") memory rather than under the utter process.
+("wired") memory rather than under the utter process. While it transcribes, the graphics
+processor needs about 4 MB more per second of speech, for at most 30 seconds at a time:
+longer recordings are transcribed in pieces, cut where you pause, so even a 5-minute
+dictation needs only about 150 MB more.
 
 Each model comes from its maker under its own licence; utter shows the licence's name and
 link and asks once per model. `--yes` accepts without asking, for scripts.
