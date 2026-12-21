@@ -372,17 +372,35 @@ pub struct Supervisor {
 /// What the memory guard needs to know about the worker beyond its footprint.
 #[derive(Debug, Default)]
 pub struct WorkerMemory {
-    /// The graphics memory it last reported, in bytes (0 before a report or after it
-    /// ended).
-    graphics: AtomicU64,
-    /// The size of the model file it loads or has loaded, in bytes.
+    /// The current worker's own slot for the graphics memory it last reported, in
+    /// bytes (0 before a report or after it ended). Each worker's frame reader writes
+    /// only its own slot, so an old worker's late frame never counts for a new one.
+    graphics: std::sync::Mutex<Arc<AtomicU64>>,
+    /// The size of the model file in force, in bytes.
     model: AtomicU64,
 }
 
 impl WorkerMemory {
-    /// The graphics memory the worker last reported, in bytes.
+    /// The graphics memory the current worker last reported, in bytes.
     pub fn graphics(&self) -> u64 {
-        self.graphics.load(Ordering::SeqCst)
+        self.current().load(Ordering::SeqCst)
+    }
+
+    /// A fresh slot for a new worker, which becomes the current one.
+    fn new_worker(&self) -> Arc<AtomicU64> {
+        let slot = Arc::new(AtomicU64::new(0));
+        *self
+            .graphics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = slot.clone();
+        slot
+    }
+
+    fn current(&self) -> Arc<AtomicU64> {
+        self.graphics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// The size of the model it loads or has loaded, in bytes (0 if none or unknown).
@@ -1304,6 +1322,8 @@ impl Owner {
                 let same_model = matches!((&self.model, &model), (Some(a), Some(b))
                     if a.model_id == b.model_id && a.model_path == b.model_path);
                 self.model = model;
+                let size = self.model.as_ref().map_or(0, |m| file_size(&m.model_path));
+                self.memory.model.store(size, Ordering::SeqCst);
                 self.info = None;
                 (self.live_strikes, self.live_rest_until) = (0, None);
                 match self.model {
@@ -1908,8 +1928,7 @@ impl Owner {
             }
         };
         let (frames_tx, frames) = mpsc::channel(4);
-        self.memory.graphics.store(0, Ordering::SeqCst);
-        tokio::spawn(read_frames(stdout, frames_tx, self.memory.clone()));
+        tokio::spawn(read_frames(stdout, frames_tx, self.memory.new_worker()));
         let pid = child.id();
         self.worker = Some(Worker {
             child,
@@ -2264,16 +2283,16 @@ impl Owner {
 async fn read_frames<R: tokio::io::AsyncRead + Unpin>(
     mut out: R,
     frames: mpsc::Sender<Result<FromWorker, ()>>,
-    memory: Arc<WorkerMemory>,
+    graphics: Arc<AtomicU64>,
 ) {
-    read_frames_into(&mut out, &frames, &memory).await;
-    memory.graphics.store(0, Ordering::SeqCst);
+    read_frames_into(&mut out, &frames, &graphics).await;
+    graphics.store(0, Ordering::SeqCst);
 }
 
 async fn read_frames_into<R: tokio::io::AsyncRead + Unpin>(
     out: &mut R,
     frames: &mpsc::Sender<Result<FromWorker, ()>>,
-    memory: &WorkerMemory,
+    graphics: &AtomicU64,
 ) {
     loop {
         let mut len = [0u8; 4];
@@ -2291,7 +2310,7 @@ async fn read_frames_into<R: tokio::io::AsyncRead + Unpin>(
             Err(_) => Err(()),
         };
         if let Ok(FromWorker::Memory { gpu_bytes }) = frame {
-            memory.graphics.store(gpu_bytes, Ordering::SeqCst);
+            graphics.store(gpu_bytes, Ordering::SeqCst);
             continue;
         }
         let bad = frame.is_err();
@@ -2330,5 +2349,70 @@ fn exit_info(status: ExitStatus) -> ExitInfo {
     ExitInfo {
         code: status.code(),
         signal: status.signal(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use utter_core::proto::write_frame;
+
+    fn frame(msg: &FromWorker) -> Vec<u8> {
+        let mut buf = Vec::new();
+        write_frame(&mut buf, msg, &[]).expect("frame");
+        buf
+    }
+
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    #[tokio::test]
+    async fn memory_reports_are_kept_never_passed_on_and_cleared_at_the_end() {
+        let memory = WorkerMemory::default();
+        let (mut tx, rx) = tokio::io::duplex(4096);
+        let (frames_tx, mut frames) = mpsc::channel(4);
+        tokio::spawn(read_frames(rx, frames_tx, memory.new_worker()));
+        let hello = FromWorker::Hello {
+            proto: PROTO_VERSION,
+            build: "b".into(),
+        };
+        for msg in [
+            FromWorker::Memory { gpu_bytes: 100 },
+            hello.clone(),
+            FromWorker::Memory { gpu_bytes: 200 },
+        ] {
+            tx.write_all(&frame(&msg)).await.expect("write");
+        }
+        assert_eq!(frames.recv().await, Some(Ok(hello)));
+        settle().await;
+        assert_eq!(memory.graphics(), 200);
+        assert!(frames.try_recv().is_err(), "a report is not a reply");
+        drop(tx);
+        assert_eq!(frames.recv().await, None);
+        assert_eq!(memory.graphics(), 0, "nothing once the worker is gone");
+    }
+
+    #[tokio::test]
+    async fn an_old_workers_late_report_does_not_count_for_the_new_one() {
+        let memory = WorkerMemory::default();
+        let (mut old_tx, old_rx) = tokio::io::duplex(4096);
+        let (old_frames, _keep) = mpsc::channel(4);
+        tokio::spawn(read_frames(old_rx, old_frames, memory.new_worker()));
+        let (mut new_tx, new_rx) = tokio::io::duplex(4096);
+        let (new_frames, _keep_new) = mpsc::channel(4);
+        tokio::spawn(read_frames(new_rx, new_frames, memory.new_worker()));
+        new_tx
+            .write_all(&frame(&FromWorker::Memory { gpu_bytes: 7 }))
+            .await
+            .expect("write");
+        settle().await;
+        old_tx
+            .write_all(&frame(&FromWorker::Memory { gpu_bytes: 999 }))
+            .await
+            .expect("write");
+        drop(old_tx);
+        settle().await;
+        assert_eq!(memory.graphics(), 7);
     }
 }

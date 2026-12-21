@@ -68,11 +68,20 @@ pub fn run_worker_as<E: Engine, R: Read, W: Write + Send>(
             wake: &wake,
             gpu,
         };
-        let result = worker.run(&mut engine, input, proto, build);
-        ended.store(true, Ordering::SeqCst);
-        wake();
-        result
+        // Stops the reporter however `run` ends, a panic included, so the scope can end.
+        let _stop = EndReporter(&ended, &wake);
+        worker.run(&mut engine, input, proto, build)
     })
+}
+
+/// Ends the memory reporter when dropped.
+struct EndReporter<'a>(&'a AtomicBool, &'a dyn Fn());
+
+impl Drop for EndReporter<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+        (self.1)();
+    }
 }
 
 /// How often the graphics memory is reported while busy.
@@ -95,12 +104,18 @@ fn report_memory<W: Write>(
             continue;
         }
         std::thread::park_timeout(MEMORY_EVERY);
+        // Checked while holding the pipe: the main thread marks the job over before it
+        // writes the reply and the report after it, so a reading from the job can never
+        // land after them.
+        let mut out = output
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if busy.load(Ordering::SeqCst)
             && !ended.load(Ordering::SeqCst)
             && let Some(gpu_bytes) = gpu()
         {
             // A broken pipe is the main thread's to notice.
-            let _ = send(output, &FromWorker::Memory { gpu_bytes });
+            let _ = write_frame(&mut *out, &FromWorker::Memory { gpu_bytes }, &[]);
         }
     }
 }
@@ -607,6 +622,47 @@ mod tests {
         assert!(during >= 2, "every 250 ms of a 700 ms job: {during}");
         assert_eq!(replies.get(done + 1), Some(&memory), "once after the job");
         assert_eq!(replies.len(), done + 2, "nothing while idle");
+    }
+
+    #[test]
+    fn an_engine_panic_mid_job_does_not_leave_the_reporter_running() {
+        #[derive(Debug, Default)]
+        struct Panics(GpuEngine);
+        impl Engine for Panics {
+            fn load(&mut self, spec: &LoadSpec) -> Result<EngineInfo, EngineError> {
+                self.0.load(spec)
+            }
+            fn transcribe(&mut self, _: &[i16], _: &JobOptions) -> Result<Transcript, EngineError> {
+                panic!("engine bug");
+            }
+            fn live(
+                &mut self,
+                o: &JobOptions,
+                io: &mut dyn LiveIo,
+            ) -> Result<LiveEnd, EngineError> {
+                self.0.live(o, io)
+            }
+            fn unload(&mut self) {}
+            fn gpu_reader(&self) -> fn() -> Option<u64> {
+                forty_two_mb
+            }
+        }
+        let mut input = Vec::new();
+        for (h, p) in [(ToWorker::Load(spec()), vec![]), job(&[1, 2])] {
+            write_frame(&mut input, &h, &p).expect("frame");
+        }
+        let (done_tx, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut output = Vec::new();
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_worker(Panics::default(), Cursor::new(input), &mut output)
+            }));
+            let _ = done_tx.send(r.is_err());
+        });
+        let panicked = done
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the worker ends instead of waiting for its reporter");
+        assert!(panicked);
     }
 
     #[test]

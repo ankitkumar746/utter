@@ -52,6 +52,7 @@ fn test_models() -> Vec<Entry> {
     vec![
         entry("ok", "ok.gguf", Kind::Speech),
         entry("other", "other.gguf", Kind::Speech),
+        entry("gpu", "gpu-3000.gguf", Kind::Speech),
         entry("streaming", "streaming.gguf", Kind::Speech),
         entry("x-fail-load", "x-fail-load.gguf", Kind::Speech),
         entry("slow", "slow-load-3000.gguf", Kind::Speech),
@@ -1046,6 +1047,33 @@ async fn worker_over_the_memory_limit_is_ended() {
     );
     assert!(log_count(&h.home, "\"memory_limit\"") >= 1);
     assert!(log_count(&h.home, "\"pressure_changed\"") >= 1);
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_whose_graphics_memory_runs_away_is_ended() {
+    // The fake reports 3000 MB of graphics memory; its own footprint is tiny.
+    let h = new_home(
+        "model = \"gpu\"\nmemory_target_mb = 500\nmemory_limit_mb = 1000\n",
+        false,
+    );
+    place(&h.home, "gpu-3000.gguf");
+    let mut o = options(&h.home);
+    o.memory_poll = Duration::from_millis(50);
+    let d = launch(o).await;
+    wait_state(&h.home, "ready").await;
+    let (status, body) = transcribe(&h.home, &h.token, &command_wav(6, 1)).await;
+    assert!(status == 500 || status == 200, "{status} {body}");
+    let err = wait_state(&h.home, "error").await;
+    assert!(
+        err["detail"]
+            .as_str()
+            .is_some_and(|s| s.contains("memory limit")),
+        "{err}"
+    );
+    assert!(log_count(&h.home, "\"memory_over_limit\"") >= 1);
+    assert!(log_count(&h.home, "\"graphics_mb\":3000") >= 1);
     d.handle.shutdown();
     let _ = d.task.await;
 }

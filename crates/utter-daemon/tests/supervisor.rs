@@ -1928,3 +1928,22 @@ async fn the_workers_graphics_memory_and_the_models_size_reach_the_memory_guard(
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn choosing_another_model_reads_its_size_at_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (first, second) = (dir.path().join("a.gguf"), dir.path().join("b.gguf"));
+    std::fs::write(&first, vec![0u8; 1_000]).expect("first");
+    std::fs::write(&second, vec![0u8; 3_000]).expect("second");
+    let (cfg, _) = config(Some(LoadSpec {
+        model_path: first,
+        ..spec("unused", "m-1")
+    }));
+    let s = Supervisor::new(cfg);
+    assert_eq!(s.memory().model(), 1_000);
+    s.set_model(Some(LoadSpec {
+        model_path: second,
+        ..spec("unused", "m-2")
+    }));
+    wait_for("the new model's size", || s.memory().model() == 3_000).await;
+}
