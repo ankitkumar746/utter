@@ -184,7 +184,7 @@ mod tests {
         let (out, err, r) = run(|io| set(&home, &[], "dictation_live", "paste", io));
         r.expect("set");
         assert!(out.contains("dictation_live = paste"), "{out}");
-        assert!(err.contains("21 of 1,148 words"), "{err}");
+        assert!(err.contains("1.8% of words"), "{err}");
         let (_, err, _) = run(|io| set(&home, &[], "dictation_live", "preview", io));
         assert_eq!(err, "");
     }

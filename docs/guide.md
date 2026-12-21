@@ -126,8 +126,8 @@ preview`, to see your words in the capsule while you speak:
 | `preview` | your words as you speak | the accurate text: utter goes over the whole recording again when you stop, as with `off` |
 | `paste` | your words as you speak | those live words: there almost at once, however long you spoke, but with more mistakes |
 
-- In utter's own test (1,148 words of public recordings), live words had 21 words wrong and
-  the accurate text 13. Your own speech may do better or worse. The menu says so before it turns
+- In utter's own test (1,148 words of public recordings), 1.8% of live words came out wrong,
+  against 1.1% for the accurate text: about 60% more mistakes. Your own speech may do better or worse. The menu says so before it turns
   `paste` on, until you tick "Don't show this again".
 - The first words come after about two seconds, later if the model is still loading.
 - With `paste`, if the live words fail or fall behind, utter types the accurate text.

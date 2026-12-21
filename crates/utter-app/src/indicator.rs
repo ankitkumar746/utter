@@ -73,6 +73,37 @@ pub const WORDS_MARGIN: f64 = 20.0;
 pub const WORDS_BARS_Y: f64 = 17.0;
 pub const WORDS_TEXT_Y: f64 = 37.0;
 
+/// Where a line of words `text_width` wide starts in a room `room` wide: centred while
+/// it fits, then its end against the right edge (older words go out on the left).
+pub fn words_x(text_width: f64, room: f64) -> f64 {
+    if text_width <= room {
+        ((room - text_width) / 2.0).round()
+    } else {
+        room - text_width.ceil()
+    }
+}
+
+/// Where `old` text goes on in `new`: the first byte of `old` from which the rest of it
+/// starts `new` (its words that are still shown). At least half of `old` must go on, so
+/// a letter or two that happen to match do not count. `None` if not.
+pub fn kept_from(old: &str, new: &str) -> Option<usize> {
+    old.char_indices()
+        .map(|(i, _)| i)
+        .take_while(|&i| i <= old.len() / 2)
+        .find(|&i| new.starts_with(&old[i..]))
+}
+
+/// One frame of the words sliding to `target`: about 95 % of the way in 0.27 s, at any
+/// frame rate, landing on it exactly.
+pub fn slide(x: f64, target: f64, dt: f64) -> f64 {
+    let next = x + (target - x) * (1.0 - (-dt.max(0.0) / 0.09).exp());
+    if (target - next).abs() < 0.25 {
+        target
+    } else {
+        next
+    }
+}
+
 /// The capsule's height for `what`.
 pub fn capsule_height(what: Show) -> f64 {
     if what == Show::Words {
@@ -240,6 +271,54 @@ mod tests {
             show(Some(Phase::Transcribing), false, false),
             Show::Transcribing
         );
+    }
+
+    #[test]
+    fn words_are_centred_until_full_then_keep_their_end_in_view() {
+        assert_eq!(words_x(100.0, 320.0), 110.0);
+        assert_eq!(words_x(320.0, 320.0), 0.0);
+        assert_eq!(words_x(500.4, 320.0), -181.0);
+    }
+
+    #[test]
+    fn words_still_shown_are_found_in_the_new_text() {
+        assert_eq!(kept_from("so let's", "so let's move"), Some(0));
+        assert_eq!(
+            kept_from("é so let's", "so let's move"),
+            Some(3),
+            "front cut off"
+        );
+        assert_eq!(
+            kept_from("so let's", "so lets move"),
+            None,
+            "a word changed"
+        );
+        assert_eq!(
+            kept_from("ab cd", "d is new"),
+            None,
+            "one letter is no match"
+        );
+        assert_eq!(kept_from("", "a"), None);
+    }
+
+    #[test]
+    fn words_slide_smoothly_and_land_exactly() {
+        let mut x = 0.0;
+        let mut seen = vec![];
+        // Two thirds of a second at 60 frames a second.
+        for _ in 0..40 {
+            x = slide(x, -60.0, 1.0 / 60.0);
+            seen.push(x);
+        }
+        assert!(seen.windows(2).all(|w| w[1] <= w[0]), "one way only");
+        assert!(
+            (seen[0] - -10.4).abs() < 1.0,
+            "a small first step: {}",
+            seen[0]
+        );
+        assert_eq!(*seen.last().expect("last"), -60.0);
+        assert_eq!(slide(5.0, 5.0, 0.016), 5.0);
+        assert_eq!(slide(0.0, -60.0, -1.0), 0.0, "time never runs back");
     }
 
     #[test]

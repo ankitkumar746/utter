@@ -233,10 +233,10 @@ pub enum DictationLive {
 
 impl DictationLive {
     /// What to know before turning on `Paste` (measured on 1148 words of public
-    /// recordings, 2026-12-19).
+    /// recordings, 2026-12-19: 21 wrong live, 13 with the full pass).
     pub const PASTE_WARNING: &'static str = "Text appears almost at once, but with more \
-        mistakes. In utter's own test, 21 of 1,148 words were wrong, against 13 normally. \
-        Your own speech may do better or worse.";
+        mistakes. In utter's own test, 1.8% of words came out wrong, against 1.1% normally: \
+        about 60% more mistakes. Your own speech may do better or worse.";
 
     /// The value as written in settings.
     pub fn as_str(self) -> &'static str {
