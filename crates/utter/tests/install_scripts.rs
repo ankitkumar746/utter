@@ -1,0 +1,748 @@
+//! `install.sh` and the scripts it runs, run in a folder of their own: a
+//! temporary HOME, Applications and Homebrew, and `stand_in.sh` for every tool that would
+//! change this Mac. `UTTER_TEST_DIR` makes the scripts use only those.
+
+use std::io::Write;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// The tools the scripts may run. `cargo` and `cmake` too: nothing is built here.
+const TOOLS: [&str; 10] = [
+    "launchctl",
+    "lsregister",
+    "tccutil",
+    "security",
+    "codesign",
+    "sysctl",
+    "uname",
+    "xcode-select",
+    "cargo",
+    "cmake",
+];
+const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+const KEYCHAIN: &str = "Library/Keychains/utter-signing.keychain-db";
+const EXE: &str = "Contents/MacOS/utter";
+
+/// A pretend Mac in a temporary folder.
+struct Mac {
+    dir: tempfile::TempDir,
+    /// What the user's shell has on PATH before macOS's own folders.
+    path: Vec<PathBuf>,
+    shell: &'static str,
+}
+
+/// How a run ended, and everything it printed.
+struct Ran {
+    code: Option<i32>,
+    text: String,
+}
+
+impl Ran {
+    fn ok(self) -> String {
+        assert_eq!(self.code, Some(0), "{}", self.text);
+        self.text
+    }
+    fn failed(self) -> String {
+        assert!(self.code.is_some_and(|c| c != 0), "{}", self.text);
+        self.text
+    }
+}
+
+impl Mac {
+    /// A Mac with the build tools and a signing identity, and nothing of utter's.
+    fn new() -> Mac {
+        let dir = tempfile::tempdir().expect("dir");
+        let mac = Mac {
+            path: vec![dir.path().join("homebrew/bin")],
+            dir,
+            shell: "/bin/zsh",
+        };
+        for d in ["bin", "home", "Applications", "homebrew/bin", "fail"] {
+            std::fs::create_dir_all(mac.at(d)).expect("folder");
+        }
+        for tool in TOOLS {
+            mac.add_tool(&format!("bin/{tool}"));
+        }
+        mac.add_tool("homebrew/bin/brew");
+        mac.write(&format!("home/{KEYCHAIN}"), "identity");
+        mac.write("version", "1.0.0");
+        mac
+    }
+
+    fn at(&self, path: &str) -> PathBuf {
+        self.dir.path().join(path)
+    }
+    fn home(&self, path: &str) -> PathBuf {
+        self.at("home").join(path)
+    }
+    fn write(&self, path: &str, text: &str) {
+        let path = self.at(path);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+        std::fs::write(path, text).expect("write");
+    }
+    fn read(&self, path: &str) -> String {
+        std::fs::read_to_string(self.at(path)).unwrap_or_default()
+    }
+    fn add_tool(&self, path: &str) {
+        let to = self.at(path);
+        std::fs::create_dir_all(to.parent().expect("parent")).expect("folder");
+        std::fs::write(&to, include_str!("stand_in.sh")).expect("stand-in");
+        std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    /// Makes `tool` (or `tool-argument`) fail.
+    fn fail(&self, tool: &str) {
+        self.write(&format!("fail/{tool}"), "");
+    }
+    fn calls(&self) -> String {
+        self.read("calls")
+    }
+
+    /// An installed utter.app, with `mark` as its version.
+    fn app(&self, apps: &str, mark: &str) -> PathBuf {
+        let app = format!("{apps}/utter.app");
+        self.add_tool(&format!("{app}/{EXE}"));
+        let exe = self.at(&app).join(EXE);
+        let text = std::fs::read_to_string(&exe).expect("exe");
+        std::fs::write(&exe, format!("{text}# {mark}\n")).expect("exe");
+        self.write(
+            &format!("{app}/Contents/Info.plist"),
+            "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>local.utter</string></dict></plist>",
+        );
+        self.at(&app)
+    }
+    /// The version `app` was given, or `None` without an app.
+    fn version(&self, app: &Path) -> Option<String> {
+        let text = std::fs::read_to_string(app.join(EXE)).ok()?;
+        text.lines()
+            .last()
+            .map(|l| l.trim_start_matches("# ").to_owned())
+    }
+    fn link(&self, at: &str, to: &Path) -> PathBuf {
+        let at = self.at(at);
+        std::fs::create_dir_all(at.parent().expect("parent")).expect("folder");
+        symlink(to, &at).expect("link");
+        at
+    }
+    /// utter set up and starting at login from `app`.
+    fn set_up(&self, app: &Path) {
+        self.write("home/.utter/config.toml", "");
+        self.write(
+            "home/Library/LaunchAgents/local.utter.plist",
+            &format!("<string>{}</string>", app.join(EXE).display()),
+        );
+    }
+    /// Every file and link here with its contents, to compare before and after.
+    fn everything(&self) -> Vec<String> {
+        fn walk(dir: &Path, out: &mut Vec<String>) {
+            for e in std::fs::read_dir(dir).expect("dir") {
+                let p = e.expect("entry").path();
+                if p.ends_with("calls") {
+                    continue;
+                }
+                if p.is_symlink() {
+                    out.push(format!("{p:?} -> {:?}", std::fs::read_link(&p)));
+                } else if p.is_dir() {
+                    out.push(format!("{p:?}"));
+                    walk(&p, out);
+                } else {
+                    out.push(format!("{p:?} {:?}", std::fs::read(&p)));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(self.dir.path(), &mut out);
+        out.sort();
+        out
+    }
+
+    /// The one place that starts anything: always inside this folder.
+    fn run(&self, mut cmd: Command, answers: &str) -> Ran {
+        let system = SYSTEM_PATH.split(':').map(PathBuf::from);
+        let path = std::env::join_paths(self.path.iter().cloned().chain(system)).expect("PATH");
+        // Output in one stream, in order, as in a terminal.
+        let out_path = self.at("output");
+        let out = std::fs::File::create(&out_path).expect("output");
+        let mut child = cmd
+            .env_clear()
+            .env("UTTER_TEST_DIR", self.dir.path())
+            .env("HOME", self.at("home"))
+            .env("TMPDIR", std::env::temp_dir())
+            .env("SHELL", self.shell)
+            .env("PATH", path)
+            .stdin(Stdio::piped())
+            .stderr(out.try_clone().expect("output"))
+            .stdout(out)
+            .spawn()
+            .expect("run");
+        // A script that stopped early does not read its answers.
+        let _ = child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(answers.as_bytes());
+        let code = child.wait().expect("wait").code();
+        let text = std::fs::read_to_string(&out_path).expect("output");
+        std::fs::remove_file(&out_path).expect("output");
+        Ran { code, text }
+    }
+    fn script(&self, name: &str, args: &[&str], answers: &str) -> Ran {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut cmd = Command::new("/bin/bash");
+        cmd.arg(root.join(name)).args(args);
+        self.run(cmd, answers)
+    }
+    fn bundle(&self) -> Ran {
+        self.script("scripts/bundle.sh", &[], "")
+    }
+}
+
+fn there(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
+}
+
+// ---- scripts/bundle.sh ----
+
+#[test]
+fn the_scripts_refuse_a_test_folder_without_its_own_home() {
+    let mac = Mac::new();
+    for name in [
+        "scripts/bundle.sh",
+        "scripts/signing-setup.sh",
+        "install.sh",
+    ] {
+        let mut cmd = Command::new("/bin/bash");
+        cmd.arg(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(name),
+        );
+        cmd.env_clear()
+            .env("PATH", SYSTEM_PATH)
+            .env("UTTER_TEST_DIR", mac.at("Applications"))
+            .env("HOME", mac.at("home"));
+        let out = cmd.stdin(Stdio::null()).output().expect("run");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains("HOME is not inside"),
+            "{name}: {err}"
+        );
+    }
+    assert_eq!(mac.calls(), "");
+}
+
+#[test]
+fn a_first_install_goes_to_applications_and_says_what_is_next() {
+    let mac = Mac::new();
+    let text = mac.bundle().ok();
+    let app = mac.at("Applications/utter.app");
+    assert_eq!(mac.version(&app).as_deref(), Some("1.0.0"));
+    assert!(text.contains("Installed. Next: utter setup"), "{text}");
+    assert!(!there(&mac.home(".utter")), "setup makes it, not install");
+    assert!(!there(&mac.home("Applications")), "not needed: {text}");
+    assert_eq!(
+        std::fs::read_link(mac.at("homebrew/bin/utter")).expect("link"),
+        app.join(EXE)
+    );
+    assert!(
+        !mac.calls().contains("utter restart"),
+        "nothing ran before, so nothing starts"
+    );
+}
+
+#[test]
+fn install_uses_the_users_own_applications_folder_when_the_shared_one_is_closed() {
+    let mac = Mac::new();
+    let shared = mac.at("Applications");
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o555)).expect("chmod");
+    let text = mac.bundle().ok();
+    assert!(there(&mac.home("Applications/utter.app")), "{text}");
+    assert!(
+        text.contains("cannot write to") && text.contains("home/Applications"),
+        "{text}"
+    );
+}
+
+#[test]
+fn install_never_replaces_another_app_called_utter() {
+    let mac = Mac::new();
+    mac.write(
+        "Applications/utter.app/Contents/Info.plist",
+        "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.example.other</string></dict></plist>",
+    );
+    let text = mac.bundle().ok();
+    assert!(text.contains("another app"), "{text}");
+    assert!(
+        mac.read("Applications/utter.app/Contents/Info.plist")
+            .contains("com.example.other")
+    );
+    assert!(there(&mac.home("Applications/utter.app")), "{text}");
+}
+
+#[test]
+fn an_applications_folder_others_can_change_is_refused() {
+    let mac = Mac::new();
+    let apps = mac.at("Applications");
+    std::fs::set_permissions(&apps, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+    let err = mac.bundle().failed();
+    assert!(err.contains("chmod go-w"), "{err}");
+    let mode = std::fs::metadata(&apps).expect("apps").permissions().mode();
+    assert_eq!(mode & 0o777, 0o777, "left as it was");
+    assert_eq!(std::fs::read_dir(&apps).expect("apps").count(), 0);
+}
+
+#[test]
+fn an_applications_folder_the_admin_group_can_change_is_fine() {
+    let mac = Mac::new();
+    let apps = mac.at("Applications");
+    std::fs::set_permissions(&apps, std::fs::Permissions::from_mode(0o775)).expect("chmod");
+    if std::os::unix::fs::chown(&apps, None, Some(80)).is_err() {
+        return; // this user is not an admin
+    }
+    mac.bundle().ok();
+    let mode = std::fs::metadata(&apps).expect("apps").permissions().mode();
+    assert_eq!(mode & 0o777, 0o775, "left as it was");
+}
+
+#[test]
+fn install_without_a_signing_identity_says_how_to_make_one() {
+    let mac = Mac::new();
+    std::fs::remove_file(mac.home(KEYCHAIN)).expect("no keychain");
+    let err = mac.bundle().failed();
+    assert!(
+        err.contains("./install.sh") && err.contains("just signing-setup"),
+        "{err}"
+    );
+    assert!(!there(&mac.at("Applications/utter.app")));
+    assert!(!there(&mac.at("homebrew/bin/utter")));
+}
+
+#[test]
+fn moving_from_the_users_folder_leaves_one_copy_and_moves_the_login_entry() {
+    let mac = Mac::new();
+    let old = mac.app("home/Applications", "0.9.0");
+    mac.set_up(&old);
+    let old_link = mac.link("home/.cargo/bin/utter", &old.join(EXE));
+    mac.write("loaded", "gui/501/local.utter = {\n\tpid = 42\n}\n");
+    let text = mac.bundle().ok();
+    let new = mac.at("Applications/utter.app");
+    assert_eq!(mac.version(&new).as_deref(), Some("1.0.0"));
+    assert!(!there(&old), "{text}");
+    assert!(text.contains("Removed the old copy"), "{text}");
+    let entry = mac.read("home/Library/LaunchAgents/local.utter.plist");
+    assert!(
+        entry.contains(&new.join(EXE).display().to_string()),
+        "{entry}"
+    );
+    assert!(!there(&old_link), "the old link is gone: {text}");
+    assert!(there(&mac.at("homebrew/bin/utter")));
+    assert!(mac.calls().contains("utter restart"), "it was running");
+    assert!(
+        mac.calls()
+            .contains(&format!("lsregister -u {}", old.display())),
+        "macOS forgets the old copy"
+    );
+}
+
+#[test]
+fn the_old_copy_stays_while_the_login_entry_still_needs_it() {
+    let mac = Mac::new();
+    let old = mac.app("home/Applications", "0.9.0");
+    mac.set_up(&old);
+    // `utter service refresh` fails, so the entry keeps naming the old copy.
+    mac.fail("utter-service");
+    let text = mac.bundle().failed();
+    assert_eq!(mac.version(&old).as_deref(), Some("0.9.0"), "{text}");
+    assert!(text.contains("still starts"), "{text}");
+}
+
+#[test]
+fn a_failed_build_or_signature_keeps_the_old_app() {
+    for (fail, bad) in [
+        ("cargo-build", None),
+        ("codesign---force", None),
+        ("", Some("Applications/.utter.app.new")),
+        // Found only after the swap: rolled back.
+        ("", Some("Applications/utter.app")),
+    ] {
+        let mac = Mac::new();
+        let app = mac.app("Applications", "0.9.0");
+        let user_copy = mac.app("home/Applications", "0.8.0");
+        if !fail.is_empty() {
+            mac.fail(fail);
+        }
+        if let Some(bad) = bad {
+            mac.write("bad-signature", &mac.at(bad).display().to_string());
+        }
+        let text = mac.bundle().failed();
+        assert_eq!(
+            mac.version(&app).as_deref(),
+            Some("0.9.0"),
+            "{fail} {bad:?}: {text}"
+        );
+        assert_eq!(mac.version(&user_copy).as_deref(), Some("0.8.0"), "{text}");
+        assert!(!there(&mac.at("Applications/.utter.app.new")), "{text}");
+        assert!(!there(&mac.at("Applications/.utter.app.old")), "{text}");
+    }
+}
+
+#[test]
+fn ctrl_c_during_an_install_keeps_the_old_app() {
+    let verify_in_place = |mac: &Mac| {
+        let app = mac.at("Applications/utter.app");
+        format!("codesign --verify --strict {}", app.display())
+    };
+    for in_place in [false, true] {
+        let mac = Mac::new();
+        let app = mac.app("Applications", "0.9.0");
+        let during = if in_place {
+            verify_in_place(&mac)
+        } else {
+            "codesign --force".to_owned()
+        };
+        mac.write("interrupt", &during);
+        let ran = mac.bundle();
+        assert_eq!(ran.code, Some(130), "{}", ran.text);
+        assert!(mac.calls().contains(&during));
+        assert_eq!(mac.version(&app).as_deref(), Some("0.9.0"), "{}", ran.text);
+        assert!(!there(&mac.at("Applications/.utter.app.new")));
+        assert!(!there(&mac.at("Applications/.utter.app.old")));
+        assert!(mac.calls().contains("security lock-keychain"));
+    }
+}
+
+#[test]
+fn an_install_cut_off_in_the_swap_puts_the_old_app_back() {
+    let mac = Mac::new();
+    let app = mac.app("Applications", "0.9.0");
+    std::fs::rename(&app, mac.at("Applications/.utter.app.old")).expect("cut off");
+    mac.fail("cargo-build");
+    mac.bundle().failed();
+    assert_eq!(mac.version(&app).as_deref(), Some("0.9.0"));
+}
+
+#[test]
+fn the_same_build_is_not_signed_again() {
+    let mac = Mac::new();
+    mac.bundle().ok();
+    let signed = |mac: &Mac| mac.calls().matches("codesign --force").count();
+    assert_eq!(signed(&mac), 1);
+    let text = mac.bundle().ok();
+    assert_eq!(signed(&mac), 1, "{text}");
+    assert!(text.contains("already installed"), "{text}");
+    mac.write("version", "1.0.1");
+    mac.bundle().ok();
+    assert_eq!(signed(&mac), 2);
+    let app = mac.at("Applications/utter.app");
+    assert_eq!(mac.version(&app).as_deref(), Some("1.0.1"));
+}
+
+#[test]
+fn the_command_link_goes_to_the_first_folder_on_path() {
+    for (on_path, want) in [
+        (
+            &["homebrew/bin", "home/.cargo/bin", "home/.local/bin"][..],
+            "homebrew/bin",
+        ),
+        (
+            &["home/.local/bin", "home/.cargo/bin"][..],
+            "home/.cargo/bin",
+        ),
+        (&["home/.local/bin"][..], "home/.local/bin"),
+    ] {
+        let mut mac = Mac::new();
+        for d in on_path {
+            std::fs::create_dir_all(mac.at(d)).expect("bin");
+        }
+        mac.path = on_path.iter().map(|d| mac.at(d)).collect();
+        let text = mac.bundle().ok();
+        for d in ["homebrew/bin", "home/.cargo/bin", "home/.local/bin"] {
+            assert_eq!(
+                there(&mac.at(d).join("utter")),
+                d == want,
+                "{d} for {on_path:?}"
+            );
+        }
+        assert!(!text.contains("export PATH"), "{text}");
+    }
+}
+
+#[test]
+fn without_a_folder_on_path_the_exact_line_to_add_is_shown() {
+    for (shell, want) in [
+        (
+            "/bin/zsh",
+            r#"echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc"#,
+        ),
+        (
+            "/bin/bash",
+            r#"echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bash_profile"#,
+        ),
+        ("/opt/homebrew/bin/fish", "fish_add_path ~/.local/bin"),
+    ] {
+        let mut mac = Mac::new();
+        mac.path = Vec::new();
+        mac.shell = shell;
+        let text = mac.bundle().ok();
+        assert!(there(&mac.home(".local/bin/utter")));
+        assert!(!there(&mac.at("homebrew/bin/utter")));
+        assert!(text.contains(want), "{text}");
+        // `utter` alone would not be found yet.
+        let next = format!("Next: {} setup", mac.home(".local/bin/utter").display());
+        assert!(text.contains(&next), "{text}");
+    }
+}
+
+#[test]
+fn a_folder_on_path_that_is_not_writable_is_passed_over() {
+    let mut mac = Mac::new();
+    std::fs::create_dir_all(mac.home(".cargo/bin")).expect("bin");
+    mac.path.push(mac.home(".cargo/bin"));
+    let brew = mac.at("homebrew/bin");
+    std::fs::set_permissions(&brew, std::fs::Permissions::from_mode(0o555)).expect("chmod");
+    mac.bundle().ok();
+    assert!(there(&mac.home(".cargo/bin/utter")));
+}
+
+#[test]
+fn a_file_that_is_not_utters_link_is_never_replaced() {
+    let mut mac = Mac::new();
+    mac.path.push(mac.home(".cargo/bin"));
+    mac.path.push(mac.home(".local/bin"));
+    mac.write("homebrew/bin/utter", "someone else's");
+    std::fs::set_permissions(
+        mac.at("homebrew/bin/utter"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .expect("chmod");
+    mac.link("home/.cargo/bin/utter", Path::new("/usr/bin/true"));
+    mac.link("home/.local/bin/utter", Path::new("/nowhere/utter"));
+    let text = mac.bundle().ok();
+    assert_eq!(mac.read("homebrew/bin/utter"), "someone else's");
+    for (at, to) in [
+        (".cargo/bin/utter", "/usr/bin/true"),
+        (".local/bin/utter", "/nowhere/utter"),
+    ] {
+        assert_eq!(
+            std::fs::read_link(mac.home(at)).expect("link"),
+            Path::new(to)
+        );
+    }
+    assert!(text.contains("not utter's"), "{text}");
+    let exe = mac.at("Applications/utter.app").join(EXE);
+    assert!(
+        text.contains(&format!("Next: {} setup", exe.display())),
+        "{text}"
+    );
+
+    // One free folder: used, with a warning that another `utter` comes first.
+    std::fs::remove_file(mac.home(".cargo/bin/utter")).expect("free");
+    let text = mac.bundle().ok();
+    assert!(there(&mac.home(".cargo/bin/utter")));
+    assert!(text.contains("comes first"), "{text}");
+}
+
+#[test]
+fn only_utters_own_cargo_install_is_removed() {
+    let mac = Mac::new();
+    mac.write("cargo-installed", "utter v0.3.0:\n    utter\n");
+    mac.bundle().ok();
+    assert!(!mac.calls().contains("cargo uninstall"), "someone else's");
+    mac.write(
+        "cargo-installed",
+        "utter v0.1.0 (/Users/x/git/utter/crates/utter):\n    utter\n",
+    );
+    mac.bundle().ok();
+    assert!(mac.calls().contains("cargo uninstall utter"));
+}
+
+// ---- scripts/signing-setup.sh ----
+
+#[test]
+fn the_password_rule_is_said_before_the_password_is_asked() {
+    let mac = Mac::new();
+    std::fs::remove_file(mac.home(KEYCHAIN)).expect("no keychain");
+    let text = mac
+        .script(
+            "scripts/signing-setup.sh",
+            &[],
+            "y\nlong enough\nlong enough\n",
+        )
+        .ok();
+    let rule = text.find("at least 8 characters").expect("rule");
+    let asked = text.find("Choose a password").expect("question");
+    assert!(rule < asked, "{text}");
+    assert!(text.contains("every update"), "{text}");
+    assert!(
+        mac.read("security-input")
+            .contains("create-keychain -p \"long enough\"")
+    );
+    assert!(!mac.calls().contains("long enough"), "never an argument");
+}
+
+#[test]
+fn a_short_or_mistyped_password_is_asked_again() {
+    let mac = Mac::new();
+    std::fs::remove_file(mac.home(KEYCHAIN)).expect("no keychain");
+    let text = mac
+        .script(
+            "scripts/signing-setup.sh",
+            &[],
+            "y\nshort\nlong enough\nlong enuogh\nthird time\nthird time\n",
+        )
+        .ok();
+    assert!(text.contains("too short"), "{text}");
+    assert!(text.contains("not the same"), "{text}");
+    let input = mac.read("security-input");
+    assert!(
+        input.contains("create-keychain -p \"third time\""),
+        "{input}"
+    );
+}
+
+#[test]
+fn three_bad_passwords_stop_with_the_command_to_run_again() {
+    for answers in [
+        "y\nshort\nshort\nshort\n",
+        "y\nlong enough\nlong enuogh\nlong enough\nlong enuogh\nlong enough\nlong enuogh\n",
+        // The input ends (Ctrl-D).
+        "y\n",
+    ] {
+        let mac = Mac::new();
+        std::fs::remove_file(mac.home(KEYCHAIN)).expect("no keychain");
+        let text = mac
+            .script("scripts/signing-setup.sh", &[], answers)
+            .failed();
+        assert!(text.contains("just signing-setup"), "{text}");
+        assert_eq!(mac.read("security-input"), "", "no keychain made");
+        assert!(!there(&mac.home(KEYCHAIN)));
+    }
+}
+
+// ---- install.sh ----
+
+/// The answers a new user gives: continue, then a password twice.
+const YES_AND_PASSWORD: &str = "y\nlong enough\nlong enough\n";
+
+#[test]
+fn install_sh_goes_from_nothing_to_setup() {
+    let mac = Mac::new();
+    std::fs::remove_file(mac.home(KEYCHAIN)).expect("no keychain");
+    let text = mac.script("install.sh", &[], YES_AND_PASSWORD).ok();
+    for said in [
+        "Microphone",
+        "Input Monitoring",
+        "⌘V",
+        "stay on this Mac",
+        "opens no network port",
+        "only to download",
+        "open source",
+        "at least 8 characters",
+    ] {
+        assert!(text.contains(said), "{said}: {text}");
+    }
+    assert!(there(&mac.at("Applications/utter.app")));
+    let setup = text.find("SETUP RUNS HERE").expect("setup");
+    assert!(
+        !text[..setup].contains("Next: utter setup"),
+        "it is next anyway: {text}"
+    );
+    assert_eq!(text.matches("[y/N]").count(), 1, "one question: {text}");
+}
+
+#[test]
+fn install_sh_changes_nothing_after_a_no() {
+    let mac = Mac::new();
+    std::fs::remove_file(mac.home(KEYCHAIN)).expect("no keychain");
+    let before = mac.everything();
+    for answers in ["n\n", "\n", ""] {
+        let text = mac.script("install.sh", &[], answers).ok();
+        assert!(text.contains("Nothing was changed"), "{text}");
+    }
+    assert_eq!(mac.everything(), before);
+}
+
+#[test]
+fn install_sh_stops_with_a_way_forward_when_something_is_missing() {
+    let stop = |mac: &Mac, want: &str| {
+        let text = mac.script("install.sh", &[], "y\nn\n").failed();
+        assert!(text.contains(want), "{want}: {text}");
+        assert!(!there(&mac.at("Applications/utter.app")), "{text}");
+    };
+    let mac = Mac::new();
+    mac.fail("sysctl");
+    stop(&mac, "Apple Silicon");
+    let mac = Mac::new();
+    mac.fail("xcode-select");
+    stop(&mac, "xcode-select --install");
+    let mac = Mac::new();
+    std::fs::remove_file(mac.at("homebrew/bin/brew")).expect("no brew");
+    stop(&mac, "https://brew.sh");
+    // cmake and Rust: asked first, and a no installs nothing.
+    for (tool, package) in [("cmake", "cmake"), ("cargo", "rustup")] {
+        let mac = Mac::new();
+        std::fs::remove_file(mac.at("bin").join(tool)).expect("missing");
+        stop(&mac, &format!("brew install {package}"));
+        assert!(!mac.calls().contains("brew install"), "{}", mac.calls());
+    }
+}
+
+#[test]
+fn install_sh_gets_cmake_and_rust_after_asking() {
+    let mut mac = Mac::new();
+    for tool in ["cmake", "cargo"] {
+        std::fs::remove_file(mac.at("bin").join(tool)).expect("missing");
+    }
+    // Homebrew installed but not on the user's PATH: found for this run only.
+    mac.path = Vec::new();
+    let text = mac.script("install.sh", &[], "y\ny\ny\n").ok();
+    let calls = mac.calls();
+    assert!(
+        calls.contains("brew install cmake") && calls.contains("brew install rustup"),
+        "{calls}"
+    );
+    assert!(there(&mac.home(".local/bin/utter")), "{text}");
+    let setup = text.find("SETUP RUNS HERE").expect("setup");
+    assert!(text[setup..].contains("export PATH"), "said last: {text}");
+
+    // Again: everything is there, so nothing is asked or installed twice.
+    let text = mac.script("install.sh", &[], "y\n").ok();
+    assert_eq!(
+        mac.calls().matches("brew install").count(),
+        2,
+        "{}",
+        mac.calls()
+    );
+    assert!(text.contains("SETUP RUNS HERE"), "{text}");
+}
+
+#[test]
+fn install_sh_uses_rustups_own_folder() {
+    let mac = Mac::new();
+    std::fs::rename(mac.at("bin/cargo"), mac.at("cargo")).expect("move");
+    std::fs::create_dir_all(mac.home(".cargo/bin")).expect("bin");
+    std::fs::rename(mac.at("cargo"), mac.home(".cargo/bin/cargo")).expect("move");
+    mac.script("install.sh", &[], "y\n").ok();
+    assert!(!mac.calls().contains("brew install"), "{}", mac.calls());
+}
+
+#[test]
+fn install_sh_says_how_to_go_on_after_a_failure() {
+    let mac = Mac::new();
+    mac.fail("cargo-build");
+    let text = mac.script("install.sh", &[], "y\n").failed();
+    assert!(text.contains("run ./install.sh again"), "{text}");
+    assert!(!text.contains("SETUP RUNS HERE"), "{text}");
+}
+
+#[test]
+fn install_sh_offers_setup_again_when_it_was_already_done() {
+    let mac = Mac::new();
+    let app = mac.app("Applications", "0.9.0");
+    mac.set_up(&app);
+    let text = mac.script("install.sh", &[], "y\nn\n").ok();
+    assert_eq!(mac.version(&app).as_deref(), Some("1.0.0"), "{text}");
+    assert!(!text.contains("SETUP RUNS HERE"), "{text}");
+    let text = mac.script("install.sh", &[], "y\ny\n").ok();
+    assert!(text.contains("SETUP RUNS HERE"), "{text}");
+}

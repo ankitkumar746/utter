@@ -165,7 +165,7 @@ enum ServiceCmd {
     /// The same as `utter disable`.
     Uninstall,
     /// Points an installed login service at this program without starting it (used by
-    /// `just install`).
+    /// `scripts/bundle.sh`).
     #[command(hide = true)]
     Refresh,
     /// Shows whether utter starts at login and whether it is running.
@@ -307,12 +307,14 @@ fn main() -> ExitCode {
         Some(Cmd::Service {
             cmd: ServiceCmd::Status { json },
         }) => status(json),
+        Some(Cmd::Service {
+            cmd: ServiceCmd::Refresh,
+        }) => refresh_service(),
         Some(Cmd::Service { cmd }) => with_service(|svc, io| match cmd {
             ServiceCmd::Install => svc.install(io),
             ServiceCmd::Uninstall => svc.uninstall(io),
-            ServiceCmd::Refresh => svc.refresh(io),
-            // Answered above, as `utter status`.
-            ServiceCmd::Status { .. } => Ok(()),
+            // Answered above.
+            ServiceCmd::Refresh | ServiceCmd::Status { .. } => Ok(()),
         }),
         Some(Cmd::Config { cmd }) => run(|home, io| match cmd {
             ConfigCmd::Get { key } => config_cmd::get(home, &key, io),
@@ -525,6 +527,14 @@ fn with_service(
         }
         let parts = service_parts()?;
         f(&parts.service(home), io)
+    })
+}
+
+/// `utter service refresh`: on a new Mac there is no `~/.utter` yet, and nothing to do.
+fn refresh_service() -> ExitCode {
+    run(|home, io| {
+        service::require_default_home(home)?;
+        service_parts()?.service(home).refresh(io)
     })
 }
 

@@ -5,18 +5,27 @@
 # self-signed code-signing certificate "utter-dev" (RSA 2048, 10 years) in it, usable by
 # codesign only, and locks it. The keychain is NOT added to your keychain search list, so
 # other apps do not see it; utter's install passes its path to codesign. Then, after
-# asking, it deletes the old "utter-dev" from the login keychain.
+# asking, it deletes an older "utter-dev" from the login keychain, if there is one.
 #
 # Run it in a terminal. It asks for a password, which is never put in any command's arguments.
 # UTTER_SIGN_IDENTITY and UTTER_SIGN_KEYCHAIN change the name and the keychain file.
 set -euo pipefail
 umask 077
 
+# Tests set UTTER_TEST_DIR: every tool and every folder outside HOME then comes from there (a
+# missing stand-in is an error), so a test can never reach this Mac's own.
+T="${UTTER_TEST_DIR:-}"
+if [[ -n "$T" && "$HOME/" != "$T"/* ]]; then
+    echo "UTTER_TEST_DIR is set, but HOME is not inside it" >&2
+    exit 1
+fi
+tool() { if [[ -n "$T" ]]; then echo "$T/bin/${1##*/}"; else echo "$1"; fi; }
+
 NAME="${UTTER_SIGN_IDENTITY:-utter-dev}"
 KC="${UTTER_SIGN_KEYCHAIN:-$HOME/Library/Keychains/utter-signing.keychain-db}"
 LOGIN="$HOME/Library/Keychains/login.keychain-db"
 SSL=/usr/bin/openssl
-SECURITY=/usr/bin/security
+SECURITY=$(tool /usr/bin/security)
 
 # Passwords never go into a command's arguments (other processes can read those):
 # `security -i` reads the command, password included, on its input instead.
@@ -27,12 +36,20 @@ sec_stdin() {
     printf '%s\n' "$1" | "$SECURITY" -i >/dev/null
 }
 
-if [[ ! -t 0 ]]; then
+if [[ ! -t 0 && -z "$T" ]]; then
     echo "Run this in a terminal: it asks you to choose a password." >&2
     exit 1
 fi
 
-ask() { local a; read -r -p "$1 [y/N] " a; [[ "$a" == y || "$a" == Y ]]; }
+ask() {
+    local a=""
+    printf '%s [y/N] ' "$1"
+    read -r a || echo
+    [[ "$a" == [yY] || "$a" == [yY][eE][sS] ]]
+}
+
+# install.sh has already said what happens and asked.
+if [[ -n "${UTTER_INSTALLER:-}" ]]; then AGAIN="./install.sh"; else AGAIN="just signing-setup"; fi
 
 if [[ -e "$KC" ]]; then
     echo "$KC already exists; nothing done." >&2
@@ -40,21 +57,52 @@ if [[ -e "$KC" ]]; then
     exit 1
 fi
 
-echo "This will:"
-echo "  1. create $KC with a password you choose"
-echo "  2. create a new self-signed code-signing certificate \"$NAME\" in it (codesign only)"
-echo "  3. lock it (it also locks itself after 5 minutes and on sleep)"
-echo "  4. then ask before deleting the old \"$NAME\" from your login keychain"
-ask "Continue?" || { echo "Nothing done."; exit 0; }
+# Sets PW: asked twice, at least 8 characters, 3 tries.
+choose_password() {
+    local try again
+    for try in 1 2 3; do
+        [[ $try == 1 ]] || echo "Try again ($try of 3)."
+        PW="" again=""
+        printf 'Choose a password (at least 8 characters; nothing shows while you type): '
+        IFS= read -r -s PW || { echo; return 1; }
+        echo
+        if [[ ${#PW} -lt 8 ]]; then
+            echo "That is too short: use at least 8 characters."
+            continue
+        fi
+        printf 'Type it again: '
+        IFS= read -r -s again || { echo; return 1; }
+        echo
+        [[ "$PW" != "$again" ]] || return 0
+        echo "The two are not the same."
+    done
+    return 1
+}
 
-IFS= read -r -s -p "Choose a password for the new keychain: " PW; echo
-IFS= read -r -s -p "Type it again: " PW2; echo
-[[ "$PW" == "$PW2" ]] || { echo "The two passwords differ; nothing done." >&2; exit 1; }
-[[ ${#PW} -ge 8 ]] || { echo "Use at least 8 characters; nothing done." >&2; exit 1; }
-unset PW2
+echo "utter needs a signing identity of its own. macOS uses it to know that a new utter is"
+echo "still utter, so the permissions you give it last across updates."
+echo
+echo "It is kept in its own keychain, locked with a password that you choose now:"
+echo "  - at least 8 characters; it need not be your Mac's password"
+echo "  - every update of utter asks for it, so keep it (a password manager is a good place)"
+echo "  - neither the password nor the identity leaves this Mac"
+echo
+echo "This makes $KC"
+echo "with a new self-signed certificate \"$NAME\" in it, which only signs code."
+OLD=$("$SECURITY" find-identity -p codesigning "$LOGIN" 2>/dev/null | grep -F "\"$NAME\"" || true)
+if [[ -n "$OLD" ]]; then
+    echo "Your login keychain has an older \"$NAME\"; you are asked about deleting it at the end."
+fi
+echo
+if [[ -z "${UTTER_INSTALLER:-}" ]]; then
+    ask "Continue?" || { echo "Nothing done."; exit 0; }
+fi
+if ! choose_password; then
+    echo "No password chosen, so nothing was changed. To try again, run: $AGAIN" >&2
+    exit 1
+fi
 
 TMP=$(mktemp -d)
-# On any failure: delete the temporary key files and lock the new keychain if it exists.
 CREATED=0 DONE=0
 # On any failure: delete the temporary key files, and a keychain this run created but
 # did not finish (so a rerun starts clean); otherwise lock it.
@@ -100,16 +148,15 @@ sec_stdin "$(printf 'set-key-partition-list -S apple-tool:,apple: -k "%s" "%s"' 
 "$SECURITY" lock-keychain "$KC"
 unset PW P12PW
 
-echo
-echo "New identity:"
-"$SECURITY" find-identity -p codesigning "$KC" | grep "\"$NAME\""
+# ("NOT_TRUSTED" is expected for a self-signed certificate; codesign still uses it.)
+"$SECURITY" find-identity -p codesigning "$KC" | grep -F "\"$NAME\"" >/dev/null || {
+    echo "The new identity is not in the keychain." >&2
+    exit 1
+}
 DONE=1
-echo "(\"NOT_TRUSTED\" is expected for a self-signed certificate; codesign still uses it.)"
-
-echo
-OLD=$("$SECURITY" find-identity -p codesigning "$LOGIN" | grep "\"$NAME\"" || true)
 if [[ -n "$OLD" ]]; then
-    echo "Old identity in the login keychain:"
+    echo
+    echo "The older identity in the login keychain:"
     echo "$OLD"
     if ask "Delete it from the login keychain?"; then
         "$SECURITY" delete-identity -c "$NAME" "$LOGIN"
@@ -117,7 +164,5 @@ if [[ -n "$OLD" ]]; then
     else
         echo "Kept. Delete it later with: security delete-identity -c $NAME \"$LOGIN\""
     fi
-else
-    echo "No old \"$NAME\" in the login keychain."
 fi
-echo "Done."
+echo "The signing identity is ready."

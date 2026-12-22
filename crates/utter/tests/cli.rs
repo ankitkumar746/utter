@@ -69,3 +69,18 @@ fn doctor_engine_and_json_do_not_mix() {
         .expect("run");
     assert_eq!(out.status.code(), Some(2), "a usage error");
 }
+
+#[test]
+fn service_refresh_has_nothing_to_do_on_a_new_mac() {
+    let home = tempfile::tempdir().expect("home");
+    let out = utter()
+        .args(["service", "refresh"])
+        .env("HOME", home.path())
+        .env_remove("UTTER_HOME")
+        .output()
+        .expect("run");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    let left = std::fs::read_dir(home.path()).expect("home").count();
+    assert_eq!(left, 0, "it makes nothing");
+}
