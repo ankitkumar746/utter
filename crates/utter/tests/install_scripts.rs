@@ -8,12 +8,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// The tools the scripts may run. `cargo` and `cmake` too: nothing is built here.
-const TOOLS: [&str; 10] = [
+const TOOLS: [&str; 12] = [
     "launchctl",
     "lsregister",
     "tccutil",
     "security",
     "codesign",
+    "getconf",
+    "defaults",
     "sysctl",
     "uname",
     "xcode-select",
@@ -30,6 +32,8 @@ struct Mac {
     /// What the user's shell has on PATH before macOS's own folders.
     path: Vec<PathBuf>,
     shell: &'static str,
+    /// CDPATH in the user's shell; the scripts are then started by a relative path.
+    cdpath: Option<PathBuf>,
 }
 
 /// How a run ended, and everything it printed.
@@ -52,11 +56,20 @@ impl Ran {
 impl Mac {
     /// A Mac with the build tools and a signing identity, and nothing of utter's.
     fn new() -> Mac {
-        let dir = tempfile::tempdir().expect("dir");
+        Mac::in_folder("mac")
+    }
+
+    /// The same, in a folder whose name starts with `prefix`.
+    fn in_folder(prefix: &str) -> Mac {
+        let dir = tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir()
+            .expect("dir");
         let mac = Mac {
             path: vec![dir.path().join("homebrew/bin")],
             dir,
             shell: "/bin/zsh",
+            cdpath: None,
         };
         for d in ["bin", "home", "Applications", "homebrew/bin", "fail"] {
             std::fs::create_dir_all(mac.at(d)).expect("folder");
@@ -129,8 +142,13 @@ impl Mac {
         self.write("home/.utter/config.toml", "");
         self.write(
             "home/Library/LaunchAgents/local.utter.plist",
-            &format!("<string>{}</string>", app.join(EXE).display()),
+            &format!("<string>{}</string>", entry_path(app)),
         );
+    }
+    /// Makes every removal that names `path` fail.
+    fn rm_fails_for(&self, path: &str) {
+        self.add_tool("bin/rm");
+        self.write("rm-fails", path);
     }
     /// Every file and link here with its contents, to compare before and after.
     fn everything(&self) -> Vec<String> {
@@ -163,8 +181,11 @@ impl Mac {
         // Output in one stream, in order, as in a terminal.
         let out_path = self.at("output");
         let out = std::fs::File::create(&out_path).expect("output");
+        cmd.env_clear();
+        if let Some(cdpath) = &self.cdpath {
+            cmd.env("CDPATH", cdpath);
+        }
         let mut child = cmd
-            .env_clear()
             .env("UTTER_TEST_DIR", self.dir.path())
             .env("HOME", self.at("home"))
             .env("TMPDIR", std::env::temp_dir())
@@ -189,7 +210,11 @@ impl Mac {
     fn script(&self, name: &str, args: &[&str], answers: &str) -> Ran {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut cmd = Command::new("/bin/bash");
-        cmd.arg(root.join(name)).args(args);
+        if self.cdpath.is_some() {
+            cmd.current_dir(root).arg(name).args(args);
+        } else {
+            cmd.arg(root.join(name)).args(args);
+        }
         self.run(cmd, answers)
     }
     fn bundle(&self) -> Ran {
@@ -198,6 +223,16 @@ impl Mac {
     fn uninstall(&self, args: &[&str], answers: &str) -> Ran {
         self.script("scripts/uninstall.sh", args, answers)
     }
+}
+
+/// The path of `app`'s program as utter writes it into its login entry.
+fn entry_path(app: &Path) -> String {
+    let exe = std::fs::canonicalize(app.join(EXE)).expect("program");
+    exe.display()
+        .to_string()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('\'', "&apos;")
 }
 
 fn there(path: &Path) -> bool {
@@ -323,7 +358,8 @@ fn install_without_a_signing_identity_says_how_to_make_one() {
 
 #[test]
 fn moving_from_the_users_folder_leaves_one_copy_and_moves_the_login_entry() {
-    let mac = Mac::new();
+    // Characters that the login entry holds escaped.
+    let mac = Mac::in_folder("a&b'c<d");
     let old = mac.app("home/Applications", "0.9.0");
     mac.set_up(&old);
     let old_link = mac.link("home/.cargo/bin/utter", &old.join(EXE));
@@ -334,10 +370,7 @@ fn moving_from_the_users_folder_leaves_one_copy_and_moves_the_login_entry() {
     assert!(!there(&old), "{text}");
     assert!(text.contains("Removed the old copy"), "{text}");
     let entry = mac.read("home/Library/LaunchAgents/local.utter.plist");
-    assert!(
-        entry.contains(&new.join(EXE).display().to_string()),
-        "{entry}"
-    );
+    assert!(entry.contains(&entry_path(&new)), "{entry}");
     assert!(!there(&old_link), "the old link is gone: {text}");
     assert!(there(&mac.at("homebrew/bin/utter")));
     assert!(mac.calls().contains("utter restart"), "it was running");
@@ -393,8 +426,8 @@ fn a_failed_build_or_signature_keeps_the_old_app() {
 #[test]
 fn ctrl_c_during_an_install_keeps_the_old_app() {
     let verify_in_place = |mac: &Mac| {
-        let app = mac.at("Applications/utter.app");
-        format!("codesign --verify --strict {}", app.display())
+        // The end of the call: the requirement, then the app in its place.
+        format!("\" {}", mac.at("Applications/utter.app").display())
     };
     for in_place in [false, true] {
         let mac = Mac::new();
@@ -442,7 +475,153 @@ fn the_same_build_is_not_signed_again() {
 }
 
 #[test]
-fn the_command_link_goes_to_the_first_folder_on_path() {
+fn a_same_build_with_another_signature_is_signed_again() {
+    for signature in ["0000000000000000000000000000000000000000", "changed"] {
+        let mac = Mac::new();
+        mac.bundle().ok();
+        let file = "Applications/utter.app/Contents/_CodeSignature/CodeResources";
+        let good = mac.read(file);
+        mac.write(file, signature);
+        let text = mac.bundle().ok();
+        let signed = mac.calls().matches("codesign --force").count();
+        assert_eq!(signed, 2, "{signature}: {text}");
+        assert_eq!(mac.read(file), good);
+    }
+}
+
+#[test]
+fn a_failed_signature_says_what_to_do_about_a_forgotten_password() {
+    let mac = Mac::new();
+    mac.fail("codesign---force");
+    let text = mac.bundle().failed();
+    let command = format!(
+        "security delete-keychain \"{}\"",
+        mac.home(KEYCHAIN).display()
+    );
+    for said in [
+        "forgot",
+        &command,
+        "./install.sh",
+        "allow utter in macOS again",
+    ] {
+        assert!(text.contains(said), "{said}: {text}");
+    }
+}
+
+#[test]
+fn the_old_app_comes_back_even_when_a_removal_fails() {
+    // The removal that fails, what goes wrong, and the exit code.
+    for (rm, ctrl_c, code) in [
+        (".utter.app.new", false, 1),
+        ("/utter.app", false, 1),
+        (".utter.app.new", true, 130),
+        ("/utter.app", true, 130),
+    ] {
+        let mac = Mac::new();
+        let app = mac.app("Applications", "0.9.0");
+        mac.rm_fails_for(rm);
+        if ctrl_c {
+            mac.write("interrupt", &format!("\" {}", app.display()));
+        } else {
+            mac.write("bad-signature", &app.display().to_string());
+        }
+        let ran = mac.bundle();
+        assert_eq!(ran.code, Some(code), "{rm} {ctrl_c}: {}", ran.text);
+        assert_eq!(
+            mac.version(&app).as_deref(),
+            Some("0.9.0"),
+            "{rm} {ctrl_c}: {}",
+            ran.text
+        );
+        assert!(
+            !there(&mac.at("Applications/.utter.app.old")),
+            "{}",
+            ran.text
+        );
+    }
+}
+
+#[test]
+fn the_old_app_is_said_to_be_back_only_when_it_is() {
+    for old in [true, false] {
+        let mac = Mac::new();
+        let app = mac.at("Applications/utter.app");
+        if old {
+            mac.app("Applications", "0.9.0");
+        }
+        mac.write("bad-signature", &app.display().to_string());
+        let text = mac.bundle().failed();
+        assert_eq!(text.contains("back in place"), old, "{text}");
+        assert_eq!(there(&app), old);
+    }
+}
+
+#[test]
+fn leftovers_that_cannot_be_removed_do_not_stop_an_install() {
+    // Left by an earlier install, or by this one; or the copy in the other folder.
+    for (before, rm) in [
+        (Some("Applications/.utter.app.new"), ".utter.app.new"),
+        (Some("Applications/.utter.app.old"), ".utter.app.old"),
+        (None, ".utter.app.old"),
+        (Some("home/Applications/.utter.app.old"), ".utter.app.old"),
+        (None, "home/Applications/utter.app"),
+    ] {
+        let mac = Mac::new();
+        let app = mac.app("Applications", "0.9.0");
+        mac.app("home/Applications", "0.8.0");
+        if let Some(before) = before {
+            mac.write(&format!("{before}/x"), "");
+        }
+        mac.rm_fails_for(rm);
+        let text = mac.bundle().ok();
+        assert_eq!(mac.version(&app).as_deref(), Some("1.0.0"), "{rm}: {text}");
+        assert!(text.contains("Could not remove"), "{rm}: {text}");
+    }
+}
+
+#[test]
+fn another_users_leftovers_are_left_alone() {
+    let mac = Mac::new();
+    // A link counts as its target's owner: here root.
+    let theirs = [
+        mac.link("Applications/.utter.app.new", Path::new("/usr/bin")),
+        mac.link("Applications/.utter.app.old", Path::new("/usr/bin")),
+        mac.link("home/Applications/.utter.app.old", Path::new("/usr/bin")),
+    ];
+    let text = mac.bundle().ok();
+    for link in &theirs {
+        assert!(there(link), "{}: {text}", link.display());
+    }
+    assert!(!there(&mac.home("Applications/utter.app")), "{text}");
+    let app = mac.at("Applications/utter.app");
+    assert_eq!(mac.version(&app).as_deref(), Some("1.0.0"));
+    // An update beside them works too.
+    mac.write("version", "1.0.1");
+    mac.bundle().ok();
+    assert_eq!(mac.version(&app).as_deref(), Some("1.0.1"));
+}
+
+#[test]
+fn cdpath_does_not_send_the_scripts_to_another_folder() {
+    let mut mac = Mac::new();
+    std::fs::create_dir_all(mac.at("decoy/scripts")).expect("decoy");
+    mac.cdpath = Some(mac.at("decoy"));
+    mac.bundle().ok();
+    mac.script("scripts/../install.sh", &[], "y\n").ok();
+    for script in [
+        "install.sh",
+        "scripts/bundle.sh",
+        "scripts/signing-setup.sh",
+        "scripts/uninstall.sh",
+    ] {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let text = std::fs::read_to_string(root.join(script)).expect(script);
+        assert!(text.contains("\nunset CDPATH\n"), "{script}");
+    }
+}
+
+#[test]
+fn the_command_link_takes_folders_in_a_fixed_order_whatever_their_order_on_path() {
     for (on_path, want) in [
         (
             &["homebrew/bin", "home/.cargo/bin", "home/.local/bin"][..],
@@ -707,7 +886,12 @@ fn install_sh_gets_cmake_and_rust_after_asking() {
     );
     assert!(there(&mac.home(".local/bin/utter")), "{text}");
     let setup = text.find("SETUP RUNS HERE").expect("setup");
-    assert!(text[setup..].contains("export PATH"), "said last: {text}");
+    // Before setup: Ctrl-C there ends the installer, too.
+    let note = text.find("export PATH").expect("note");
+    assert!(note < setup, "{text}");
+    assert_eq!(text.matches("export PATH").count(), 1, "{text}");
+    let later = format!("{} setup", mac.home(".local/bin/utter").display());
+    assert!(text[..setup].contains(&later), "{text}");
 
     // Again: everything is there, so nothing is asked or installed twice.
     let text = mac.script("install.sh", &[], "y\n").ok();

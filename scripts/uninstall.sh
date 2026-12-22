@@ -9,6 +9,8 @@
 # The utter program carries this file, so it must not need any other file of the repo.
 set -euo pipefail
 umask 022
+# With CDPATH set, `cd` could go to another folder.
+unset CDPATH
 
 # Tests set UTTER_TEST_DIR: every tool and every folder outside HOME then comes from there (a
 # missing stand-in is an error), so a test can never reach this Mac's own.

@@ -6,6 +6,8 @@
 # the build tools. Nothing here runs as root, and no download is piped into a shell.
 set -euo pipefail
 umask 022
+# With CDPATH set, `cd` could go to another folder.
+unset CDPATH
 
 cd "$(dirname "$0")"
 
@@ -137,6 +139,10 @@ APP=$(/bin/bash scripts/bundle.sh --where)
 # ---- 5. Setup ----
 
 trap - EXIT
+# Said before the setup: Ctrl-C there ends this script, too.
+note=$(/bin/bash scripts/bundle.sh --path-help)
+CMD=$(/bin/bash scripts/bundle.sh --command)
+if [[ -n "$note" ]]; then printf '\n%s\n' "$note"; fi
 echo
 echo "[5/5] Setup"
 code=0
@@ -144,10 +150,8 @@ if [[ -d "$HOME/.utter" && -e "$HOME/Library/LaunchAgents/local.utter.plist" ]] 
     ! ask "utter is already set up. Go through the setup again?"; then
     echo "utter is up to date."
 else
-    echo "If you stop here, \`utter setup\` goes on later."
+    echo "If you stop here, go on later with: $CMD setup"
     echo
     "$APP/Contents/MacOS/utter" setup || code=$?
 fi
-note=$(/bin/bash scripts/bundle.sh --path-help)
-if [[ -n "$note" ]]; then printf '\n%s\n' "$note"; fi
 exit $code

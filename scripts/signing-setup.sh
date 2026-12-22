@@ -11,6 +11,8 @@
 # UTTER_SIGN_IDENTITY and UTTER_SIGN_KEYCHAIN change the name and the keychain file.
 set -euo pipefail
 umask 077
+# With CDPATH set, `cd` could go to another folder.
+unset CDPATH
 
 # Tests set UTTER_TEST_DIR: every tool and every folder outside HOME then comes from there (a
 # missing stand-in is an error), so a test can never reach this Mac's own.

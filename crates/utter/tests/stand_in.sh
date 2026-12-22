@@ -20,6 +20,8 @@ if [[ -e "$T/interrupt" && "$me $*" == *"$(cat "$T/interrupt")"* ]]; then
     kill -INT "$p"
 fi
 label=local.utter
+# Where the signature of an app is kept: the certificate's SHA-1, or `changed`.
+signature=Contents/_CodeSignature/CodeResources
 
 case "$me" in
 launchctl) # $T/loaded holds what `print` shows while the service is loaded
@@ -45,6 +47,11 @@ tccutil) # like the real one: only for an app that is registered and there
     exit 64 ;;
 security)
     case "$1" in
+        list-keychains) # -s sets the list
+            if [[ "$*" != *" -s"* ]]; then
+                if [[ -e "$T/keychain-list" ]]; then cat "$T/keychain-list"; exit "$(cat "$T/keychain-list-exit" 2>/dev/null || echo 0)"; fi
+                echo "    \"$HOME/Library/Keychains/login.keychain-db\""
+            fi ;;
         find-identity)
             if [[ -e "${!#}" ]] && grep -q identity "${!#}"; then
                 echo '  1) 0123456789ABCDEF0123456789ABCDEF01234567 "utter-dev" (CSSMERR_TP_NOT_TRUSTED)'
@@ -65,12 +72,34 @@ codesign)
         echo "$app: invalid signature" >&2
         exit 1
     fi
+    case "$1" in
+        --force)
+            while [[ $# -gt 1 && "$1" != --sign ]]; do shift; done
+            mkdir -p "$app/${signature%/*}"
+            printf '%s' "$2" | tr 'A-F' 'a-f' > "$app/$signature" ;;
+        --verify)
+            sha1=$(cat "$app/$signature" 2>/dev/null || echo changed)
+            [[ "$sha1" != changed ]] || exit 1
+            for arg in "$@"; do
+                [[ "$arg" != -R=* || "$arg" == "-R=identifier \"$label\" and certificate leaf = H\"$sha1\"" ]] || exit 3
+            done ;;
+    esac
+    # Whoever signs an app also writes this text: it names the right certificate for any app.
     case "$*" in
         "-d -r- "*) echo 'designated => identifier "local.utter" and certificate leaf = H"0123456789abcdef0123456789abcdef01234567"' ;;
         "-dv "*) echo 'CodeDirectory v=20500 size=1 flags=0x10000(runtime) hashes=1+7 location=embedded' >&2 ;;
     esac ;;
 sysctl) echo 1 ;;
 uname) echo arm64 ;;
+getconf) # DARWIN_USER_CACHE_DIR
+    if [[ -e "$T/getconf" ]]; then cat "$T/getconf"; else echo "$T/cache/"; fi ;;
+defaults) ;;
+rm) # only where a test puts it: a removal that names $T/rm-fails fails
+    if [[ "$*" == *"$(cat "$T/rm-fails")"* ]]; then
+        echo "rm: told to fail" >&2
+        exit 1
+    fi
+    exec /bin/rm "$@" ;;
 xcode-select) echo /Library/Developer/CommandLineTools ;;
 brew)
     case "$*" in
@@ -89,7 +118,13 @@ cargo)
     esac ;;
 utter)
     entry="$HOME/Library/LaunchAgents/$label.plist"
-    point_here() { if [[ -e "$entry" ]]; then echo "<string>$0</string>" > "$entry"; fi; }
+    # As utter writes it: the program's real path, escaped for XML.
+    point_here() {
+        [[ -e "$entry" ]] || return 0
+        real=$(cd "${0%/*}" && /bin/pwd -P)/utter
+        real=$(printf '%s' "$real" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g' -e "s/'/\&apos;/g")
+        printf '<plist version="1.0">\n<dict>\n\t<key>Label</key>\n\t<string>%s</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>%s</string>\n\t\t<string>daemon</string>\n\t\t<string>--launchd</string>\n\t</array>\n</dict>\n</plist>\n' "$label" "$real" > "$entry"
+    }
     case "$*" in
         --version) echo "utter $(tail -1 "$0" | cut -c3-)" ;;
         restart | "service refresh") point_here ;;

@@ -3,6 +3,7 @@
 #
 #   scripts/bundle.sh                         build, sign, install, restart a running utter
 #   scripts/bundle.sh --where                 only print where utter.app goes
+#   scripts/bundle.sh --command               only print what to type to run utter
 #   scripts/bundle.sh --path-help             only say how to make `utter` found, if it is not
 #   scripts/bundle.sh --assemble-only APP EXE VERSION
 #                                             only lay out an unsigned bundle (for tests)
@@ -14,6 +15,8 @@
 # UTTER_USER_PATH is your shell's PATH when install.sh has added folders to it for the build.
 set -euo pipefail
 umask 022
+# With CDPATH set, `cd` could go to another folder.
+unset CDPATH
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 
@@ -86,24 +89,40 @@ choose_folder() {
     [[ -z "$WHY" ]] || APPS="$HOME/Applications"
 }
 
-# An install cut off during the swap may have left only the old app: put it back.
+# An install cut off during the swap may have left only the old app: put it back. (The name
+# has a number at the end when `.utter.app.old` was taken.) Succeeds when it did.
 recover() { # folder
-    if ! there "$1/utter.app" && [[ -e "$1/.utter.app.old" ]]; then
-        mv "$1/.utter.app.old" "$1/utter.app"
-    fi
+    local old
+    if there "$1/utter.app"; then return 1; fi
+    for old in "$1"/.utter.app.old "$1"/.utter.app.old.*; do
+        if ours "$old"; then
+            mv "$old" "$1/utter.app" && return 0
+            echo "Could not put the older utter.app back; it is $old." >&2
+        fi
+    done
+    return 1
 }
 
-# Says what is wrong with APP's signature, and fails: it must verify, name this exact
-# certificate, and have hardened runtime.
+# Removes what an install left beside utter.app, if it is this user's. What cannot be
+# removed is only in the way of its name.
+drop_leftovers() { # folder
+    local part
+    for part in "$1"/.utter.app.new "$1"/.utter.app.new.* "$1"/.utter.app.old "$1"/.utter.app.old.*; do
+        if [[ -O "$part" ]]; then
+            rm -rf "$part" || echo "Could not remove $part; remove it yourself." >&2
+        fi
+    done
+}
+
+# Says what is wrong with APP's signature, and fails. codesign itself checks that APP is
+# intact and signed with this exact certificate: the text it can print about that
+# (`-d -r-`) is written by whoever signed the app. Also needs hardened runtime.
 check_signature() {
     local out sha1
-    out=$("$CODESIGN" --verify --strict "$1" 2>&1) || { echo "$1 does not verify: $out"; return 1; }
-    out=$("$CODESIGN" -d -r- "$1" 2>&1 | grep '^designated =>' || true)
     sha1=$(printf '%s' "$SHA1" | tr 'A-F' 'a-f')
-    if [[ "$out" != *"identifier \"$ID\""* || "$out" != *"certificate leaf = H\"$sha1\""* ]]; then
-        echo "unexpected signing requirement: $out"
-        return 1
-    fi
+    out=$("$CODESIGN" --verify --strict \
+        "-R=identifier \"$ID\" and certificate leaf = H\"$sha1\"" "$1" 2>&1) ||
+        { echo "the signature of $1 is not right: $out"; return 1; }
     # Captured first: `| grep -q` would end codesign early (SIGPIPE) and fail under pipefail.
     out=$("$CODESIGN" -dv "$1" 2>&1)
     if [[ "$out" != *"CodeDirectory v="*"(runtime)"* ]]; then
@@ -210,6 +229,17 @@ path_help() {
     fi
 }
 
+# What to type to run this utter: `utter`, or a full path when that is not found.
+command_name() {
+    local link
+    link=$(find_link)
+    if [[ -n "$link" && "$(found_command)" == "$link" ]]; then
+        echo utter
+    else
+        echo "${link:-$APP/Contents/MacOS/utter}"
+    fi
+}
+
 # ---- Run ----
 
 if [[ "${1:-}" == "--assemble-only" ]]; then
@@ -234,6 +264,7 @@ case "${1:-}" in
     "") ;;
     --where) echo "$APP"; exit 0 ;;
     --path-help) path_help; exit 0 ;;
+    --command) command_name; exit 0 ;;
     *) die "unknown option $1" ;;
 esac
 
@@ -251,8 +282,8 @@ if [[ -n "$(/usr/bin/find -L "$APPS" -maxdepth 0 \( -perm +002 -o \( -perm +020 
         die "not installed: $APPS can be changed by other users; run \`chmod $fix $APPS\` and try again"
     chmod "$fix" "$APPS"
 fi
-recover "$APPS"
-if [[ -w "$OTHER_APPS" ]]; then recover "$OTHER_APPS"; fi
+recover "$APPS" || true
+if [[ -w "$OTHER_APPS" ]]; then recover "$OTHER_APPS" || true; fi
 if there "$APP" && ! ours "$APP"; then
     die "$APP is another app, or another user's; move it away and try again"
 fi
@@ -275,20 +306,28 @@ VERSION=$("$EXE" --version | awk '{print $2}')
 if [[ -d "$APP" && "$(cat "$APP/Contents/Resources/build-id" 2>/dev/null)" == "$(build_id "$EXE")" ]] &&
     check_signature "$APP" >/dev/null; then
     # Nothing to sign, so no password.
-    rm -rf "$NEW" "$OLD"
+    drop_leftovers "$APPS"
     echo "This build is already installed: $APP (version $VERSION)."
 else
     # 4. Assemble beside the old app, then sign. Only codesign runs while unlocked.
-    rm -rf "$NEW" "$OLD"
-    # On any failure or interruption: lock the keychain, drop the new app, and put the old
-    # one back. UNCHECKED: the app in place is the new one, not yet checked there.
+    drop_leftovers "$APPS"
+    # A name still taken (another user's, or not removable) must not be written into.
+    if there "$NEW"; then NEW="$NEW.$$"; fi
+    if there "$OLD"; then OLD="$OLD.$$"; fi
+    # On any failure or interruption: lock the keychain, put the old app back, and drop the
+    # new one, in this order: a removal that fails must not keep the old app away.
+    # UNCHECKED: the app in place is the new one, not yet checked there.
     UNCHECKED=0
     cleanup() {
         trap '' INT TERM HUP
         "$SECURITY" lock-keychain "$KC" 2>/dev/null || true
-        rm -rf "$NEW"
-        if [[ $UNCHECKED == 1 ]]; then rm -rf "$APP"; UNCHECKED=0; fi
-        recover "$APPS"
+        if [[ $UNCHECKED == 1 ]] && there "$APP" && ! there "$NEW"; then
+            mv "$APP" "$NEW" || true
+        fi
+        UNCHECKED=0
+        if recover "$APPS"; then echo "The older utter.app is back in place." >&2; fi
+        rm -rf "$NEW" || echo "Could not remove $NEW; remove it yourself." >&2
+        return 0
     }
     trap cleanup EXIT
     trap 'cleanup; exit 130' INT TERM HUP
@@ -297,7 +336,10 @@ else
     echo "chose for utter's signing keychain (\"$(basename "${KC%.keychain-db}")\"), not your Mac's."
     "$CODESIGN" --force --options runtime --entitlements "$ROOT/packaging/utter.entitlements" \
         --identifier "$ID" --keychain "$KC" --sign "$SHA1" "$NEW" ||
-        die "utter.app was not signed (see above)"
+        die "utter.app was not signed (see above).
+If you forgot the password of the signing keychain, delete that keychain:
+  security delete-keychain \"$KC\"
+Then run ./install.sh again and choose a new password. You then have to allow utter in macOS again."
     "$SECURITY" lock-keychain "$KC"
 
     # 5. Check it, swap it in, and check it there.
@@ -308,10 +350,10 @@ else
     fi
     UNCHECKED=1
     mv "$NEW" "$APP" || die "could not move the new app into place"
-    problem=$(check_signature "$APP") || die "$problem; not installed, and an older utter.app is back in place"
+    problem=$(check_signature "$APP") || die "$problem; not installed"
     UNCHECKED=0
     trap - EXIT INT TERM HUP
-    rm -rf "$OLD"
+    drop_leftovers "$APPS"
     echo "Installed $APP (version $VERSION)."
 fi
 "$LSREGISTER" -f "$APP"
@@ -343,10 +385,14 @@ else
 fi
 
 # 8. Never two copies: the one in the other folder goes, once nothing starts it any more.
+# (utter writes its real path there, escaped for XML: `xml_escape` in service.rs.)
 entry_moved() {
-    local p
+    local p program
+    program=$(cd "$APP/Contents/MacOS" && /bin/pwd -P)/utter
+    program=$(printf '%s' "$program" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' \
+        -e 's/"/\&quot;/g' -e "s/'/\&apos;/g")
     for p in "$PLIST" "$SESSION_PLIST"; do
-        [[ ! -e "$p" ]] || grep -F "<string>$APP/Contents/MacOS/utter</string>" "$p" >/dev/null || return 1
+        [[ ! -e "$p" ]] || grep -F "<string>$program</string>" "$p" >/dev/null || return 1
     done
 }
 if ours "$OTHER"; then
@@ -357,18 +403,20 @@ if ours "$OTHER"; then
         echo "There is an old copy, $OTHER, that you cannot remove; ask this Mac's administrator to."
     else
         "$LSREGISTER" -u "$OTHER" || true
-        rm -rf "$OTHER"
-        echo "Removed the old copy $OTHER."
+        if rm -rf "$OTHER"; then
+            echo "Removed the old copy $OTHER."
+        else
+            echo "Could not remove the old copy $OTHER; drag it to the Trash."
+        fi
     fi
 fi
-if [[ -w "$OTHER_APPS" ]]; then rm -rf "$OTHER_APPS/.utter.app.new" "$OTHER_APPS/.utter.app.old" || true; fi
+if [[ -w "$OTHER_APPS" ]]; then drop_leftovers "$OTHER_APPS"; fi
 [[ -z "$PROBLEM" ]] || die "$PROBLEM"
 
 # 9. What is next (install.sh goes on by itself).
 [[ -z "${UTTER_INSTALLER:-}" ]] || exit 0
 path_help
-LINK=$(find_link)
-if [[ -n "$LINK" && "$(found_command)" == "$LINK" ]]; then CMD=utter; else CMD=${LINK:-$APP/Contents/MacOS/utter}; fi
+CMD=$(command_name)
 if [[ $SET_UP == 0 ]]; then
     echo "Installed. Next: $CMD setup"
 elif [[ $RUNNING == 0 ]]; then
