@@ -99,6 +99,17 @@ echo
 if [[ -z "${UTTER_INSTALLER:-}" ]]; then
     ask "Continue?" || { echo "Nothing done."; exit 0; }
 fi
+# The keychain search list, to put back later. Read before anything is made: a list that
+# could not be read must never be written back as an empty one.
+SEARCH=()
+LIST=$("$SECURITY" list-keychains -d user) || LIST=""
+while IFS= read -r k; do
+    if [[ -n "$k" ]]; then SEARCH+=("$k"); fi
+done < <(printf '%s\n' "$LIST" | sed -e 's/^ *"//' -e 's/"$//')
+if [[ ${#SEARCH[@]} -eq 0 ]]; then
+    echo "Could not read your Mac's list of keychains, so nothing was changed. To try again, run: $AGAIN" >&2
+    exit 1
+fi
 if ! choose_password; then
     echo "No password chosen, so nothing was changed. To try again, run: $AGAIN" >&2
     exit 1
@@ -139,11 +150,9 @@ P12PW="$P12PW" "$SSL" pkcs12 -export -inkey "$TMP/key.pem" -in "$TMP/cert.pem" -
     -out "$TMP/id.p12" -passout env:P12PW
 
 # Keep the keychain out of the search list: create it, then restore the list.
-SEARCH=()
-while IFS= read -r k; do SEARCH+=("$k"); done < <("$SECURITY" list-keychains -d user | sed -e 's/^ *"//' -e 's/"$//')
 sec_stdin "$(printf 'create-keychain -p "%s" "%s"' "$(quote "$PW")" "$(quote "$KC")")"
 CREATED=1
-if ((${#SEARCH[@]})); then "$SECURITY" list-keychains -d user -s "${SEARCH[@]}"; else "$SECURITY" list-keychains -d user -s; fi
+"$SECURITY" list-keychains -d user -s "${SEARCH[@]}"
 "$SECURITY" set-keychain-settings -l -u -t 300 "$KC"
 sec_stdin "$(printf 'import "%s" -k "%s" -P "%s" -T /usr/bin/codesign' "$(quote "$TMP/id.p12")" "$(quote "$KC")" "$P12PW")"
 sec_stdin "$(printf 'set-key-partition-list -S apple-tool:,apple: -k "%s" "%s"' "$(quote "$PW")" "$(quote "$KC")")"

@@ -802,6 +802,26 @@ fn three_bad_passwords_stop_with_the_command_to_run_again() {
     }
 }
 
+#[test]
+fn no_keychain_is_made_when_the_search_list_cannot_be_read() {
+    for (list, exit) in [("", "1"), ("    \"/half.keychain-db\"\n", "1"), ("", "0")] {
+        let mac = Mac::new();
+        std::fs::remove_file(mac.home(KEYCHAIN)).expect("no keychain");
+        mac.write("keychain-list", list);
+        mac.write("keychain-list-exit", exit);
+        let text = mac
+            .script(
+                "scripts/signing-setup.sh",
+                &[],
+                "y\nlong enough\nlong enough\n",
+            )
+            .failed();
+        assert!(text.contains("list of keychains"), "{text}");
+        assert_eq!(mac.read("security-input"), "", "no keychain made");
+        assert!(!mac.calls().contains("-d user -s"), "the list is not set");
+    }
+}
+
 // ---- install.sh ----
 
 /// The answers a new user gives: continue, then a password twice.
