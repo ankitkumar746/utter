@@ -86,6 +86,13 @@ enum Cmd {
         #[arg(long)]
         yes: bool,
     },
+    /// Removes utter from this Mac: the login service, its permissions, the app, this
+    /// command, and `~/.utter` with your models, settings and recordings. Asks first.
+    Uninstall {
+        /// Do not ask (the signing keychain is kept).
+        #[arg(long)]
+        yes: bool,
+    },
     /// Checks utter's folders, settings, model file, service and memory, and says how to
     /// fix what it finds.
     Doctor {
@@ -307,6 +314,7 @@ fn main() -> ExitCode {
         Some(Cmd::Service {
             cmd: ServiceCmd::Status { json },
         }) => status(json),
+        Some(Cmd::Uninstall { yes }) => uninstall(yes),
         Some(Cmd::Service {
             cmd: ServiceCmd::Refresh,
         }) => refresh_service(),
@@ -536,6 +544,22 @@ fn refresh_service() -> ExitCode {
         service::require_default_home(home)?;
         service_parts()?.service(home).refresh(io)
     })
+}
+
+/// `utter uninstall`: the script `just uninstall` runs, carried in this program so that
+/// the source folder is not needed. bash takes this process over with the whole script in
+/// memory, so it can remove the app this program is in.
+fn uninstall(yes: bool) -> ExitCode {
+    use std::os::unix::process::CommandExt;
+    const SCRIPT: &str = include_str!("../../../scripts/uninstall.sh");
+    // -p: no functions or start-up file from the environment.
+    let failed = std::process::Command::new("/bin/bash")
+        .args(["-p", "-c", SCRIPT, "utter uninstall"])
+        .args(yes.then_some("--yes"))
+        .exec();
+    finish(Err(cmd::CmdError(format!(
+        "cannot run /bin/bash: {failed}"
+    ))))
 }
 
 /// `utter status` (and its other name, `utter service status`).

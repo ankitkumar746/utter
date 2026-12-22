@@ -66,9 +66,10 @@ install:
     scripts/bundle.sh
 
 # Remove utter: login service, permissions, app, command link and ~/.utter (models,
-# settings, history, client tokens). Asks before deleting the signing keychain.
-uninstall:
-    scripts/uninstall.sh
+# settings, history, client tokens). Asks first, and again about the signing keychain. The
+# same as `utter uninstall`; works when the app is already gone. `--yes` asks nothing.
+uninstall *args:
+    scripts/uninstall.sh {{args}}
 
 # One-time: create utter's code-signing identity in its own keychain (asks for a new
 # password). See docs/development.md.

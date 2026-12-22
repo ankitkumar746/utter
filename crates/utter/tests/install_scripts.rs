@@ -1,4 +1,4 @@
-//! `install.sh` and the scripts it runs, run in a folder of their own: a
+//! `install.sh`, `scripts/*.sh` and `utter uninstall`, run in a folder of their own: a
 //! temporary HOME, Applications and Homebrew, and `stand_in.sh` for every tool that would
 //! change this Mac. `UTTER_TEST_DIR` makes the scripts use only those.
 
@@ -195,6 +195,9 @@ impl Mac {
     fn bundle(&self) -> Ran {
         self.script("scripts/bundle.sh", &[], "")
     }
+    fn uninstall(&self, args: &[&str], answers: &str) -> Ran {
+        self.script("scripts/uninstall.sh", args, answers)
+    }
 }
 
 fn there(path: &Path) -> bool {
@@ -208,6 +211,7 @@ fn the_scripts_refuse_a_test_folder_without_its_own_home() {
     let mac = Mac::new();
     for name in [
         "scripts/bundle.sh",
+        "scripts/uninstall.sh",
         "scripts/signing-setup.sh",
         "install.sh",
     ] {
@@ -745,4 +749,165 @@ fn install_sh_offers_setup_again_when_it_was_already_done() {
     assert!(!text.contains("SETUP RUNS HERE"), "{text}");
     let text = mac.script("install.sh", &[], "y\ny\n").ok();
     assert!(text.contains("SETUP RUNS HERE"), "{text}");
+}
+
+// ---- scripts/uninstall.sh and `utter uninstall` ----
+
+#[test]
+fn uninstall_removes_everything_of_utters() {
+    let mac = Mac::new();
+    let app = mac.app("Applications", "1.0.0");
+    let second = mac.app("home/Applications", "0.9.0");
+    mac.set_up(&app);
+    mac.write("loaded", "gui/501/local.utter = {\n\tpid = 42\n}\n");
+    mac.write("home/Applications/.utter.app.new/x", "");
+    mac.write("Applications/.utter.app.old/x", "");
+    let links = [
+        mac.link("homebrew/bin/utter", &app.join(EXE)),
+        mac.link("home/.cargo/bin/utter", &second.join(EXE)),
+        mac.link("home/.local/bin/utter", &app.join(EXE)),
+    ];
+    let text = mac.uninstall(&[], "y\nn\n").ok();
+    for gone in [
+        app,
+        second,
+        mac.home(".utter"),
+        mac.home("Library/LaunchAgents/local.utter.plist"),
+        mac.home("Applications/.utter.app.new"),
+        mac.at("Applications/.utter.app.old"),
+        mac.at("loaded"),
+    ]
+    .iter()
+    .chain(&links)
+    {
+        assert!(!there(gone), "{}: {text}", gone.display());
+    }
+    assert!(mac.calls().contains("tccutil reset All local.utter"));
+    assert!(
+        there(&mac.home(KEYCHAIN)),
+        "a no keeps the signing keychain"
+    );
+    let asked = text.find("[y/N]").expect("question");
+    for listed in [
+        "login",
+        "permissions",
+        "utter.app",
+        "homebrew/bin/utter",
+        "~/.utter",
+    ] {
+        assert!(text[..asked].contains(listed), "{listed}: {text}");
+    }
+}
+
+#[test]
+fn uninstall_changes_nothing_without_a_yes() {
+    let mac = Mac::new();
+    let app = mac.app("Applications", "1.0.0");
+    mac.set_up(&app);
+    mac.link("homebrew/bin/utter", &app.join(EXE));
+    let before = mac.everything();
+    for answers in ["n\n", "\n", "", "maybe\n"] {
+        let text = mac.uninstall(&[], answers).ok();
+        assert!(text.contains("Nothing was removed"), "{text}");
+    }
+    let text = mac.uninstall(&["--all"], "y\n").failed();
+    assert!(text.contains("--yes"), "{text}");
+    assert_eq!(mac.everything(), before);
+    let calls = mac.calls();
+    for changes in ["tccutil", "lsregister", "bootout", "service uninstall"] {
+        assert!(!calls.contains(changes), "{calls}");
+    }
+}
+
+#[test]
+fn uninstall_yes_asks_nothing_and_keeps_the_signing_keychain() {
+    let mac = Mac::new();
+    let app = mac.app("Applications", "1.0.0");
+    mac.set_up(&app);
+    let text = mac.uninstall(&["--yes"], "").ok();
+    assert!(!text.contains("[y/N]"), "{text}");
+    assert!(!there(&app) && !there(&mac.home(".utter")));
+    assert!(there(&mac.home(KEYCHAIN)));
+    assert!(text.contains("security delete-keychain"), "{text}");
+}
+
+#[test]
+fn uninstall_deletes_the_signing_keychain_after_a_second_yes() {
+    let mac = Mac::new();
+    mac.app("Applications", "1.0.0");
+    mac.uninstall(&[], "y\ny\n").ok();
+    assert!(!there(&mac.home(KEYCHAIN)));
+}
+
+#[test]
+fn uninstall_resets_permissions_when_the_app_is_already_gone() {
+    let mac = Mac::new();
+    mac.write("home/.utter/config.toml", "");
+    mac.write("home/.utter/state/local.utter.plist", "entry");
+    let text = mac.uninstall(&["--yes"], "").ok();
+    assert!(mac.calls().contains("tccutil reset All local.utter"));
+    assert!(text.contains("permissions"), "{text}");
+    assert!(!text.contains("System Settings"), "{text}");
+    // Its login entry is gone although the app cannot do it.
+    assert!(mac.calls().contains("bootout gui/"), "{}", mac.calls());
+    assert!(!there(&mac.home(".utter")));
+    // The app it made for macOS to find is gone again.
+    assert_eq!(mac.read("registered"), "");
+    let left = std::fs::read_dir(mac.home("Library/Caches")).map_or(0, Iterator::count);
+    assert_eq!(left, 0);
+}
+
+#[test]
+fn uninstall_says_what_to_do_by_hand_when_permissions_cannot_be_reset() {
+    for with_app in [true, false] {
+        let mac = Mac::new();
+        if with_app {
+            mac.app("Applications", "1.0.0");
+        }
+        mac.write("home/.utter/config.toml", "");
+        mac.fail("tccutil");
+        let text = mac.uninstall(&["--yes"], "").failed();
+        assert!(
+            text.contains("System Settings > Privacy & Security"),
+            "{text}"
+        );
+        // The rest is still removed.
+        assert!(!there(&mac.at("Applications/utter.app")), "{text}");
+        assert!(!there(&mac.home(".utter")), "{text}");
+    }
+}
+
+#[test]
+fn uninstall_leaves_what_is_not_utters() {
+    let mac = Mac::new();
+    mac.write(
+        "Applications/utter.app/Contents/Info.plist",
+        "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.example.other</string></dict></plist>",
+    );
+    let cargo = mac.link("home/.cargo/bin/utter", Path::new("/usr/bin/true"));
+    mac.write("homebrew/bin/utter", "someone else's");
+    let text = mac.uninstall(&["--yes"], "").ok();
+    assert!(there(&mac.at("Applications/utter.app")), "{text}");
+    assert!(there(&cargo) && there(&mac.at("homebrew/bin/utter")));
+    assert!(text.contains("cargo uninstall utter"), "{text}");
+}
+
+#[test]
+fn utter_uninstall_runs_the_same_script_from_inside_the_app() {
+    let mac = Mac::new();
+    // The real program, inside the app that it removes.
+    let app = mac.app("Applications", "1.0.0");
+    std::fs::copy(env!("CARGO_BIN_EXE_utter"), app.join(EXE)).expect("program");
+    mac.write("home/.utter/config.toml", "");
+    let run = |args: &[&str], answers: &str| {
+        let mut cmd = Command::new(app.join(EXE));
+        cmd.arg("uninstall").args(args);
+        mac.run(cmd, answers)
+    };
+    let text = run(&[], "n\n").ok();
+    assert!(text.contains("Nothing was removed"), "{text}");
+    assert!(there(&app) && there(&mac.home(".utter")));
+    let text = run(&["--yes"], "").ok();
+    assert!(!there(&app) && !there(&mac.home(".utter")), "{text}");
+    assert!(mac.calls().contains("tccutil reset All local.utter"));
 }
