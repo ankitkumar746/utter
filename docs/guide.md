@@ -78,13 +78,16 @@ had stays.
 
 **Removing:** run `utter uninstall`. It lists what goes and asks once. Then it removes the
 login service, the permissions you gave utter, the app, the `utter` command, and `~/.utter`
-(models, tokens, settings and kept recordings). Last, it asks whether to delete the signing
-keychain too. You do not need the cloned folder.
+(models, tokens, settings and kept recordings), and the caches and preferences macOS keeps
+for utter. Last, it asks whether to delete the signing keychain too. You do not need the
+cloned folder.
 
 - `utter uninstall --yes` asks nothing, and keeps the signing keychain.
 - If you already moved the app to the Trash, run `scripts/uninstall.sh` in the cloned folder.
   It removes the rest, and still resets the permissions.
 - If macOS does not reset the permissions, it shows how to remove them by hand.
+- It does not remove the folder you cloned (about 3 GB once built) or the build tools from
+  Homebrew.
 
 ## The menu bar icon
 

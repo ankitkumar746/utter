@@ -29,8 +29,8 @@ runs `scripts/signing-setup.sh` (if there is no identity), `scripts/bundle.sh` a
    `utter.entitlements`, `AppIcon.icns`);
 5. signs it with hardened runtime and the microphone entitlement only (the one moment
    the keychain is unlocked), then locks the keychain;
-6. checks the signature and that the signing requirement names this certificate, swaps it
-   in, and checks it again there. A failure or Ctrl-C puts the old app back;
+6. has `codesign` check that the app is intact and signed with this exact certificate, swaps
+   it in, and checks it again there. A failure or Ctrl-C puts the old app back;
 7. links the `utter` command to it: the first of Homebrew's `bin`, `~/.cargo/bin` and
    `~/.local/bin` that is on PATH and writable, else `~/.local/bin`. It replaces and removes
    only links to `utter.app`;
@@ -55,7 +55,8 @@ The tests never sign with the keychain: they lay out a bundle without signing
 `crates/utter/tests/install_scripts.rs` runs the scripts with `UTTER_TEST_DIR`, a temporary
 folder. With it set, HOME must be inside that folder, and /Applications, Homebrew's folder and
 every tool that changes the Mac (`launchctl`, `tccutil`, `lsregister`, `security`, `codesign`,
-`brew`, `cargo`) come from it too. `crates/utter/tests/stand_in.sh` plays those tools. A new
+`defaults`, `getconf`, `brew`, `cargo`) come from it too. A release build of
+`utter uninstall` ignores it. `crates/utter/tests/stand_in.sh` plays those tools. A new
 tool in a script must go through its `tool` function.
 
 ## The menu bar app (`utter-app`)
