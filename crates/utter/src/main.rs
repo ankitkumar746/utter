@@ -551,15 +551,24 @@ fn refresh_service() -> ExitCode {
 /// memory, so it can remove the app this program is in.
 fn uninstall(yes: bool) -> ExitCode {
     use std::os::unix::process::CommandExt;
-    const SCRIPT: &str = include_str!("../../../scripts/uninstall.sh");
-    // -p: no functions or start-up file from the environment.
-    let failed = std::process::Command::new("/bin/bash")
-        .args(["-p", "-c", SCRIPT, "utter uninstall"])
-        .args(yes.then_some("--yes"))
-        .exec();
+    let failed = uninstall_command(yes, cfg!(debug_assertions)).exec();
     finish(Err(cmd::CmdError(format!(
         "cannot run /bin/bash: {failed}"
     ))))
+}
+
+/// What `utter uninstall` runs.
+fn uninstall_command(yes: bool, debug_build: bool) -> std::process::Command {
+    const SCRIPT: &str = include_str!("../../../scripts/uninstall.sh");
+    let mut bash = std::process::Command::new("/bin/bash");
+    // -p: no functions or start-up file from the environment.
+    bash.args(["-p", "-c", SCRIPT, "utter uninstall"])
+        .args(yes.then_some("--yes"));
+    if !debug_build {
+        // Only tests may point the script at stand-ins.
+        bash.env_remove("UTTER_TEST_DIR");
+    }
+    bash
 }
 
 /// `utter status` (and its other name, `utter service status`).
@@ -1001,6 +1010,20 @@ async fn daemon_exit(
 /// as on: a failure to start is exactly when the user needs to hear.
 fn notifications_on(config_file: &std::path::Path) -> bool {
     utter_core::config::load_config(config_file).map_or(true, |c| c.notifications)
+}
+
+#[cfg(test)]
+mod uninstall_tests {
+    #[test]
+    fn only_a_debug_build_passes_the_test_folder_on() {
+        let removed = |debug_build| {
+            super::uninstall_command(true, debug_build)
+                .get_envs()
+                .any(|(name, value)| name == "UTTER_TEST_DIR" && value.is_none())
+        };
+        assert!(removed(false), "a release build always works on this Mac");
+        assert!(!removed(true));
+    }
 }
 
 #[cfg(test)]

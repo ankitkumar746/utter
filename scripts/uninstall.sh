@@ -23,6 +23,8 @@ tool() { if [[ -n "$T" ]]; then echo "$T/bin/${1##*/}"; else echo "$1"; fi; }
 LAUNCHCTL=$(tool /bin/launchctl)
 TCCUTIL=$(tool /usr/bin/tccutil)
 SECURITY=$(tool /usr/bin/security)
+GETCONF=$(tool /usr/bin/getconf)
+DEFAULTS=$(tool /usr/bin/defaults)
 LSREGISTER=$(tool /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister)
 SYSTEM_APPS="$T/Applications"
 BREW_BIN="${T:-/opt}/homebrew/bin"
@@ -86,6 +88,7 @@ done
 if there "$HOME/.utter"; then
     echo "  - ~/.utter: speech models, settings, recent dictations, and the tokens of other apps"
 fi
+echo "  - the small files macOS keeps for it (caches and preferences)"
 echo "It cannot be undone."
 echo
 if [[ $YES == 0 ]] && ! ask "Remove all of this?"; then
@@ -129,10 +132,11 @@ remove_stub() {
 trap remove_stub EXIT
 trap 'remove_stub; exit 130' INT TERM HUP
 make_stub() {
-    mkdir -p "$HOME/Library/Caches"
-    STUB=$(mktemp -d "$HOME/Library/Caches/utter-uninstall.XXXXXX")
-    mkdir -p "$STUB/utter.app/Contents/MacOS"
-    cp /usr/bin/true "$STUB/utter.app/Contents/MacOS/utter"
+    # (`set -e` does not work in here: the caller tests the result.)
+    mkdir -p "$HOME/Library/Caches" || return 1
+    STUB=$(mktemp -d "$HOME/Library/Caches/utter-uninstall.XXXXXX") || return 1
+    mkdir -p "$STUB/utter.app/Contents/MacOS" || return 1
+    cp /usr/bin/true "$STUB/utter.app/Contents/MacOS/utter" || return 1
     cat > "$STUB/utter.app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -171,8 +175,11 @@ for dir in "${APPS[@]}"; do
     elif there "$app"; then
         echo "Left $app alone: it is another app, or another user's."
     fi
-    for part in "$dir/.utter.app.new" "$dir/.utter.app.old"; do
-        if [[ -O "$part" && -w "$dir" ]]; then rm -rf "$part"; fi
+    for part in "$dir"/.utter.app.new "$dir"/.utter.app.new.* "$dir"/.utter.app.old "$dir"/.utter.app.old.*; do
+        if [[ -O "$part" && -w "$dir" ]] && ! rm -rf "$part"; then
+            echo "Could not remove $part."
+            LEFT=1
+        fi
     done
 done
 
@@ -198,9 +205,24 @@ elif there "$HOME/.utter"; then
     echo "Deleted ~/.utter (models, settings, recent dictations, client tokens)."
 fi
 
-# 7. The signing keychain (only needed to install utter again).
+# 7. What macOS keeps for utter: the graphics caches of the app and its worker, and the
+# app's preferences. Only these exact names: other apps' IDs may start the same way.
+CACHES=$("$GETCONF" DARWIN_USER_CACHE_DIR 2>/dev/null) || CACHES=""
+CACHES=${CACHES%/}
+if [[ "$CACHES" == /?* && -d "$CACHES" ]]; then
+    for name in "$ID" "$ID.worker"; do
+        if there "$CACHES/$name" && ! rm -rf "${CACHES:?}/$name"; then
+            echo "Could not remove $CACHES/$name."
+            LEFT=1
+        fi
+    done
+fi
+# Fails when there are none.
+"$DEFAULTS" delete "$ID" >/dev/null 2>&1 || true
+
+# 8. The signing keychain (only needed to install utter again).
 if [[ -e "$KC" ]]; then
-    if [[ $YES == 0 ]] && ask "Also delete utter's signing keychain? Only installing utter needs it."; then
+    if [[ $YES == 0 ]] && ask "Also delete utter's signing keychain, $KC? Only installing utter needs it."; then
         "$SECURITY" delete-keychain "$KC"
         echo "Deleted the signing keychain."
     else
@@ -217,4 +239,5 @@ if [[ $RESET == 0 ]]; then
     echo "     list. If there is no such button, switch utter off."
 fi
 if [[ $LEFT == 0 ]]; then echo "utter is removed."; fi
+echo "Not removed: the folder you cloned utter into (about 3 GB once built), and the build tools from Homebrew."
 exit $LEFT

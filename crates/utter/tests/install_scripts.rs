@@ -991,6 +991,21 @@ fn uninstall_removes_everything_of_utters() {
         there(&mac.home(KEYCHAIN)),
         "a no keeps the signing keychain"
     );
+    let question = text.rfind("Also delete").expect("second question");
+    assert!(
+        text[question..]
+            .lines()
+            .next()
+            .is_some_and(|l| l.contains(&mac.home(KEYCHAIN).display().to_string())),
+        "{text}"
+    );
+    assert!(
+        text.trim_end()
+            .lines()
+            .last()
+            .is_some_and(|l| l.contains("Not removed") && l.contains("3 GB")),
+        "{text}"
+    );
     let asked = text.find("[y/N]").expect("question");
     for listed in [
         "login",
@@ -1018,7 +1033,7 @@ fn uninstall_changes_nothing_without_a_yes() {
     assert!(text.contains("--yes"), "{text}");
     assert_eq!(mac.everything(), before);
     let calls = mac.calls();
-    for changes in ["tccutil", "lsregister", "bootout", "service uninstall"] {
+    for changes in ["tccutil", "lsregister", "bootout", "defaults"] {
         assert!(!calls.contains(changes), "{calls}");
     }
 }
@@ -1082,6 +1097,52 @@ fn uninstall_says_what_to_do_by_hand_when_permissions_cannot_be_reset() {
 }
 
 #[test]
+fn uninstall_says_so_when_it_cannot_make_the_app_macos_must_find() {
+    let mac = Mac::new();
+    let caches = mac.home("Library/Caches");
+    std::fs::create_dir_all(&caches).expect("caches");
+    std::fs::set_permissions(&caches, std::fs::Permissions::from_mode(0o555)).expect("chmod");
+    let text = mac.uninstall(&["--yes"], "").failed();
+    assert!(
+        text.contains("System Settings > Privacy & Security"),
+        "{text}"
+    );
+    // It stops at once: no try to make the app in another place.
+    assert!(!text.contains("mkdir:") && !text.contains("cp:"), "{text}");
+    assert!(!mac.calls().contains("lsregister -f"), "{}", mac.calls());
+}
+
+#[test]
+fn uninstall_removes_utters_caches_and_preferences_by_exact_name() {
+    let mac = Mac::new();
+    let names = [
+        "local.utter",
+        "local.utter.worker",
+        "local.utter.permtest",
+        "other",
+    ];
+    for name in names {
+        mac.write(&format!("cache/{name}/x"), "");
+    }
+    mac.uninstall(&["--yes"], "").ok();
+    let left: Vec<bool> = names
+        .iter()
+        .map(|n| there(&mac.at("cache").join(n)))
+        .collect();
+    assert_eq!(left, [false, false, true, true]);
+    assert!(mac.calls().contains("getconf DARWIN_USER_CACHE_DIR\n"));
+    assert!(mac.calls().contains("defaults delete local.utter\n"));
+
+    // An answer that is not a folder's full path is not used.
+    for odd in ["", "\n", "cache/\n", "/\n"] {
+        mac.write("cache/local.utter/x", "");
+        mac.write("getconf", odd);
+        let text = mac.uninstall(&["--yes"], "").ok();
+        assert!(there(&mac.at("cache/local.utter")), "{odd:?}: {text}");
+    }
+}
+
+#[test]
 fn uninstall_leaves_what_is_not_utters() {
     let mac = Mac::new();
     mac.write(
@@ -1096,6 +1157,9 @@ fn uninstall_leaves_what_is_not_utters() {
     assert!(text.contains("cargo uninstall utter"), "{text}");
 }
 
+// Only in a debug build: a release build ignores UTTER_TEST_DIR, so this would remove the
+// real utter.
+#[cfg(debug_assertions)]
 #[test]
 fn utter_uninstall_runs_the_same_script_from_inside_the_app() {
     let mac = Mac::new();
