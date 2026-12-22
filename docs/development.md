@@ -10,29 +10,53 @@ The pre-push hook runs it (`just hooks` once after cloning).
 
 ## The app bundle and signing
 
-`just install` runs `scripts/bundle.sh`:
+Developers need `brew bundle` once (just, cargo-deny, cargo-about, cmake) and Rust. New users
+run `./install.sh`, which needs none of the developer tools: it checks the build tools, then
+runs `scripts/signing-setup.sh` (if there is no identity), `scripts/bundle.sh` and
+`utter setup`.
 
-1. refuses if `~/Applications` can be changed by other users (offers `chmod go-w`); like
-   `/Applications`, it may be changeable by the `admin` group, whose members can become
-   root anyway;
+`just install` runs only `scripts/bundle.sh`, which:
+
+1. picks `/Applications`, or `~/Applications` when you cannot write there or its `utter.app`
+   is another app or another user's. It refuses a folder that other users can change (and
+   offers the `chmod`); the `admin` group may change it, since its members can become root
+   anyway;
 2. finds the `utter-dev` identity in `~/Library/Keychains/utter-signing.keychain-db`
    (made by `just signing-setup`, `scripts/signing-setup.sh`);
-3. builds the release program and lays out `~/Applications/.utter.app.new` from
-   `packaging/` (`Info.plist.in`, `utter.entitlements`, `AppIcon.icns`);
-4. signs it with hardened runtime and the microphone entitlement only (the one moment
+3. builds the release program. If `utter.app` already holds this build (its
+   `Resources/build-id`) and is signed with this identity, it skips to step 7;
+4. lays out `.utter.app.new` beside the old app, from `packaging/` (`Info.plist.in`,
+   `utter.entitlements`, `AppIcon.icns`);
+5. signs it with hardened runtime and the microphone entitlement only (the one moment
    the keychain is unlocked), then locks the keychain;
-5. checks the signature and that the signing requirement names this certificate;
-6. swaps it in for `utter.app`, links `~/.cargo/bin/utter` to it, and restarts a
-   running utter.
+6. checks the signature and that the signing requirement names this certificate, swaps it
+   in, and checks it again there. A failure or Ctrl-C puts the old app back;
+7. links the `utter` command to it: the first of Homebrew's `bin`, `~/.cargo/bin` and
+   `~/.local/bin` that is on PATH and writable, else `~/.local/bin`. It replaces and removes
+   only links to `utter.app`;
+8. restarts a running utter, or points the login entry at the new app;
+9. removes the copy in the other Applications folder, once no login entry names it.
 
 The login service runs only a program inside an `utter.app` whose signature verifies
 and names utter's identity (`utter daemon --launchd`); a development build in `target/`
 is refused. macOS ties the permissions it grants to that identity, so they survive
 rebuilds. `UTTER_SIGN_IDENTITY` and `UTTER_SIGN_KEYCHAIN` change the name and keychain.
 
-To start over: `just uninstall` (say yes to deleting the keychain), then
-`just signing-setup` and `just install`. The tests never sign with the keychain: they lay
-out a bundle without signing (`scripts/bundle.sh --assemble-only`) or sign one ad hoc.
+To start over: `just uninstall` (say yes to deleting the keychain), then `./install.sh`.
+
+`scripts/uninstall.sh` is also built into the program (`utter uninstall`), so it must not
+need another file of the repo. `tccutil` resets only an app that macOS can find. When
+`utter.app` is already gone, the script registers an empty app with utter's ID in
+`~/Library/Caches`, resets, and removes it again. (In the temporary folder, `tccutil` does
+not find it: tried on macOS 27.3 with a made-up ID.)
+
+The tests never sign with the keychain: they lay out a bundle without signing
+(`scripts/bundle.sh --assemble-only`) or sign one ad hoc.
+`crates/utter/tests/install_scripts.rs` runs the scripts with `UTTER_TEST_DIR`, a temporary
+folder. With it set, HOME must be inside that folder, and /Applications, Homebrew's folder and
+every tool that changes the Mac (`launchctl`, `tccutil`, `lsregister`, `security`, `codesign`,
+`brew`, `cargo`) come from it too. `crates/utter/tests/stand_in.sh` plays those tools. A new
+tool in a script must go through its `tool` function.
 
 ## The menu bar app (`utter-app`)
 
