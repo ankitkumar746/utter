@@ -261,8 +261,17 @@ impl Output {
             }
             // Never a normal copy here: a password field may have focus.
             Press::Refused => {
-                self.pending = Some((written, saved));
-                self.restore(pb);
+                match saved {
+                    After::Restore(_) => {
+                        self.pending = Some((written, saved));
+                        if self.restore(pb) == Some(Restored::NotSaved) {
+                            pb.clear();
+                        }
+                    }
+                    // The old clipboard was never read, so there is nothing to put back.
+                    After::Keep(_) if pb.change_count() == written => pb.clear(),
+                    After::Keep(_) => {}
+                }
                 Pasted::NotDelivered(Reason::PostFailed)
             }
         }
@@ -520,6 +529,38 @@ mod tests {
             assert!(!pb.transient, "a normal copy the user can paste anywhere");
             assert!(!out.restore_pending());
         }
+    }
+
+    #[test]
+    fn a_refused_key_press_leaves_no_copy_with_type_and_copy_either() {
+        let mut pb = Fake::holding(vec![plain("mine")]);
+        let post = Keys {
+            press: Press::Refused,
+            ..keys()
+        };
+        let mut out = Output::default();
+        assert_eq!(
+            out.paste_and_keep(&mut pb, &post, "hello"),
+            Pasted::NotDelivered(Reason::PostFailed)
+        );
+        assert_eq!(pb.text(), None, "a password field may have focus");
+        assert!(!out.restore_pending());
+    }
+
+    #[test]
+    fn a_refused_key_press_leaves_no_copy_when_the_clipboard_was_not_saved() {
+        let mut pb = Fake::holding(vec![plain("mine")]);
+        pb.unreadable = true;
+        let post = Keys {
+            press: Press::Refused,
+            ..keys()
+        };
+        let mut out = Output::default();
+        assert_eq!(
+            out.paste(&mut pb, &post, "hello"),
+            Pasted::NotDelivered(Reason::PostFailed)
+        );
+        assert_eq!(pb.text(), None);
     }
 
     #[test]
