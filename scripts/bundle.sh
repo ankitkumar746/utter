@@ -359,7 +359,7 @@ fi
 "$LSREGISTER" -f "$APP"
 
 # 6. The `utter` command. An older `cargo install` of utter from its folder made one, too.
-if cargo install --list 2>/dev/null | grep -E '^utter v[^ ]+ \(/.*\):$' >/dev/null; then
+if cargo install --list 2>/dev/null | grep -E '^utter v[^ ]+ \(/.*/crates/utter\):$' >/dev/null; then
     cargo uninstall utter >/dev/null 2>&1 || true
 fi
 link_command

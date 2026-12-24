@@ -236,7 +236,7 @@ In an app you did not choose, utter copies your words instead, and a small windo
 whether to let utter paste there too. It never takes the keyboard, so you can press ⌘V at
 once. After **Not Now** it asks once more, on your third dictation there after that, and
 then never again; tick **Don't ask again** to stop it right away. *Let utter paste in …* in
-the menu opens the same Settings page. If you chose no app at all, there is only the menu
+the menu opens the same Settings page. Left alone, the window closes after 5 minutes. If you chose no app at all, there is only the menu
 line. To know when to ask, utter keeps a list in `~/.utter/state/paste-offers.json`: the
 app's ID, a count and your answer, never any text.
 

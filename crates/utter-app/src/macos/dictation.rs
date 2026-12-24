@@ -23,7 +23,7 @@ use super::{session, sounds};
 use crate::dictation::{Env, Event, FAIL_ICON, Flow, MicError, Sound};
 use crate::indicator::{self, Show};
 use crate::menu::{Dictation as MenuDictation, Pane};
-use crate::other_app::{Answer, App, Offers};
+use crate::other_app::{Answer, App, Offer, Offers};
 use crate::output::{Pasteboard, Poster};
 use crate::permissions::{self, Grant, Permissions};
 use crate::ptt::{Counts, Input};
@@ -292,7 +292,9 @@ fn handle(event: Event) {
     refresh_indicator();
     if let Some((app, which)) = offer {
         let name = app.name.clone();
-        super::ask::offer(&name, which, move |answer| offer_answered(&app, answer));
+        super::ask::offer(&name, which, move |answer| {
+            offer_answered(&app, which, answer)
+        });
     }
     if let Some(after) = new_message {
         super::indicator::after_main(after, refresh_indicator);
@@ -303,18 +305,21 @@ fn handle(event: Event) {
     }
 }
 
-/// The user answered the offer to let utter paste in `app` (main thread).
-fn offer_answered(app: &App, answer: Answer) {
-    if answer.never {
-        RUNNING.with(|r| {
-            if let Ok(mut r) = r.try_borrow_mut()
-                && let Some(r) = r.as_mut()
-            {
-                r.offers.never(&app.id);
+/// The user answered the offer to let utter paste in `app`; `None`: its window could not
+/// be shown (main thread).
+fn offer_answered(app: &App, which: Offer, answer: Option<Answer>) {
+    RUNNING.with(|r| {
+        if let Ok(mut r) = r.try_borrow_mut()
+            && let Some(r) = r.as_mut()
+        {
+            match answer {
+                Some(answer) if answer.never => r.offers.never(&app.id),
+                Some(_) => {}
+                None => r.offers.not_shown(&app.id, which),
             }
-        });
-    }
-    if answer.open {
+        }
+    });
+    if answer.is_some_and(|a| a.open) {
         super::tray::open_pane(Pane::Accessibility);
     }
 }

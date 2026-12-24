@@ -5,6 +5,7 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
@@ -80,16 +81,19 @@ fn show(mtm: MainThreadMarker) -> (bool, bool) {
 /// The offer's window is open.
 static OFFER_OPEN: AtomicBool = AtomicBool::new(false);
 
+/// How long an offer stays open without a click.
+const UNANSWERED: Duration = Duration::from_secs(300);
+
 /// Whether an offer is open now.
 pub fn offer_open() -> bool {
     OFFER_OPEN.load(Ordering::SeqCst)
 }
 
 /// Offers to let utter paste in the app called `name`, without waiting: `answered` runs on
-/// the main thread once the user clicked a button.
-pub fn offer(name: &str, which: Offer, answered: impl FnOnce(Answer) + Send + 'static) {
+/// the main thread once the user clicked a button, with `None` if there was no window.
+pub fn offer(name: &str, which: Offer, answered: impl FnOnce(Option<Answer>) + Send + 'static) {
     let Ok(exe) = std::env::current_exe() else {
-        return;
+        return answered(None);
     };
     if OFFER_OPEN.swap(true, Ordering::SeqCst) {
         return;
@@ -99,21 +103,38 @@ pub fn offer(name: &str, which: Offer, answered: impl FnOnce(Answer) + Send + 's
         .arg("paste-offer")
         .arg(format!("--app={name}"))
         .args((which == Offer::Last).then_some("--last"))
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::null());
     std::thread::spawn(move || {
-        let code = window.status().ok().and_then(|s| s.code());
+        let code = window.spawn().ok().and_then(|mut child| {
+            // Held open while waiting: it closes when utter stops, and so does the window.
+            let _alive = child.stdin.take();
+            child.wait().ok()?.code()
+        });
         OFFER_OPEN.store(false, Ordering::SeqCst);
-        if let Some(answer) = Answer::from_code(code) {
-            dispatch2::DispatchQueue::main().exec_async(move || answered(answer));
-        }
+        let answer = Answer::from_code(code);
+        dispatch2::DispatchQueue::main().exec_async(move || answered(answer));
     });
 }
 
 /// `utter paste-offer`: shows the window and waits for a click. It never takes the
-/// keyboard: the user can press ⌘V and type on. `None` if it could not be shown.
+/// keyboard: the user can press ⌘V and type on. It ends with the utter that opened it
+/// (stdin closes), and counts as "Not Now" after [`UNANSWERED`]. `None` if it could not be
+/// shown.
 pub fn show_offer(words: &Words) -> Option<Answer> {
     let mtm = MainThreadMarker::new()?;
+    std::thread::spawn(|| {
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        std::process::exit(1);
+    });
+    std::thread::spawn(|| {
+        std::thread::sleep(UNANSWERED);
+        let not_now = Answer {
+            open: false,
+            never: false,
+        };
+        std::process::exit(not_now.code().into());
+    });
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     let text = NSString::from_str;

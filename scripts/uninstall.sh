@@ -201,8 +201,12 @@ if [[ -L "$HOME/.utter" ]]; then
     echo "~/.utter is a link to $(readlink "$HOME/.utter"): removed the link, not that folder."
     rm -f "$HOME/.utter"
 elif there "$HOME/.utter"; then
-    rm -rf "$HOME/.utter"
-    echo "Deleted ~/.utter (models, settings, recent dictations, client tokens)."
+    if rm -rf "$HOME/.utter"; then
+        echo "Deleted ~/.utter (models, settings, recent dictations, client tokens)."
+    else
+        echo "Could not delete ~/.utter (models, settings, recent dictations, client tokens)."
+        LEFT=1
+    fi
 fi
 
 # 7. What macOS keeps for utter: the graphics caches of the app and its worker, and the
@@ -220,9 +224,10 @@ fi
 # Fails when there are none.
 "$DEFAULTS" delete "$ID" >/dev/null 2>&1 || true
 
-# 8. The signing keychain (only needed to install utter again).
+# 8. The signing keychain (only needed to install utter again). One with another file name
+# (UTTER_SIGN_KEYCHAIN) may hold more than utter's key: only the user deletes that.
 if [[ -e "$KC" ]]; then
-    if [[ $YES == 0 ]] && ask "Also delete utter's signing keychain, $KC? Only installing utter needs it."; then
+    if [[ $YES == 0 && "${KC##*/}" == utter-signing.keychain-db ]] && ask "Also delete utter's signing keychain, $KC? Only installing utter needs it."; then
         "$SECURITY" delete-keychain "$KC"
         echo "Deleted the signing keychain."
     else

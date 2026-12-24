@@ -164,16 +164,28 @@ impl Offers {
             self.save();
             return Some(Offer::First);
         };
-        if seen.never || seen.offers > 1 {
+        // Not counted while a window is open: "after Not Now" starts at the answer.
+        if seen.never || seen.offers > 1 || !free {
             return None;
         }
         seen.since = seen.since.saturating_add(1);
-        let last = free && seen.since >= MORE;
+        let last = seen.since >= MORE;
         if last {
             seen.offers = 2;
         }
         self.save();
         last.then_some(Offer::Last)
+    }
+
+    /// The window for this offer could not be shown: it does not count.
+    pub fn not_shown(&mut self, id: &str, which: Offer) {
+        match (which, self.apps.get_mut(id)) {
+            (Offer::Last, Some(seen)) => seen.offers = 1,
+            _ => {
+                self.apps.remove(id);
+            }
+        }
+        self.save();
     }
 
     /// The user ticked the box for the app `id`.
@@ -237,7 +249,25 @@ mod tests {
         for _ in 0..5 {
             assert_eq!(o.dictated("mail", false), None);
         }
-        assert_eq!(o.dictated("mail", true), Some(Offer::Last));
+        // "After that" starts at the answer, not while the window is still open.
+        let after: Vec<_> = (0..3).map(|_| o.dictated("mail", true)).collect();
+        assert_eq!(after, [None, None, Some(Offer::Last)]);
+    }
+
+    #[test]
+    fn an_offer_whose_window_never_showed_comes_again() {
+        let (dir, mut o) = offers();
+        assert_eq!(o.dictated("mail", true), Some(Offer::First));
+        o.not_shown("mail", Offer::First);
+        let mut o2 = Offers::load(dir.path());
+        assert_eq!(o2.dictated("mail", true), Some(Offer::First));
+        for _ in 0..2 {
+            o2.dictated("mail", true);
+        }
+        assert_eq!(o2.dictated("mail", true), Some(Offer::Last));
+        o2.not_shown("mail", Offer::Last);
+        assert_eq!(o2.dictated("mail", true), Some(Offer::Last));
+        assert_eq!(o2.dictated("mail", true), None);
     }
 
     #[test]

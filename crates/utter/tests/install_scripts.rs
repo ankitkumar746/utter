@@ -733,6 +733,15 @@ fn only_utters_own_cargo_install_is_removed() {
     assert!(!mac.calls().contains("cargo uninstall"), "someone else's");
     mac.write(
         "cargo-installed",
+        "utter v0.3.0 (/Users/x/code/utter):\n    utter\n",
+    );
+    mac.bundle().ok();
+    assert!(
+        !mac.calls().contains("cargo uninstall"),
+        "someone else's, from a folder"
+    );
+    mac.write(
+        "cargo-installed",
         "utter v0.1.0 (/Users/x/git/utter/crates/utter):\n    utter\n",
     );
     mac.bundle().ok();
@@ -1140,6 +1149,42 @@ fn uninstall_removes_utters_caches_and_preferences_by_exact_name() {
         let text = mac.uninstall(&["--yes"], "").ok();
         assert!(there(&mac.at("cache/local.utter")), "{odd:?}: {text}");
     }
+}
+
+#[test]
+fn uninstall_deletes_only_a_keychain_with_utters_own_name() {
+    let mac = Mac::new();
+    mac.write("home/Library/Keychains/login.keychain-db", "passwords");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/uninstall.sh");
+    let mut cmd = Command::new("/bin/bash");
+    cmd.arg("-c")
+        .arg("export UTTER_SIGN_KEYCHAIN=\"$HOME/Library/Keychains/login.keychain-db\"; exec /bin/bash \"$0\"")
+        .arg(script);
+    let text = mac.run(cmd, "y\ny\ny\n").ok();
+    assert!(!mac.calls().contains("delete-keychain"), "{text}");
+    assert!(text.contains("security delete-keychain"), "{text}");
+}
+
+#[test]
+fn uninstall_goes_on_when_utters_folder_cannot_be_deleted() {
+    let mac = Mac::new();
+    mac.write("home/.utter/config.toml", "");
+    std::fs::create_dir_all(mac.at("cache/local.utter")).expect("cache");
+    // Nothing in a folder without write permission can be deleted.
+    let locked = mac.home(".utter/locked");
+    mac.write("home/.utter/locked/file", "");
+    let mode = |m| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(m));
+    mode(0o500).expect("lock");
+    let ran = mac.uninstall(&["--yes"], "");
+    mode(0o700).expect("unlock");
+    assert_eq!(ran.code, Some(1), "{}", ran.text);
+    assert!(
+        ran.text.contains("Could not delete ~/.utter"),
+        "{}",
+        ran.text
+    );
+    assert!(!there(&mac.at("cache/local.utter")), "{}", ran.text);
+    assert!(!ran.text.contains("utter is removed."), "{}", ran.text);
 }
 
 #[test]
