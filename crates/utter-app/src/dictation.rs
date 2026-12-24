@@ -70,6 +70,8 @@ pub enum Failure {
     Daemon(DictationError),
     /// The text was not typed (it is in history: Copy last transcript).
     NotDelivered(Reason),
+    /// utter may not press ⌘V in this app: the text is on the clipboard for the user.
+    Copied,
     /// Interrupted: locked, asleep, another user, or the key tap was lost.
     Interrupted,
     /// Typed, but the clipboard was too large or slow to save, so it was not put back.
@@ -326,11 +328,11 @@ impl Flow {
     fn fail(&mut self, env: &mut dyn Env, failure: Failure) {
         self.failed = Some(failure);
         self.failed_at = self.now;
-        // Interrupted: the user is away (locked, asleep); ClipboardNotRestored: the
-        // dictation worked. The menu says why, silently.
+        // Interrupted: the user is away (locked, asleep); ClipboardNotRestored and
+        // Copied: the dictation worked. The menu says why, silently.
         if !matches!(
             failure,
-            Failure::Interrupted | Failure::ClipboardNotRestored
+            Failure::Interrupted | Failure::ClipboardNotRestored | Failure::Copied
         ) {
             self.play(env, Sound::Fail);
         }
@@ -626,7 +628,7 @@ impl Flow {
                 self.timer += 1;
                 env.restore_after(RESTORE_DELAY, self.timer);
             }
-            Pasted::OnClipboard(_) => {}
+            Pasted::OnClipboard(_) => self.fail(env, Failure::Copied),
             Pasted::NotDelivered(reason) => {
                 self.unsent = Some(text);
                 self.fail(env, Failure::NotDelivered(reason));

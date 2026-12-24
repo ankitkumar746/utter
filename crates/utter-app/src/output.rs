@@ -85,9 +85,33 @@ pub trait Pasteboard {
     fn clear(&mut self);
 }
 
+/// Where macOS lets utter press keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    /// In every app (allowed before macOS 27.3, or "Override System Protections").
+    Everywhere,
+    /// In the app in front, which the user chose ("Choose Apps", macOS 27.3).
+    ThisApp,
+    /// Not in the app in front.
+    No,
+}
+
+impl Reach {
+    /// From macOS's two answers; the second is asked only when the first is no.
+    pub fn of(everywhere: bool, this_app: impl FnOnce() -> bool) -> Reach {
+        if everywhere {
+            Reach::Everywhere
+        } else if this_app() {
+            Reach::ThisApp
+        } else {
+            Reach::No
+        }
+    }
+}
+
 /// Presses keys for utter.
 pub trait Poster {
-    /// Whether macOS lets utter press keys (Accessibility).
+    /// Whether macOS lets utter press keys in the app in front.
     fn may_post(&self) -> bool;
     /// Presses ⌘V; false if it could not.
     fn command_v(&self) -> bool;
@@ -96,7 +120,7 @@ pub trait Poster {
 /// Why the text was not typed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
-    /// No Accessibility permission: the text is on the clipboard instead.
+    /// utter may not press keys in this app: the text is on the clipboard instead.
     NoPostAccess,
     /// The clipboard changed between utter's write and ⌘V: nothing pasted, and the
     /// other content is left alone.
@@ -380,6 +404,14 @@ mod tests {
             ("public.png".into(), vec![0x89, b'P', b'N', b'G', 1, 2, 3]),
             ("public.tiff".into(), vec![b'I', b'I', 42, 0]),
         ])
+    }
+
+    #[test]
+    fn one_app_is_asked_about_only_without_the_wider_permission() {
+        let unasked = || -> bool { panic!("already allowed everywhere") };
+        assert_eq!(Reach::of(true, unasked), Reach::Everywhere);
+        assert_eq!(Reach::of(false, || true), Reach::ThisApp);
+        assert_eq!(Reach::of(false, || false), Reach::No);
     }
 
     #[test]

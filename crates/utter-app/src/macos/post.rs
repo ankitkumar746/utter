@@ -1,32 +1,44 @@
 //! Pressing ⌘V for utter, from a private event source (so the user's own modifier keys
-//! do not mix in), and the Accessibility permission it needs. The V key is the one that
-//! types "v" with ⌘ in the current layout, else the QWERTY V position.
+//! do not mix in), and the permission it needs. The V key is the one that types "v" with
+//! ⌘ in the current layout, else the QWERTY V position.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 
-use crate::output::Poster;
+use super::app_access;
+use crate::output::{Poster, Reach};
 
 /// The V key's QWERTY position (kVK_ANSI_V), when the layout cannot tell.
 const KEY_V: u16 = 9;
 
-/// Whether macOS's Accessibility prompt was shown in this run.
+/// Whether utter asked macOS for permission to press keys in this run.
 static ASKED: AtomicBool = AtomicBool::new(false);
 
 /// Posts keys.
 #[derive(Debug, Default)]
 pub struct Keys;
 
+/// Where utter may press keys now. Asked for each paste: the user can change it any time.
+fn reach() -> Reach {
+    Reach::of(objc2_core_graphics::CGPreflightPostEventAccess(), || {
+        objc2_app_kit::NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .and_then(|app| app.bundleIdentifier())
+            .is_some_and(|id| app_access::this_app(&id))
+    })
+}
+
 impl Poster for Keys {
     fn may_post(&self) -> bool {
-        if objc2_core_graphics::CGPreflightPostEventAccess() {
+        if reach() != Reach::No {
             return true;
         }
         // The first time typing is needed: macOS's prompt, once per run. This dictation
-        // goes to the clipboard; the next ones are typed once access is given.
-        if !ASKED.swap(true, Ordering::SeqCst) {
+        // goes to the clipboard; the next ones are typed once access is given. Not when
+        // the user chose some apps and this is not one of them.
+        if !app_access::some_app() && !ASKED.swap(true, Ordering::SeqCst) {
             request_access();
         }
         false
@@ -47,8 +59,15 @@ impl Poster for Keys {
         };
         down.set_flags(CGEventFlags::CGEventFlagCommand);
         up.set_flags(CGEventFlags::CGEventFlagCommand);
-        down.post(CGEventTapLocation::HID);
-        up.post(CGEventTapLocation::HID);
+        // Keys sent the usual way (HID) never reach an app allowed by "Choose Apps"; sent
+        // to the login session they do (device test, 2026-12-24).
+        let to = match reach() {
+            Reach::Everywhere => CGEventTapLocation::HID,
+            Reach::ThisApp => CGEventTapLocation::Session,
+            Reach::No => return false, // the user moved to another app just now
+        };
+        down.post(to);
+        up.post(to);
         true
     }
 }

@@ -509,7 +509,9 @@ fn no_accessibility_leaves_the_text_on_the_clipboard() {
     t.dictate();
     t.answer(1, "hello");
     assert_eq!(t.env.clip, "hello");
-    assert_eq!(t.flow.phase(), Phase::Idle);
+    // The user is told: pressing ⌘V is left to them. Nothing went wrong, so no fail sound.
+    assert_eq!(t.flow.phase(), Phase::Failed(Failure::Copied));
+    assert!(!t.env.calls.contains(&Call::Play(Sound::Fail)));
 }
 
 #[test]

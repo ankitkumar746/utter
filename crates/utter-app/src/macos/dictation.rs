@@ -349,7 +349,10 @@ pub(crate) fn granted() -> Permissions {
         },
         // macOS only says granted or not (not whether it has asked).
         input_monitoring: yes_no(objc2_core_graphics::CGPreflightListenEventAccess()),
-        post_events: yes_no(objc2_core_graphics::CGPreflightPostEventAccess()),
+        // In every app, or in the apps the user chose (macOS 27.3).
+        post_events: yes_no(
+            objc2_core_graphics::CGPreflightPostEventAccess() || super::app_access::some_app(),
+        ),
     }
 }
 

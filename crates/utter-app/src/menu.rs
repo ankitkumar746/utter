@@ -246,6 +246,7 @@ pub(crate) fn failure_text(f: Failure) -> &'static str {
             | DictationError::Failed(_),
         ) => "Dictation failed: see utter status",
         Failure::NotDelivered(_) => "Not pasted: use Copy last transcript",
+        Failure::Copied => "Copied: press ⌘V to paste",
         Failure::Interrupted => "Dictation discarded (screen locked)",
         Failure::ClipboardNotRestored => "Typed; your clipboard was too large to put back",
     }
@@ -817,6 +818,7 @@ mod tests {
                 "Not pasted: use Copy last transcript",
             ),
             (Failure::Interrupted, "Dictation discarded (screen locked)"),
+            (Failure::Copied, "Copied: press ⌘V to paste"),
             (
                 Failure::ClipboardNotRestored,
                 "Typed; your clipboard was too large to put back",
