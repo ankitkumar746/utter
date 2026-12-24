@@ -101,6 +101,7 @@ pub fn check(d: &Doctor<'_>, progress: &mut dyn Write) -> Vec<Finding> {
         let needs = Needs {
             dictation: c.dictation,
             typing: c.dictation_output != Output::Clipboard,
+            chosen_apps: utter_app::macos::app_access::available(),
         };
         // A folder others may change could hold someone else's file.
         let trusted = trusted_permissions(home, answering && safe.is_ok());
@@ -128,8 +129,10 @@ pub fn check(d: &Doctor<'_>, progress: &mut dyn Write) -> Vec<Finding> {
 pub struct Needs {
     /// `dictation` is on.
     pub dictation: bool,
-    /// The output types text (`type`, `type_and_copy`), so ⌘V needs Accessibility.
+    /// The output types text (`type`, `type_and_copy`), so ⌘V needs its permission.
     pub typing: bool,
+    /// macOS 27.3 and later: pasting is allowed app by app, and is optional.
+    pub chosen_apps: bool,
 }
 
 /// The three permissions dictation uses. `None`: no trusted `permissions.json` (utter not
@@ -153,7 +156,11 @@ fn permission_findings(
     };
     let fix = |pane: Pane, restart: bool| {
         let open = format!("open \"{}\"", pane.url());
-        if pane == Pane::Accessibility {
+        if pane == Pane::Accessibility && needs.chosen_apps {
+            format!(
+                "{open}, click +, pick utter under Recently Requested, click Choose Apps and add the apps you dictate into"
+            )
+        } else if pane == Pane::Accessibility {
             // utter is listed there only after macOS asked, at its first typed dictation.
             format!(
                 "dictate once so macOS asks (or {open} and add utter with +), switch utter on, then `utter restart`"
@@ -185,9 +192,13 @@ fn permission_findings(
             "typing",
             p.post_events,
             Pane::Accessibility,
-            needs.dictation && needs.typing,
-            true,
-            "Accessibility (to press ⌘V; it is full control of the user interface)",
+            needs.dictation && needs.typing && !needs.chosen_apps,
+            !needs.chosen_apps,
+            if needs.chosen_apps {
+                "pasting (utter presses ⌘V in the apps you choose; without it utter copies your words)"
+            } else {
+                "Accessibility (to press ⌘V; it is full control of the user interface)"
+            },
         ),
     ];
     for (check, grant, pane, needed, restart, what) in rows {
@@ -1748,6 +1759,7 @@ mod tests {
         const ON: Needs = Needs {
             dictation: true,
             typing: true,
+            chosen_apps: false,
         };
         fn run(p: Option<&Permissions>, needs: Needs) -> Vec<Finding> {
             let mut f = Findings(Vec::new());
@@ -1794,6 +1806,24 @@ mod tests {
         }
 
         #[test]
+        fn on_macos_27_3_pasting_is_optional_and_explained_with_its_new_name() {
+            use Grant::*;
+            let needs = Needs {
+                chosen_apps: true,
+                ..ON
+            };
+            let f = run(Some(&granted(Allowed, Allowed, Denied)), needs);
+            let x = f.iter().find(|x| x.check == "typing").expect("typing");
+            assert_eq!(x.level, Level::Note, "utter copies the text instead");
+            let fix = x.fix.as_deref().expect("fix");
+            assert!(
+                fix.contains("Choose Apps") && fix.contains("Recently Requested"),
+                "{fix}"
+            );
+            assert!(!format!("{x:?}").contains("Accessibility ("), "{x:?}");
+        }
+
+        #[test]
         fn a_microphone_not_asked_yet_is_a_note() {
             use Grant::*;
             let f = run(Some(&granted(NotAsked, Allowed, Allowed)), ON);
@@ -1808,8 +1838,8 @@ mod tests {
             let f = run(
                 Some(&granted(Allowed, Allowed, Denied)),
                 Needs {
-                    dictation: true,
                     typing: false,
+                    ..ON
                 },
             );
             assert_eq!(level(&f, "typing"), Level::Note);
@@ -1822,7 +1852,7 @@ mod tests {
                 Some(&granted(Denied, Denied, Denied)),
                 Needs {
                     dictation: false,
-                    typing: true,
+                    ..ON
                 },
             );
             assert!(f.iter().all(|x| x.level != Level::Problem), "{f:?}");

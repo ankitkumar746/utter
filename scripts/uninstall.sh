@@ -234,7 +234,8 @@ if [[ $RESET == 0 ]]; then
     echo
     echo "One thing is left: macOS did not reset utter's permissions. Do it by hand:"
     echo "  1. Open System Settings > Privacy & Security."
-    echo "  2. Open Microphone, then Input Monitoring, then Accessibility."
+    echo "  2. Open Microphone, then Input Monitoring, then System & App"
+    echo "     Protection Override (Accessibility before macOS 27.3)."
     echo "  3. If utter is in the list, select it and click the minus button (-) under the"
     echo "     list. If there is no such button, switch utter off."
 fi

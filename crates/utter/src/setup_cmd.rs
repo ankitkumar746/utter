@@ -200,7 +200,8 @@ pub enum Perm {
 /// utter.app, opened just to ask macOS or to look (a fresh process each time: macOS
 /// tells a running app about some grants only when it starts again).
 pub trait PermissionHelper {
-    /// Has utter.app ask macOS (its window); returns at once.
+    /// Has utter.app ask macOS (its window, or the Settings page where macOS shows no
+    /// window); returns at once.
     fn request(&mut self, p: Perm);
     /// The three grants as a fresh utter.app sees them; `None` if it could not tell.
     fn check(&mut self) -> Option<utter_app::permissions::Permissions>;
@@ -212,6 +213,9 @@ pub struct Permits<'a> {
     pub helper: Option<&'a mut dyn PermissionHelper>,
     /// The `dictation` setting.
     pub dictation: bool,
+    /// macOS 27.3 and later: pasting is allowed app by app ("Choose Apps"), and macOS
+    /// shows no window for it or for Input Monitoring, only their Settings pages.
+    pub chosen_apps: bool,
     /// `utter restart`, when utter was already running before setup (it sees new
     /// grants only after a restart); `None` otherwise.
     pub restart: Start<'a>,
@@ -221,7 +225,8 @@ pub struct Permits<'a> {
 
 /// What the permission step found.
 pub struct Steps {
-    /// All three allowed: dictation works once utter starts with them.
+    /// Dictation works once utter starts with these (on macOS 27.3 also without pasting:
+    /// utter then copies the text).
     pub ready: bool,
     /// The last fresh check.
     pub grants: Option<utter_app::permissions::Permissions>,
@@ -235,6 +240,27 @@ fn allowed(p: &utter_app::permissions::Permissions) -> [bool; 3] {
         p.input_monitoring == Allowed,
         p.post_events == Allowed,
     ]
+}
+
+/// What to do on the Settings page setup has just opened (macOS 27.3; the words on the
+/// page are macOS's own). Asking puts utter under "Recently Requested".
+fn settings_steps(which: Perm) -> &'static str {
+    match which {
+        Perm::Accessibility => {
+            "\
+    System Settings opens on \"System & App Protection Override\" (in Privacy & Security).
+      1. Click + and pick utter under Recently Requested.
+      2. Click Choose Apps. You do not need Override System Protections.
+      3. Add the apps you dictate into, and set each one to Always.
+    Then press Enter here. "
+        }
+        _ => {
+            "\
+    System Settings opens on \"Input Monitoring\" (in Privacy & Security).
+      Find utter in the list and switch utter on. macOS asks for your Mac password.
+    Then press Enter here. "
+        }
+    }
 }
 
 /// How often setup asks for one permission before it goes on without it.
@@ -304,6 +330,11 @@ pub fn permission_steps(
                 "to record while you dictate",
                 Pane::Microphone,
             ),
+            Perm::Accessibility if g.chosen_apps => (
+                "Paste for you",
+                "optional: utter presses ⌘V where your cursor is; without it utter copies your words and you press ⌘V",
+                Pane::Accessibility,
+            ),
             Perm::Accessibility => (
                 "Accessibility",
                 "to press ⌘V; it is full control of the user interface",
@@ -328,7 +359,11 @@ pub fn permission_steps(
         writeln!(ctx.out, "  - {name} ({what}).")?;
         let mut allowed = false;
         let mut tries = 0;
-        let mut question = format!("Ask macOS for {name} now?");
+        let mut question = if g.chosen_apps && which != Perm::Microphone {
+            format!("Open System Settings for {name} now?")
+        } else {
+            format!("Ask macOS for {name} now?")
+        };
         while tries < MAX_TRIES && ask(ctx, &question, false)? {
             tries += 1;
             helper.request(which);
@@ -337,6 +372,8 @@ pub fn permission_steps(
                     ctx.err,
                     "macOS shows a window: click Allow, then press Enter here. "
                 )?;
+            } else if g.chosen_apps {
+                write!(ctx.err, "{}", settings_steps(which))?;
             } else {
                 // macOS shows its window only the first time it is asked for utter.
                 write!(
@@ -365,6 +402,11 @@ pub fn permission_steps(
                 "    Tried {MAX_TRIES} times, and {name} is still off. To try again: `utter setup`."
             )?;
             left.push(format!("allow {name} for utter"));
+        } else if !allowed && g.chosen_apps && which == Perm::Accessibility {
+            writeln!(
+                ctx.out,
+                "    Skipped: utter copies your words, and you press ⌘V. To set it up later: `utter setup`."
+            )?;
         } else if !allowed {
             writeln!(
                 ctx.out,
@@ -374,7 +416,8 @@ pub fn permission_steps(
             left.push(format!("allow {name} for utter"));
         }
     }
-    let ready = allowed(&now) == [true; 3];
+    let [mic, keys, paste] = allowed(&now);
+    let ready = mic && keys && (paste || g.chosen_apps);
     Ok(Steps {
         ready,
         grants: Some(now),
@@ -767,6 +810,17 @@ mod tests {
             screen: bool,
             dictation: bool,
         ) -> Ran {
+            run_on(false, states, answers, screen, dictation)
+        }
+
+        /// `chosen_apps`: macOS 27.3 and later.
+        fn run_on(
+            chosen_apps: bool,
+            states: Vec<Option<Permissions>>,
+            answers: &str,
+            screen: bool,
+            dictation: bool,
+        ) -> Ran {
             let (_d, home) = home();
             let list = test_list();
             let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -792,6 +846,7 @@ mod tests {
                 let mut g = Permits {
                     helper: if screen { Some(&mut fake) } else { None },
                     dictation,
+                    chosen_apps,
                     restart: None,
                     running: None,
                 };
@@ -915,6 +970,51 @@ mod tests {
         }
 
         #[test]
+        fn on_macos_27_3_it_explains_the_settings_pages_since_no_window_comes() {
+            let states = vec![
+                Some(perms(Allowed, Denied, Denied)),
+                Some(perms(Allowed, Allowed, Denied)),
+                Some(perms(Allowed, Allowed, Allowed)),
+            ];
+            let r = run_on(true, states, "\n\n\n\n", true, true);
+            assert_eq!(r.asked, vec![Perm::InputMonitoring, Perm::Accessibility]);
+            assert!(!r.err.contains("If macOS shows a window"), "{}", r.err);
+            for text in [
+                "switch utter on",
+                "System & App Protection Override",
+                "Recently Requested",
+                "Click Choose Apps",
+                "do not need Override System Protections",
+                "Always",
+            ] {
+                assert!(r.err.contains(text), "{text}: {}", r.err);
+            }
+            assert!(
+                !format!("{}{}", r.out, r.err).contains("Accessibility"),
+                "{}{}",
+                r.out,
+                r.err
+            );
+            assert!(r.changed && r.left.is_empty(), "{:?}", r.left);
+        }
+
+        #[test]
+        fn on_macos_27_3_pasting_can_be_skipped_and_dictation_is_still_ready() {
+            let r = run_on(
+                true,
+                vec![Some(perms(Allowed, Allowed, Denied))],
+                "n\n",
+                true,
+                true,
+            );
+            assert!(r.asked.is_empty());
+            assert!(r.out.contains("(optional:"), "{}", r.out);
+            assert!(r.out.contains("you press ⌘V"), "{}", r.out);
+            assert!(r.changed, "it works, by copying");
+            assert!(r.left.is_empty(), "a choice, not a task: {:?}", r.left);
+        }
+
+        #[test]
         fn the_third_try_can_still_work() {
             let off = || Some(perms(Allowed, Denied, Allowed));
             let states = vec![off(), off(), off(), Some(perms(Allowed, Allowed, Allowed))];
@@ -1031,6 +1131,7 @@ mod tests {
                 let mut p = Permits {
                     helper: Some(&mut helper),
                     dictation: !OFF.with(|o| o.get()),
+                    chosen_apps: false,
                     restart: if was_running {
                         Some(&mut restart)
                     } else {

@@ -108,7 +108,7 @@ Dictation needs three macOS permissions, which `utter setup` asks for:
 |---|---|
 | Microphone | to record while you dictate |
 | Input Monitoring | to notice the trigger key (never which other keys you type) |
-| Accessibility | to press ⌘V once per dictation; without it the text is left on the clipboard |
+| Pasting (optional) | to press ⌘V once per dictation; without it your words are copied and you press ⌘V. macOS 27.3 calls it "System & App Protection Override", older versions "Accessibility" |
 
 **The trigger key does nothing?** Switch utter on under System Settings › Privacy &
 Security › Input Monitoring, then run `utter restart`. More in

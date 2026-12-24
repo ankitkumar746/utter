@@ -24,8 +24,10 @@ pub struct Dictation {
     pub keys: bool,
     /// Microphone not refused.
     pub microphone: bool,
-    /// Accessibility granted (for typing).
+    /// Pasting is allowed (macOS 27.3: in at least one app).
     pub post: bool,
+    /// macOS 27.3 and later: pasting is allowed app by app, with no restart.
+    pub chosen_apps: bool,
     /// The name of the mic last opened, for the menu's line about a mic problem.
     pub mic: Option<String>,
 }
@@ -40,6 +42,7 @@ impl Default for Dictation {
             keys: true,
             microphone: true,
             post: true,
+            chosen_apps: false,
             mic: None,
         }
     }
@@ -61,13 +64,13 @@ impl Pane {
     pub fn url(self) -> &'static str {
         match self {
             Pane::InputMonitoring => {
-                "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+                "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ListenEvent"
             }
             Pane::Microphone => {
-                "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+                "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Microphone"
             }
             Pane::Accessibility => {
-                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+                "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility"
             }
         }
     }
@@ -266,10 +269,12 @@ fn fix(d: &Dictation) -> Option<(&'static str, Pane)> {
     } else if !d.microphone {
         Some(("Allow the microphone…", Pane::Microphone))
     } else if !d.post {
-        Some((
-            "Allow typing (Accessibility), then restart utter…",
-            Pane::Accessibility,
-        ))
+        let text = if d.chosen_apps {
+            "Let utter paste for you…"
+        } else {
+            "Let utter paste for you, then restart utter…"
+        };
+        Some((text, Pane::Accessibility))
     } else {
         None
     }
@@ -876,9 +881,18 @@ mod tests {
                 ..Dictation::default()
             }),
             Some((
-                "Allow typing (Accessibility), then restart utter…",
+                "Let utter paste for you, then restart utter…",
                 Pane::Accessibility
             ))
+        );
+        assert_eq!(
+            with(Dictation {
+                post: false,
+                chosen_apps: true,
+                ..Dictation::default()
+            }),
+            Some(("Let utter paste for you…", Pane::Accessibility)),
+            "macOS 27.3: a running utter sees it"
         );
         assert_eq!(
             with(Dictation {

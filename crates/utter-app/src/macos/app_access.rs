@@ -40,10 +40,15 @@ fn target_option() -> Option<&'static NSString> {
     unsafe { symbol.cast::<*const NSString>().read().as_ref() }
 }
 
+/// Whether this macOS lets the user allow utter app by app (27.3 and later).
+pub fn available() -> bool {
+    target_option().is_some()
+}
+
 /// Whether utter may press keys in at least one app chosen by the user.
 pub fn some_app() -> bool {
     // SAFETY: no arguments; asks only, never prompts.
-    target_option().is_some() && unsafe { AXIsProcessTrusted() } != 0
+    available() && unsafe { AXIsProcessTrusted() } != 0
 }
 
 /// Whether utter may press keys in the app with this bundle ID.

@@ -63,8 +63,8 @@ again.
 2. offers the default model's download (you accept its licence there; a correct file
    already in `~/.utter/models` is used without downloading) and makes it the active model;
 3. gets dictation's three permissions, one at a time: you allow the microphone in macOS's
-   window, and switch utter on in System Settings for Input Monitoring and Accessibility;
-   setup checks each worked;
+   window, and switch utter on in System Settings for Input Monitoring and
+   [pasting](#pasting); setup checks each worked, and asks at most three times;
 4. starts utter as a login service. macOS shows a one-time "Background Activity" notice:
    that is the login service. A utter that was already running is offered one restart.
 
@@ -213,12 +213,29 @@ by macOS at first use, or switched on in System Settings):
 |---|---|---|
 | Input Monitoring | to notice the trigger key (utter asks macOS for modifier keys only; for other keys and clicks it reads just how many there were, never which) | no dictation; the menu offers to open Settings |
 | Microphone | to record while you dictate | no dictation |
-| Accessibility | to press ⌘V | the text is left on the clipboard for you to paste |
+| [Pasting](#pasting) (optional) | to press ⌘V | utter copies your words and says "Copied: press ⌘V to paste" |
 
-Accessibility lets an app press keys and click for you: it is full control of the user
-interface. utter uses it only to press ⌘V once per dictation.
+### Pasting
 
-After allowing Input Monitoring or Accessibility, run `utter restart`: macOS tells a
+To put your words where your cursor is, utter presses ⌘V once per dictation. macOS must
+allow that.
+
+**macOS 27.3 and later:** you choose the apps utter may paste into. macOS shows no window
+for this, so `utter setup` opens the page:
+
+1. System Settings > Privacy & Security > System & App Protection Override.
+2. Click +, and pick utter under Recently Requested.
+3. Click **Choose Apps**. You do not need Override System Protections.
+4. Add the apps you dictate into, and set each one to **Always**. With Ask First, the
+   first paste can be lost.
+
+In an app you did not choose, utter copies your words instead. It works at once, without a
+restart. If you allowed utter before updating to 27.3, nothing changes for you.
+
+**Older macOS:** switch utter on under Privacy & Security > Accessibility. That lets an app
+press keys and click for you in every app; utter only presses ⌘V.
+
+After allowing Input Monitoring (or, before macOS 27.3, Accessibility), run `utter restart`: macOS tells a
 running app about these two only when it starts again.
 
 **Settings:** `dictation` (on), `dictation_key` (`right_option`), `dictation_mode`
@@ -367,8 +384,8 @@ Dictation in particular:
 - **The trigger key does nothing** (utter's icon shows a warning): Input Monitoring is off, or was switched on after utter
   started. Switch utter on under System Settings > Privacy & Security > Input
   Monitoring, then `utter restart`.
-- **The text only lands on the clipboard:** the same for Accessibility (also under
-  Privacy & Security, not the Accessibility item in the sidebar), then `utter restart`.
+- **"Copied: press ⌘V to paste":** utter may not paste into that app. Allow it as in
+  [Pasting](#pasting).
 - **"Not dictating into a password field" everywhere:** another app has turned on
   secure keyboard input, for example Terminal's Secure Keyboard Entry (Terminal menu);
   turn it off there.
@@ -380,7 +397,7 @@ Dictation in particular:
   - *The mic changed while recording*: macOS switched the input (for example AirPods connected); dictate again.
   - *Heard but no speech detected*: the mic works, but no words were found; speak closer or louder.
 - `utter status` shows `dictation  on — Microphone ✓ · Input Monitoring ✓ ·
-  Accessibility ✓` when all three are allowed.
+  pasting ✓` when all three are allowed.
 
 **Notifications.** When utter has a problem (a broken settings file, a model that fails
 to load, a worker that keeps crashing), macOS shows a notification, at most once per
