@@ -224,10 +224,13 @@ allow that.
 for this, so `utter setup` opens the page:
 
 1. System Settings > Privacy & Security > System & App Protection Override.
-2. Click +, and pick utter under Recently Requested.
+2. Click +, and pick utter under Recently Requested. If it is not there, click Choose
+   App… and pick utter in Applications.
 3. Click **Choose Apps**. You do not need Override System Protections.
 4. Add the apps you dictate into, and set each one to **Always**. With Ask First, the
    first paste can be lost.
+
+Still not pasting? Quit System Settings, remove utter from the list, and add it again.
 
 In an app you did not choose, utter copies your words instead. It works at once, without a
 restart. If you allowed utter before updating to 27.3, nothing changes for you.

@@ -249,7 +249,8 @@ fn settings_steps(which: Perm) -> &'static str {
         Perm::Accessibility => {
             "\
     System Settings opens on \"System & App Protection Override\" (in Privacy & Security).
-      1. Click + and pick utter under Recently Requested.
+      1. Click + and pick utter under Recently Requested (not there? Choose App…, then
+         utter in Applications).
       2. Click Choose Apps. You do not need Override System Protections.
       3. Add the apps you dictate into, and set each one to Always.
     Then press Enter here. "
