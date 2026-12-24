@@ -274,6 +274,39 @@ fn fix(d: &Dictation) -> Option<(&'static str, Pane)> {
     }
 }
 
+/// One row of the menu, or a group of rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Row {
+    /// What utter is doing.
+    Status,
+    /// What dictation is doing.
+    Dictation,
+    /// A line between two parts.
+    Line,
+    /// "Copy last transcript".
+    Copy,
+    /// The settings submenus ([`setting_menus`]).
+    Settings,
+    /// "Quit utter".
+    Quit,
+}
+
+/// The menu from top to bottom (user, 2026-12-22: Copy is a part of its own).
+pub const ROWS: [Row; 8] = [
+    Row::Status,
+    Row::Dictation,
+    Row::Line,
+    Row::Copy,
+    Row::Line,
+    Row::Settings,
+    Row::Line,
+    Row::Quit,
+];
+
+/// The permission line's place, while one is missing: after the status and dictation
+/// lines.
+pub const FIX_POSITION: usize = 2;
+
 /// One choice in a settings submenu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice {
@@ -310,7 +343,7 @@ pub fn needs_paste_window(key: &str, value: &str, now: DictationLive) -> bool {
 }
 
 /// The settings submenus for `status`, in the menu's order.
-pub fn setting_menus(status: &AppStatus) -> [SettingMenu; 4] {
+pub fn setting_menus(status: &AppStatus) -> [SettingMenu; 5] {
     let word = |label: &str, value: &str, checked| Choice {
         label: label.to_owned(),
         value: format!("\"{value}\""),
@@ -320,6 +353,12 @@ pub fn setting_menus(status: &AppStatus) -> [SettingMenu; 4] {
     let key = |label, key: DictationKey| word(label, key.as_str(), status.dictation.key == key);
     let mode = |label, m: DictationMode| word(label, m.as_str(), status.dictation.mode == m);
     let live = |label, l: DictationLive| word(label, l.as_str(), status.dictation.live == l);
+    let sharing = |label: &str, on: bool| Choice {
+        label: label.to_owned(),
+        value: on.to_string(),
+        checked: status.dictation.capturable == on,
+        enabled: true,
+    };
     let fixed = unload_choices(0).len();
     // A tap on fn also opens the emoji picker (or whatever macOS's Globe key setting
     // says). Both together can still be set by command.
@@ -381,6 +420,14 @@ pub fn setting_menus(status: &AppStatus) -> [SettingMenu; 4] {
                     enabled: i < fixed,
                 })
                 .collect(),
+        },
+        SettingMenu {
+            title: "When screen sharing",
+            key: "indicator_in_screen_capture",
+            choices: vec![
+                sharing("Hide the capsule", false),
+                sharing("Show the capsule", true),
+            ],
         },
     ]
 }
@@ -600,6 +647,7 @@ mod tests {
                 ("dictation_mode", "\"tap\"", true),
                 ("dictation_live", "\"preview\"", true),
                 ("idle_unload_minutes", "7", false),
+                ("indicator_in_screen_capture", "false", true),
             ]
         );
         for m in &menus {
@@ -609,6 +657,54 @@ mod tests {
             }
         }
         assert_eq!(menus[0].choices.len(), DictationKey::ALL.len());
+    }
+
+    #[test]
+    fn the_capsule_in_screen_sharing_can_be_chosen_in_the_menu() {
+        let shown = |capturable| {
+            let mut s = ready();
+            s.dictation.capturable = capturable;
+            let menu = setting_menus(&s)
+                .into_iter()
+                .find(|m| m.title == "When screen sharing")
+                .expect("menu");
+            assert_eq!(menu.key, "indicator_in_screen_capture");
+            menu.choices
+                .into_iter()
+                .map(|c| (c.label, c.value, c.checked))
+                .collect::<Vec<_>>()
+        };
+        let row = |label: &str, value: &str, on| (label.to_owned(), value.to_owned(), on);
+        assert_eq!(
+            shown(false),
+            [
+                row("Hide the capsule", "false", true),
+                row("Show the capsule", "true", false)
+            ]
+        );
+        assert_eq!(
+            shown(true),
+            [
+                row("Hide the capsule", "false", false),
+                row("Show the capsule", "true", true)
+            ]
+        );
+    }
+
+    #[test]
+    fn the_menu_has_four_parts_and_copy_is_one_of_them() {
+        let parts: Vec<&[Row]> = ROWS.split(|r| *r == Row::Line).collect();
+        assert_eq!(
+            parts,
+            [
+                &[Row::Status, Row::Dictation][..],
+                &[Row::Copy],
+                &[Row::Settings],
+                &[Row::Quit],
+            ]
+        );
+        // The permission line goes right after these two.
+        assert_eq!(ROWS[..FIX_POSITION], [Row::Status, Row::Dictation]);
     }
 
     #[test]

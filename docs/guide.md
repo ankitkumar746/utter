@@ -101,13 +101,16 @@ While utter runs, its icon sits in the menu bar. Click it for:
   the last dictation failed (until the next one);
 - when a permission dictation needs is missing, a line that opens the right page of
   System Settings;
+- **Copy last transcript**: copies your last dictation (greyed out until there is one);
 - **Trigger key** and **Hold or tap**: which key starts a dictation, and how; the same as
   `dictation_key` and `dictation_mode`;
 - **Live words**: see your words while you speak ([below](#live-words)); the same as
   `dictation_live`;
 - **Unload after**: how long the model stays in memory after you last used it
   (5, 10, 15, 30 minutes, 1 hour, or Never); the same as `idle_unload_minutes`;
-- **Copy last transcript**: copies your last dictation (greyed out until there is one);
+- **When screen sharing**: hide or show the capsule in screenshots, recordings and screen
+  sharing; the same as `indicator_in_screen_capture`. You still see it yourself either
+  way. Some apps capture it even when hidden;
 - **Quit utter**: stops utter, the same as `utter stop`. It starts again at your next
   login (if login start is on), with `utter start`, or by opening utter.app.
 

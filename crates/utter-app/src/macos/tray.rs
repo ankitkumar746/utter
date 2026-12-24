@@ -14,7 +14,8 @@ use utter_daemon::app_status::{AppStatus, DaemonPhase};
 use utter_daemon::daemon::ControlHandle;
 
 use crate::menu::{
-    Change, Icon, MenuView, Pane, SettingMenu, changes, needs_paste_window, setting_menus, view,
+    Change, FIX_POSITION, Icon, MenuView, Pane, ROWS, Row, SettingMenu, changes,
+    needs_paste_window, setting_menus, view,
 };
 
 /// AppKit's `NSPasteboardTypeString`. Reading the AppKit constant is an unsafe extern
@@ -75,9 +76,6 @@ impl SettingUi {
     }
 }
 
-/// The fix line's place: after the status and dictation lines.
-const FIX_POSITION: usize = 2;
-
 /// Opens a System Settings privacy pane.
 fn open_pane(pane: Pane) {
     let _ = std::process::Command::new("/usr/bin/open")
@@ -120,15 +118,19 @@ pub fn build(
     let quit = MenuItem::new("Quit utter", shown.quit_enabled, None);
     let settings: Vec<SettingUi> = setting_menus(first).map(SettingUi::new).into();
     let menu = Menu::new();
-    let (first_line, second_line) = (
-        PredefinedMenuItem::separator(),
-        PredefinedMenuItem::separator(),
-    );
-    let mut items: Vec<&dyn IsMenuItem> = vec![&status, &dictation, &first_line];
-    items.extend(settings.iter().map(|s| &s.submenu as &dyn IsMenuItem));
-    items.extend([&copy as &dyn IsMenuItem, &second_line, &quit]);
-    menu.append_items(&items)
-        .map_err(|e| format!("menu: {e}"))?;
+    for row in ROWS {
+        let line = PredefinedMenuItem::separator();
+        let items: Vec<&dyn IsMenuItem> = match row {
+            Row::Status => vec![&status],
+            Row::Dictation => vec![&dictation],
+            Row::Line => vec![&line],
+            Row::Copy => vec![&copy],
+            Row::Settings => settings.iter().map(|s| &s.submenu as _).collect(),
+            Row::Quit => vec![&quit],
+        };
+        menu.append_items(&items)
+            .map_err(|e| format!("menu: {e}"))?;
+    }
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu.clone()))
         .with_tooltip("utter")
