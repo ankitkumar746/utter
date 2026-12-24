@@ -46,6 +46,17 @@ enum Cmd {
         #[arg(long)]
         nonce: String,
     },
+    /// The small window that offers to let utter paste in one more app (started by the
+    /// daemon, not by people).
+    #[command(hide = true)]
+    PasteOffer {
+        /// The app's name.
+        #[arg(long)]
+        app: String,
+        /// The second and last time for this app.
+        #[arg(long)]
+        last: bool,
+    },
     /// Runs the daemon in the foreground (the login service starts it this way).
     #[command(hide = true)]
     Daemon {
@@ -299,6 +310,7 @@ fn main() -> ExitCode {
         }
         Some(Cmd::Worker { .. }) => run_worker(),
         Some(Cmd::PermissionsHelper { ask, nonce }) => permissions_helper(&ask, &nonce),
+        Some(Cmd::PasteOffer { app, last }) => paste_offer(&app, last),
         Some(Cmd::Daemon { launchd, headless }) => run_daemon(launchd, headless),
         Some(Cmd::Models { cmd }) => run_models(cmd),
         Some(Cmd::Log { tail, follow, json }) => {
@@ -760,6 +772,16 @@ fn permissions_helper(ask: &str, nonce: &str) -> ExitCode {
     match run(ask, &home.state_dir(), nonce) {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::from(1),
+    }
+}
+
+/// `utter paste-offer`: the answer is the exit code (see utter_app::other_app).
+fn paste_offer(app: &str, last: bool) -> ExitCode {
+    use utter_app::other_app::{Offer, short_name};
+    let offer = if last { Offer::Last } else { Offer::First };
+    match utter_app::macos::ask::show_offer(&offer.words(&short_name(app))) {
+        Some(answer) => ExitCode::from(answer.code()),
+        None => ExitCode::FAILURE,
     }
 }
 

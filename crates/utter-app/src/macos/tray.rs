@@ -14,8 +14,8 @@ use utter_daemon::app_status::{AppStatus, DaemonPhase};
 use utter_daemon::daemon::ControlHandle;
 
 use crate::menu::{
-    Change, FIX_POSITION, Icon, MenuView, Pane, ROWS, Row, SettingMenu, changes,
-    needs_paste_window, setting_menus, view,
+    Change, FIX_POSITION, HideLine, Icon, MenuView, Pane, ROWS, Row, SettingMenu, changes,
+    hide_line, needs_paste_window, setting_menus, view,
 };
 
 /// AppKit's `NSPasteboardTypeString`. Reading the AppKit constant is an unsafe extern
@@ -34,6 +34,9 @@ struct Ui {
     quit: MenuItem,
     /// The submenus that set a setting.
     settings: Vec<SettingUi>,
+    /// "Hide capsule in screen sharing", and what it last showed.
+    hide: CheckMenuItem,
+    hide_shown: HideLine,
     /// The last daemon status, so a dictation change can redraw.
     last: AppStatus,
     shown: MenuView,
@@ -77,7 +80,7 @@ impl SettingUi {
 }
 
 /// Opens a System Settings privacy pane.
-fn open_pane(pane: Pane) {
+pub(super) fn open_pane(pane: Pane) {
     let _ = std::process::Command::new("/usr/bin/open")
         .arg(pane.url())
         .spawn();
@@ -117,6 +120,8 @@ pub fn build(
     let copy = MenuItem::new("Copy last transcript", shown.copy_enabled, None);
     let quit = MenuItem::new("Quit utter", shown.quit_enabled, None);
     let settings: Vec<SettingUi> = setting_menus(first).map(SettingUi::new).into();
+    let hide_shown = hide_line(first);
+    let hide = CheckMenuItem::new(hide_shown.label, true, hide_shown.checked, None);
     let menu = Menu::new();
     for row in ROWS {
         let line = PredefinedMenuItem::separator();
@@ -125,7 +130,11 @@ pub fn build(
             Row::Dictation => vec![&dictation],
             Row::Line => vec![&line],
             Row::Copy => vec![&copy],
-            Row::Settings => settings.iter().map(|s| &s.submenu as _).collect(),
+            Row::Settings => settings
+                .iter()
+                .map(|s| &s.submenu as &dyn IsMenuItem)
+                .chain([&hide as _])
+                .collect(),
             Row::Quit => vec![&quit],
         };
         menu.append_items(&items)
@@ -204,6 +213,8 @@ pub fn build(
             copy,
             quit,
             settings,
+            hide,
+            hide_shown,
             last: first.clone(),
             shown: MenuView {
                 fix: None,
@@ -225,6 +236,11 @@ pub fn update(next: &AppStatus) {
                     menu.fill();
                 }
             }
+            let hide = hide_line(&ui.last);
+            if ui.hide_shown != hide {
+                ui.hide_shown = hide;
+                ui.hide.set_checked(hide.checked);
+            }
         }
     });
     refresh();
@@ -243,7 +259,7 @@ pub fn refresh() {
                 Change::Dictation(text) => ui.dictation.set_text(text),
                 Change::Fix(line) => {
                     let _ = ui.menu.remove(&ui.fix);
-                    ui.fix_pane = line.map(|(_, pane)| pane);
+                    ui.fix_pane = line.as_ref().map(|(_, pane)| *pane);
                     if let Some((text, _)) = line {
                         ui.fix.set_text(text);
                         let _ = ui.menu.insert(&ui.fix, FIX_POSITION);
@@ -260,10 +276,17 @@ pub fn refresh() {
     });
 }
 
-/// Ticks `value` in the submenu for setting `key`; `None`: the value in use.
+/// Ticks `value` for setting `key`; `None`: the value in use.
 fn tick(key: &str, value: Option<&str>) {
     UI.with(|ui| {
         let ui = ui.borrow();
+        if key == HideLine::KEY {
+            if let Some(ui) = ui.as_ref() {
+                let on = value.map_or(ui.hide_shown.checked, |v| v == HideLine::value(true));
+                ui.hide.set_checked(on);
+            }
+            return;
+        }
         let Some(menu) = ui
             .as_ref()
             .and_then(|ui| ui.settings.iter().find(|m| m.shown.key == key))
@@ -277,10 +300,17 @@ fn tick(key: &str, value: Option<&str>) {
     });
 }
 
-/// The setting and the value of the submenu choice `e` clicked, if it was one.
+/// The setting and the value `e` clicked, if it was one.
 fn setting_clicked(e: &MenuEvent) -> Option<(&'static str, String)> {
     UI.with(|ui| {
-        ui.borrow().as_ref()?.settings.iter().find_map(|m| {
+        let ui = ui.borrow();
+        let ui = ui.as_ref()?;
+        if ui.hide.id() == &e.id {
+            // macOS has already changed its tick.
+            let value = HideLine::value(ui.hide.is_checked());
+            return Some((HideLine::KEY, value.to_owned()));
+        }
+        ui.settings.iter().find_map(|m| {
             let i = m.items.iter().position(|item| item.id() == &e.id)?;
             Some((m.shown.key, m.shown.choices.get(i)?.value.clone()))
         })

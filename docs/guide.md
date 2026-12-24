@@ -99,8 +99,8 @@ While utter runs, its icon sits in the menu bar. Click it for:
   the worker sandbox is turned off;
 - a dictation line: `Hold right ⌥ to dictate` (or your key and mode), `Listening…`, `Transcribing…`, or why
   the last dictation failed (until the next one);
-- when a permission dictation needs is missing, a line that opens the right page of
-  System Settings;
+- when a permission dictation needs is missing, or your last dictation went to an app
+  utter may not paste into, a line that opens the right page of System Settings;
 - **Copy last transcript**: copies your last dictation (greyed out until there is one);
 - **Trigger key** and **Hold or tap**: which key starts a dictation, and how; the same as
   `dictation_key` and `dictation_mode`;
@@ -108,9 +108,9 @@ While utter runs, its icon sits in the menu bar. Click it for:
   `dictation_live`;
 - **Unload after**: how long the model stays in memory after you last used it
   (5, 10, 15, 30 minutes, 1 hour, or Never); the same as `idle_unload_minutes`;
-- **When screen sharing**: hide or show the capsule in screenshots, recordings and screen
-  sharing; the same as `indicator_in_screen_capture`. You still see it yourself either
-  way. Some apps capture it even when hidden;
+- **Hide capsule in screen sharing** (ticked by default): keeps the capsule out of
+  screenshots, recordings and screen sharing; unticked is the same as
+  `indicator_in_screen_capture = true`. You still see it yourself either way. Some apps capture it even when hidden;
 - **Quit utter**: stops utter, the same as `utter stop`. It starts again at your next
   login (if login start is on), with `utter start`, or by opening utter.app.
 
@@ -232,8 +232,15 @@ for this, so `utter setup` opens the page:
 
 Still not pasting? Quit System Settings, remove utter from the list, and add it again.
 
-In an app you did not choose, utter copies your words instead. It works at once, without a
-restart. One case it cannot see: with a floating window such as Spotlight open over an app
+In an app you did not choose, utter copies your words instead, and a small window asks
+whether to let utter paste there too. It never takes the keyboard, so you can press ⌘V at
+once. After **Not Now** it asks once more, on your third dictation there after that, and
+then never again; tick **Don't ask again** to stop it right away. *Let utter paste in …* in
+the menu opens the same Settings page. If you chose no app at all, there is only the menu
+line. To know when to ask, utter keeps a list in `~/.utter/state/paste-offers.json`: the
+app's ID, a count and your answer, never any text.
+
+A change in System Settings works at once, without a restart. One case it cannot see: with a floating window such as Spotlight open over an app
 you chose, macOS can drop the paste without telling utter. *Copy last transcript* in the
 menu gets your words back. If you allowed utter before updating to 27.3, nothing changes for you.
 
@@ -389,8 +396,8 @@ Dictation in particular:
 - **The trigger key does nothing** (utter's icon shows a warning): Input Monitoring is off, or was switched on after utter
   started. Switch utter on under System Settings > Privacy & Security > Input
   Monitoring, then `utter restart`.
-- **"Copied: press ⌘V to paste":** utter may not paste into that app. Allow it as in
-  [Pasting](#pasting).
+- **"Copied: press ⌘V to paste":** utter may not paste into that app. Click *Let utter
+  paste in …* in utter's menu, then follow [Pasting](#pasting).
 - **"Not dictating into a password field" everywhere:** another app has turned on
   secure keyboard input, for example Terminal's Secure Keyboard Entry (Terminal menu);
   turn it off there.

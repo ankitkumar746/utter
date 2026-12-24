@@ -2,12 +2,14 @@
 //! do not mix in), and the permission it needs. The V key is the one that types "v" with
 //! ⌘ in the current layout, else the QWERTY V position.
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 
 use super::app_access;
+use crate::other_app::App;
 use crate::output::{Poster, Press, Reach};
 
 /// The V key's QWERTY position (kVK_ANSI_V), when the layout cannot tell.
@@ -16,23 +18,55 @@ const KEY_V: u16 = 9;
 /// Whether utter asked macOS for permission to press keys in this run.
 static ASKED: AtomicBool = AtomicBool::new(false);
 
+/// What became of a paste, for the menu and the offer to add the app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Went {
+    /// ⌘V was sent.
+    Sent,
+    /// utter may not press keys in this app (`None`: no app utter could offer to add).
+    NotIn(Option<App>),
+}
+
 /// Posts keys.
 #[derive(Debug, Default)]
-pub struct Keys;
+pub struct Keys {
+    went: RefCell<Option<Went>>,
+}
 
-/// Where utter may press keys now. Asked for each paste: the user can change it any time.
-fn reach() -> Reach {
-    Reach::of(objc2_core_graphics::CGPreflightPostEventAccess(), || {
-        objc2_app_kit::NSWorkspace::sharedWorkspace()
-            .frontmostApplication()
-            .and_then(|app| app.bundleIdentifier())
-            .is_some_and(|id| app_access::this_app(&id))
-    })
+impl Keys {
+    /// What became of the last paste, once.
+    pub fn take_went(&self) -> Option<Went> {
+        self.went.take()
+    }
+
+    /// Where utter may press keys now. Asked for each paste: the user can change it any
+    /// time. Notes the app in front when the answer is no.
+    fn reach(&self) -> Reach {
+        let mut front = None;
+        let reach = Reach::of(objc2_core_graphics::CGPreflightPostEventAccess(), || {
+            front = objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication();
+            front
+                .as_ref()
+                .and_then(|app| app.bundleIdentifier())
+                .is_some_and(|id| app_access::this_app(&id))
+        });
+        if reach == Reach::No {
+            let app = front.and_then(|app| {
+                let name = app.localizedName().map(|n| n.to_string());
+                App::new(
+                    &app.bundleIdentifier()?.to_string(),
+                    &name.unwrap_or_default(),
+                )
+            });
+            self.went.replace(Some(Went::NotIn(app)));
+        }
+        reach
+    }
 }
 
 impl Poster for Keys {
     fn may_post(&self) -> bool {
-        if reach() != Reach::No {
+        if self.reach() != Reach::No {
             return true;
         }
         // The first time typing is needed: macOS's prompt, once per run. This dictation
@@ -65,13 +99,14 @@ impl Poster for Keys {
         }
         // Keys sent the usual way (HID) never reach an app allowed by "Choose Apps"; sent
         // to the login session they do (device test, 2026-12-24).
-        let to = match reach() {
+        let to = match self.reach() {
             Reach::Everywhere => CGEventTapLocation::HID,
             Reach::ThisApp => CGEventTapLocation::Session,
             Reach::No => return Press::NotAllowed, // the user moved to another app just now
         };
         down.post(to);
         up.post(to);
+        self.went.replace(Some(Went::Sent));
         Press::Sent
     }
 }
