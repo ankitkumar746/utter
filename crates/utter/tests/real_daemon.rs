@@ -68,20 +68,36 @@ fn health(sock: &Path) -> serde_json::Value {
     http(sock, b"GET /v1/health HTTP/1.1\r\nHost: utter\r\n\r\n").1
 }
 
+/// `say` into a file. It normally takes about a second, but once in a while macOS never
+/// answers it: then it is ended and tried again.
+fn say(aiff: &Path, text: &str) {
+    for _ in 0..3 {
+        let mut say = Command::new("/usr/bin/say")
+            .arg("-o")
+            .arg(aiff)
+            .arg(text)
+            .spawn()
+            .expect("say");
+        let end = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < end {
+            if let Some(status) = say.try_wait().expect("say") {
+                assert!(status.success());
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        say.kill().expect("end say");
+        say.wait().expect("end say");
+    }
+    panic!("`say` did not answer three times");
+}
+
 /// `say` -> 16 kHz mono 16-bit WAV bytes.
 fn speak(text: &str) -> Vec<u8> {
     let dir = tempfile::tempdir().expect("tempdir");
     let aiff = dir.path().join("s.aiff");
     let wav = dir.path().join("s.wav");
-    assert!(
-        Command::new("/usr/bin/say")
-            .arg("-o")
-            .arg(&aiff)
-            .arg(text)
-            .status()
-            .expect("say")
-            .success()
-    );
+    say(&aiff, text);
     assert!(
         Command::new("/usr/bin/afconvert")
             .args(["-f", "WAVE", "-d", "LEI16@16000", "-c", "1"])
