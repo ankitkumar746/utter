@@ -46,6 +46,72 @@ ask() {
 [[ $EUID -ne 0 ]] || stop "Run this as yourself, not with sudo."
 [[ -t 0 || -n "$T" ]] || stop "Run this in a terminal: it asks a few questions."
 
+# How version A stands to version B: same, older, newer, or unknown.
+compare() {
+    local a b i number='^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$'
+    if [[ "$1" == "$2" ]]; then echo same; return; fi
+    if ! [[ "$1" =~ $number && "$2" =~ $number ]]; then echo unknown; return; fi
+    IFS=. read -r -a a <<<"$1"
+    IFS=. read -r -a b <<<"$2"
+    for i in 0 1 2; do
+        if ((10#${a[i]} < 10#${b[i]})); then echo older; return; fi
+        if ((10#${a[i]} > 10#${b[i]})); then echo newer; return; fi
+    done
+    echo same
+}
+
+# ---- Is utter already here? ----
+
+HERE=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+FOUND=$(/bin/bash scripts/bundle.sh --installed)
+if [[ -n "$FOUND" ]]; then
+    # The newest one counts, if there are two.
+    HAVE="" WHERE="" COPIES=0
+    while IFS=$'\t' read -r version app; do
+        COPIES=$((COPIES + 1))
+        if [[ -z "$HAVE" || "$(compare "$version" "$HAVE")" == newer ]]; then
+            HAVE=$version WHERE=$app
+        fi
+    done <<<"$FOUND"
+    first="Reinstall $HERE"
+    case "$(compare "$HAVE" "$HERE")" in
+        same)
+            echo "utter $HAVE is already installed: $WHERE"
+            echo "This folder has the same version." ;;
+        older)
+            echo "utter $HAVE is installed: $WHERE"
+            echo "This folder has a newer version: $HERE."
+            first="Update to $HERE" ;;
+        newer)
+            echo "utter $HAVE is installed: $WHERE"
+            echo "It is newer than the $HERE in this folder. To get the newest version here, run: git pull"
+            first="Reinstall: go back to the older $HERE (it may not understand newer settings)" ;;
+        unknown)
+            echo "utter $HAVE is installed: $WHERE"
+            echo "This folder has $HERE." ;;
+    esac
+    if [[ $COPIES -gt 1 ]]; then
+        echo "There are two copies of utter on this Mac. Installing leaves only one."
+    fi
+    printf '\n  1) %s\n  2) Uninstall utter\n  3) Quit\n\n' "$first"
+    while true; do
+        a=""
+        printf 'What do you want to do? [1, 2 or 3; Return quits] '
+        read -r a || { echo; a=3; }
+        case "$a" in
+            1) break ;;
+            2) echo; exec /bin/bash scripts/uninstall.sh ;;
+            "" | 3 | q | Q) echo "Nothing was changed."; exit 0 ;;
+            *) echo "Please type 1, 2 or 3." ;;
+        esac
+    done
+    cat <<'TEXT'
+
+This builds utter from the source in this folder, which can take several minutes. Your
+settings, models and recent dictations stay. macOS may ask for the password of utter's
+signing keychain. If this fails, the utter you have stays.
+TEXT
+else
 cat <<'TEXT'
 This installs utter: hold a key, speak, let go, and your words are typed where your
 cursor is.
@@ -72,6 +138,7 @@ TEXT
 if ! ask "Continue?"; then
     echo "Nothing was changed."
     exit 0
+fi
 fi
 
 # From here on, say how to go on when something stops it.

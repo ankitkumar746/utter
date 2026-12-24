@@ -37,6 +37,18 @@ cd utter
 If something stops it, solve what it says and run `./install.sh` again. What is already done
 is skipped.
 
+**When utter is already installed,** the installer says which version you have, and asks what
+to do before it changes anything:
+
+| Installed version | Choices |
+|---|---|
+| the same as in this folder | reinstall, uninstall or quit |
+| older | update, uninstall or quit |
+| newer | reinstall (this goes back to the older version), uninstall or quit |
+
+If it finds a copy in each Applications folder, installing leaves only one. If it cannot remove
+the other, it says so.
+
 **Why there is a password.** macOS remembers the permissions you give an app by the app's
 signature. So utter is signed on your Mac, with an identity made only for it. The identity
 never leaves your Mac. It is kept in its own keychain
@@ -72,8 +84,8 @@ Over SSH, setup asks nothing and tells you to run `utter setup` at the Mac.
 `utter setup --yes` answers every step except the licence: setup asks for that at a
 terminal, and without one tells you to run `utter models download <model>`.
 
-**Updating:** in the folder you cloned, run `git pull && ./install.sh`. It asks for the
-signing password, and restarts utter if it is running. If the update fails, the utter you
+**Updating:** in the folder you cloned, run `git pull && ./install.sh`, and choose
+**Update**. It asks for the signing password, and restarts utter if it is running. If the update fails, the utter you
 had stays.
 
 **Removing:** run `utter uninstall`. It lists what goes and asks once. Then it removes the

@@ -78,6 +78,13 @@ ours() {
 }
 there() { [[ -e "$1" || -L "$1" ]]; }
 
+# The version in APP's Info.plist, as one harmless word.
+version_of() {
+    local v
+    v=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$1/Contents/Info.plist" 2>/dev/null) || v=""
+    if [[ "$v" =~ ^[0-9A-Za-z.+-]+$ ]]; then echo "$v"; else echo "(unknown version)"; fi
+}
+
 # Sets APPS, and WHY when it is not /Applications.
 choose_folder() {
     APPS=$SYSTEM_APPS WHY=""
@@ -263,6 +270,11 @@ OTHER="$OTHER_APPS/utter.app"
 case "${1:-}" in
     "") ;;
     --where) echo "$APP"; exit 0 ;;
+    --installed) # a line for each installed utter.app: version, tab, path
+        for app in "$APP" "$OTHER"; do
+            if ours "$app"; then printf '%s\t%s\n' "$(version_of "$app")" "$app"; fi
+        done
+        exit 0 ;;
     --path-help) path_help; exit 0 ;;
     --command) command_name; exit 0 ;;
     *) die "unknown option $1" ;;

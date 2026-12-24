@@ -120,7 +120,10 @@ impl Mac {
         std::fs::write(&exe, format!("{text}# {mark}\n")).expect("exe");
         self.write(
             &format!("{app}/Contents/Info.plist"),
-            "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>local.utter</string></dict></plist>",
+            &format!(
+                "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>local.utter</string>\
+                 <key>CFBundleShortVersionString</key><string>{mark}</string></dict></plist>"
+            ),
         );
         self.at(&app)
     }
@@ -607,7 +610,7 @@ fn cdpath_does_not_send_the_scripts_to_another_folder() {
     std::fs::create_dir_all(mac.at("decoy/scripts")).expect("decoy");
     mac.cdpath = Some(mac.at("decoy"));
     mac.bundle().ok();
-    mac.script("scripts/../install.sh", &[], "y\n").ok();
+    mac.script("scripts/../install.sh", &[], "1\n").ok();
     for script in [
         "install.sh",
         "scripts/bundle.sh",
@@ -923,7 +926,7 @@ fn install_sh_gets_cmake_and_rust_after_asking() {
     assert!(text[..setup].contains(&later), "{text}");
 
     // Again: everything is there, so nothing is asked or installed twice.
-    let text = mac.script("install.sh", &[], "y\n").ok();
+    let text = mac.script("install.sh", &[], "1\n").ok();
     assert_eq!(
         mac.calls().matches("brew install").count(),
         2,
@@ -957,11 +960,89 @@ fn install_sh_offers_setup_again_when_it_was_already_done() {
     let mac = Mac::new();
     let app = mac.app("Applications", "0.9.0");
     mac.set_up(&app);
-    let text = mac.script("install.sh", &[], "y\nn\n").ok();
+    let text = mac.script("install.sh", &[], "1\nn\n").ok();
     assert_eq!(mac.version(&app).as_deref(), Some("1.0.0"), "{text}");
     assert!(!text.contains("SETUP RUNS HERE"), "{text}");
-    let text = mac.script("install.sh", &[], "y\ny\n").ok();
+    let text = mac.script("install.sh", &[], "1\ny\n").ok();
     assert!(text.contains("SETUP RUNS HERE"), "{text}");
+}
+
+/// The version in the source folder the tests run in.
+const HERE: &str = env!("CARGO_PKG_VERSION");
+
+#[test]
+fn install_sh_says_which_utter_is_installed_and_what_can_be_done() {
+    let same = format!("utter {HERE} is already installed");
+    let ahead = format!("newer than the {HERE} in this folder");
+    for (installed, says, first) in [
+        (HERE, &*same, "1) Reinstall"),
+        ("0.9.10", "utter 0.9.10 is installed", "1) Update"),
+        ("99.0.0", &*ahead, "1) Reinstall"),
+        ("beta", "utter beta is installed", "1) Reinstall"),
+    ] {
+        for folder in ["Applications", "home/Applications"] {
+            let mac = Mac::new();
+            let app = mac.app(folder, installed);
+            let before = mac.everything();
+            // Return, 3 and the end of input all quit; anything else asks again.
+            for answers in ["\n", "3\n", "", "x\n3\n"] {
+                let text = mac.script("install.sh", &[], answers).ok();
+                assert!(text.contains(says), "{installed}: {text}");
+                assert!(text.contains(&app.display().to_string()), "{text}");
+                assert!(text.contains(first), "{installed}: {text}");
+                assert!(text.contains("2) Uninstall") && text.contains("3) Quit"));
+                assert!(text.contains("Nothing was changed"), "{text}");
+            }
+            assert_eq!(mac.everything(), before);
+        }
+    }
+}
+
+#[test]
+fn install_sh_replaces_the_installed_utter_and_leaves_one() {
+    for installed in ["0.9.10", HERE, "99.0.0"] {
+        let mac = Mac::new();
+        let app = mac.app("Applications", installed);
+        let old = mac.app("home/Applications", "0.1.0");
+        let text = mac.script("install.sh", &[], "1\n").ok();
+        assert!(text.contains("two copies"), "{text}");
+        assert_eq!(mac.version(&app).as_deref(), Some("1.0.0"), "{text}");
+        assert!(!there(&old), "{text}");
+        // Chosen already: it does not ask "Continue?" as well.
+        assert!(!text.contains("Continue?"), "{text}");
+    }
+}
+
+#[test]
+fn install_sh_warns_before_going_back_to_an_older_version() {
+    let mac = Mac::new();
+    mac.app("Applications", "99.0.0");
+    let text = mac.script("install.sh", &[], "3\n").ok();
+    assert!(text.contains("go back to the older"), "{text}");
+    assert!(text.contains("git pull"), "{text}");
+}
+
+#[test]
+fn install_sh_can_uninstall_instead() {
+    let mac = Mac::new();
+    let app = mac.app("Applications", HERE);
+    let text = mac.script("install.sh", &[], "2\nn\n").ok();
+    assert!(there(&app), "uninstalling asks first: {text}");
+    let text = mac.script("install.sh", &[], "2\ny\nn\n").ok();
+    assert!(!there(&app), "{text}");
+    assert!(!mac.calls().contains("cargo build"), "{}", mac.calls());
+}
+
+#[test]
+fn install_sh_ignores_another_app_called_utter() {
+    let mac = Mac::new();
+    mac.write(
+        "Applications/utter.app/Contents/Info.plist",
+        "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.example.other</string></dict></plist>",
+    );
+    let text = mac.script("install.sh", &[], "n\n").ok();
+    assert!(!text.contains("is installed"), "{text}");
+    assert!(text.contains("Continue?"), "{text}");
 }
 
 // ---- scripts/uninstall.sh and `utter uninstall` ----
