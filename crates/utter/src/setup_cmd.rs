@@ -237,6 +237,9 @@ fn allowed(p: &utter_app::permissions::Permissions) -> [bool; 3] {
     ]
 }
 
+/// How often setup asks for one permission before it goes on without it.
+const MAX_TRIES: u32 = 3;
+
 /// Gets dictation's three permissions before utter starts, so the utter that starts
 /// has them all (user, 2026-12-12: one-time setup, no restart afterwards). What is not
 /// allowed goes to `left`.
@@ -324,8 +327,10 @@ pub fn permission_steps(
         }
         writeln!(ctx.out, "  - {name} ({what}).")?;
         let mut allowed = false;
+        let mut tries = 0;
         let mut question = format!("Ask macOS for {name} now?");
-        while ask(ctx, &question, false)? {
+        while tries < MAX_TRIES && ask(ctx, &question, false)? {
+            tries += 1;
             helper.request(which);
             if which == Perm::Microphone {
                 write!(
@@ -352,9 +357,15 @@ pub fn permission_steps(
                 allowed = true;
                 break;
             }
-            question = "Still off. Try again?".into();
+            question = format!("Still off. Try again ({} of {MAX_TRIES})?", tries + 1);
         }
-        if !allowed {
+        if !allowed && tries == MAX_TRIES {
+            writeln!(
+                ctx.out,
+                "    Tried {MAX_TRIES} times, and {name} is still off. To try again: `utter setup`."
+            )?;
+            left.push(format!("allow {name} for utter"));
+        } else if !allowed {
             writeln!(
                 ctx.out,
                 "    Skipped. Later: `open \"{}\"`, switch utter on, then `utter restart`.",
@@ -869,9 +880,48 @@ mod tests {
             ];
             // Ask? yes; Enter; still off: try again? no.
             let r = run(states, "\n\nn\n", true, true);
-            assert!(r.err.contains("Still off. Try again? [Y/n]"), "{}", r.err);
+            assert!(
+                r.err.contains("Still off. Try again (2 of 3)? [Y/n]"),
+                "{}",
+                r.err
+            );
+            assert!(!r.out.contains("Tried 3 times"), "{}", r.out);
             assert_eq!(r.left.len(), 1, "{:?}", r.left);
             assert!(r.left[0].contains("Input Monitoring"), "{:?}", r.left);
+        }
+
+        #[test]
+        fn after_three_tries_it_stops_and_says_how_to_try_again() {
+            // Input Monitoring never turns on; Accessibility is still asked for after it.
+            let states = vec![Some(perms(Allowed, Denied, Denied))];
+            // Three tries (yes, Enter), then the answer to Accessibility: no.
+            let r = run(states, "\n\n\n\n\n\nn\n", true, true);
+            assert_eq!(r.asked, vec![Perm::InputMonitoring; 3], "{}", r.err);
+            assert!(r.err.contains("Try again (3 of 3)?"), "{}", r.err);
+            assert!(!r.err.contains("4 of 3"), "{}", r.err);
+            assert!(
+                r.out.contains(
+                    "Tried 3 times, and Input Monitoring is still off. To try again: `utter setup`."
+                ),
+                "{}",
+                r.out
+            );
+            assert!(
+                r.err.contains("Ask macOS for Accessibility now?"),
+                "the next one is still asked: {}",
+                r.err
+            );
+            assert_eq!(r.left.len(), 2, "{:?}", r.left);
+        }
+
+        #[test]
+        fn the_third_try_can_still_work() {
+            let off = || Some(perms(Allowed, Denied, Allowed));
+            let states = vec![off(), off(), off(), Some(perms(Allowed, Allowed, Allowed))];
+            let r = run(states, "\n\n\n\n\n\n", true, true);
+            assert_eq!(r.asked.len(), 3);
+            assert!(r.changed && r.left.is_empty(), "{:?}", r.left);
+            assert!(!r.out.contains("Tried 3 times"), "{}", r.out);
         }
 
         #[test]
