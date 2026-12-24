@@ -8,7 +8,7 @@ use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 
 use super::app_access;
-use crate::output::{Poster, Reach};
+use crate::output::{Poster, Press, Reach};
 
 /// The V key's QWERTY position (kVK_ANSI_V), when the layout cannot tell.
 const KEY_V: u16 = 9;
@@ -44,9 +44,9 @@ impl Poster for Keys {
         false
     }
 
-    fn command_v(&self) -> bool {
+    fn command_v(&self) -> Press {
         let Ok(source) = CGEventSource::new(CGEventSourceStateID::Private) else {
-            return false;
+            return Press::Refused;
         };
         let key = objc2::MainThreadMarker::new()
             .and_then(super::keyboard_layout::command_v)
@@ -55,24 +55,24 @@ impl Poster for Keys {
             CGEvent::new_keyboard_event(source.clone(), key, true),
             CGEvent::new_keyboard_event(source, key, false),
         ) else {
-            return false;
+            return Press::Refused;
         };
         down.set_flags(CGEventFlags::CGEventFlagCommand);
         up.set_flags(CGEventFlags::CGEventFlagCommand);
         // Saving the clipboard can take a moment, and focus may have moved meanwhile.
-        if super::session::session().secure_input {
-            return false;
+        if !super::session::session().may_paste() {
+            return Press::Refused;
         }
         // Keys sent the usual way (HID) never reach an app allowed by "Choose Apps"; sent
         // to the login session they do (device test, 2026-12-24).
         let to = match reach() {
             Reach::Everywhere => CGEventTapLocation::HID,
             Reach::ThisApp => CGEventTapLocation::Session,
-            Reach::No => return false, // the user moved to another app just now
+            Reach::No => return Press::NotAllowed, // the user moved to another app just now
         };
         down.post(to);
         up.post(to);
-        true
+        Press::Sent
     }
 }
 

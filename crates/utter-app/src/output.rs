@@ -109,12 +109,23 @@ impl Reach {
     }
 }
 
+/// What became of a ⌘V.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Press {
+    /// Sent.
+    Sent,
+    /// Not sent: the user moved to an app utter may not press keys in.
+    NotAllowed,
+    /// Not sent: a password field has focus, the screen is locked, or it failed.
+    Refused,
+}
+
 /// Presses keys for utter.
 pub trait Poster {
     /// Whether macOS lets utter press keys in the app in front.
     fn may_post(&self) -> bool;
-    /// Presses ⌘V; false if it could not, or if a password field has focus by now.
-    fn command_v(&self) -> bool;
+    /// Presses ⌘V, unless something changed since the last look.
+    fn command_v(&self) -> Press;
 }
 
 /// Why the text was not typed.
@@ -239,18 +250,22 @@ impl Output {
         if pb.change_count() != written {
             return Pasted::NotDelivered(Reason::ClipboardChanged);
         }
-        if !post.command_v() {
-            if !post.may_post() {
-                // The user moved to an app utter may not paste into: a normal copy.
-                pb.write_text(text, false);
-                return Pasted::OnClipboard(Reason::NoPostAccess);
+        match post.command_v() {
+            Press::Sent => {
+                self.pending = Some((written, saved));
+                Pasted::Typed
             }
-            self.pending = Some((written, saved));
-            self.restore(pb);
-            return Pasted::NotDelivered(Reason::PostFailed);
+            Press::NotAllowed => {
+                pb.write_text(text, false);
+                Pasted::OnClipboard(Reason::NoPostAccess)
+            }
+            // Never a normal copy here: a password field may have focus.
+            Press::Refused => {
+                self.pending = Some((written, saved));
+                self.restore(pb);
+                Pasted::NotDelivered(Reason::PostFailed)
+            }
         }
-        self.pending = Some((written, saved));
-        Pasted::Typed
     }
 
     /// Puts `text` on the clipboard only (`dictation_output = "clipboard"`).
@@ -375,28 +390,25 @@ mod tests {
 
     struct Keys {
         allowed: bool,
-        /// Allowed at first, not any more at ⌘V: the user moved to another app.
-        moved_away: bool,
-        works: bool,
+        press: Press,
         pressed: Cell<u32>,
     }
 
     fn keys() -> Keys {
         Keys {
             allowed: true,
-            moved_away: false,
-            works: true,
+            press: Press::Sent,
             pressed: Cell::new(0),
         }
     }
 
     impl Poster for Keys {
         fn may_post(&self) -> bool {
-            self.allowed && !(self.moved_away && self.pressed.get() > 0)
+            self.allowed
         }
-        fn command_v(&self) -> bool {
+        fn command_v(&self) -> Press {
             self.pressed.set(self.pressed.get() + 1);
-            self.works
+            self.press
         }
     }
 
@@ -494,8 +506,7 @@ mod tests {
         for keep in [false, true] {
             let mut pb = Fake::holding(vec![plain("mine")]);
             let post = Keys {
-                moved_away: true,
-                works: false,
+                press: Press::NotAllowed,
                 ..keys()
             };
             let mut out = Output::default();
@@ -512,10 +523,10 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_key_press_puts_the_clipboard_back_at_once() {
+    fn a_refused_key_press_puts_the_clipboard_back_at_once() {
         let mut pb = Fake::holding(vec![image()]);
         let post = Keys {
-            works: false,
+            press: Press::Refused,
             ..keys()
         };
         let mut out = Output::default();

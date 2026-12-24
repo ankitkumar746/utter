@@ -39,6 +39,13 @@ pub struct Session {
     pub secure_input: bool,
 }
 
+impl Session {
+    /// Whether text may be pasted now: the user is here, and in no password field.
+    pub fn may_paste(self) -> bool {
+        !self.locked && self.on_console && !self.secure_input
+    }
+}
+
 /// Reads the session dictionary (no session: locked, not on console).
 pub fn session() -> Session {
     let away = Session {
@@ -124,4 +131,35 @@ pub fn watch(
         })
         .ok()
         .map(|h| h.thread().clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_paste_while_away_locked_or_in_a_password_field() {
+        let here = Session {
+            locked: false,
+            on_console: true,
+            secure_input: false,
+        };
+        assert!(here.may_paste());
+        for no in [
+            Session {
+                locked: true,
+                ..here
+            },
+            Session {
+                on_console: false,
+                ..here
+            },
+            Session {
+                secure_input: true,
+                ..here
+            },
+        ] {
+            assert!(!no.may_paste(), "{no:?}");
+        }
+    }
 }
