@@ -1,7 +1,7 @@
 //! What the menu shows for each state: fixed texts only (never text from settings or
 //! the engine), the icon, and which items can be clicked.
 
-use utter_core::config::{DictationKey, DictationLive, DictationMode};
+use utter_core::config::{DictationKey, DictationLive, DictationMode, Output};
 use utter_daemon::app_status::{AppStatus, DaemonPhase, DictationSettings, Fault};
 use utter_daemon::dictation::DictationError;
 use utter_daemon::health::ErrorReason;
@@ -151,7 +151,7 @@ pub fn view(status: &AppStatus, dictation: &Dictation) -> MenuView {
         status: text,
         icon: own_icon.unwrap_or(icon),
         dictation: with_mic_name(line, dictation),
-        fix: fix(dictation),
+        fix: fix(dictation, status.dictation.output),
         copy_enabled: (status.has_last || dictation.unsent) && !stopping,
         quit_enabled: !stopping,
     }
@@ -256,7 +256,7 @@ pub(crate) fn failure_text(f: Failure) -> &'static str {
 }
 
 /// The missing permission that matters most, while dictation is meant to work.
-fn fix(d: &Dictation) -> Option<(&'static str, Pane)> {
+fn fix(d: &Dictation, output: Output) -> Option<(&'static str, Pane)> {
     if d.phase == Some(Phase::Off) {
         return None;
     }
@@ -268,7 +268,7 @@ fn fix(d: &Dictation) -> Option<(&'static str, Pane)> {
         ))
     } else if !d.microphone {
         Some(("Allow the microphone…", Pane::Microphone))
-    } else if !d.post {
+    } else if !d.post && output != Output::Clipboard {
         let text = if d.chosen_apps {
             "Let utter paste for you…"
         } else {
@@ -851,6 +851,23 @@ mod tests {
             assert_eq!(old.dictation, text, "the reason stays until the next hold");
             assert_eq!(old.icon, Icon::Idle, "the icon calms down");
         }
+    }
+
+    #[test]
+    fn someone_who_only_wants_copies_is_not_asked_to_allow_pasting() {
+        let mut status = ready();
+        let no_paste = Dictation {
+            post: false,
+            ..Dictation::default()
+        };
+        assert!(view(&status, &no_paste).fix.is_some());
+        status.dictation.output = Output::Clipboard;
+        assert_eq!(view(&status, &no_paste).fix, None);
+        let no_mic = Dictation {
+            microphone: false,
+            ..no_paste
+        };
+        assert!(view(&status, &no_mic).fix.is_some(), "still needed");
     }
 
     #[test]
