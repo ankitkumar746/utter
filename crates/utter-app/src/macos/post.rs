@@ -59,6 +59,10 @@ impl Poster for Keys {
         };
         down.set_flags(CGEventFlags::CGEventFlagCommand);
         up.set_flags(CGEventFlags::CGEventFlagCommand);
+        // Saving the clipboard can take a moment, and focus may have moved meanwhile.
+        if super::session::session().secure_input {
+            return false;
+        }
         // Keys sent the usual way (HID) never reach an app allowed by "Choose Apps"; sent
         // to the login session they do (device test, 2026-12-24).
         let to = match reach() {

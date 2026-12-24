@@ -98,12 +98,14 @@ pub fn setup(
 
     // Before starting utter, so the utter that starts has them all.
     let mut ready = false;
+    let mut copies = false;
     let mut restart_after = None;
     if start.is_some()
         && let Some(p) = permits
     {
         let steps = permission_steps(ctx, p, &mut left)?;
         ready = steps.ready;
+        copies = steps.grants.as_ref().is_some_and(|g| !allowed(g)[2]);
         // A running utter sees grants as they were when it started.
         let stale = match (&steps.grants, &p.running) {
             (Some(fresh), Some(seen)) => allowed(fresh) != allowed(seen),
@@ -155,7 +157,8 @@ pub fn setup(
     }
     if left.is_empty() {
         let try_it = if ready {
-            format!(" Try it: {}", how_to(ctx.home).0)
+            let then = if copies { " Then press ⌘V." } else { "" };
+            format!(" Try it: {}{then}", how_to(ctx.home).0)
         } else {
             String::new()
         };
@@ -259,6 +262,7 @@ fn settings_steps(which: Perm) -> &'static str {
             "\
     System Settings opens on \"Input Monitoring\" (in Privacy & Security).
       Find utter in the list and switch utter on. macOS asks for your Mac password.
+      Not there? Click + and pick utter in Applications.
     Then press Enter here. "
         }
     }
@@ -289,8 +293,13 @@ pub fn permission_steps(
     }
     writeln!(
         ctx.out,
-        "Dictation: {}; the text is typed where your cursor is. macOS needs three permissions for it.",
-        how_to(ctx.home).1
+        "Dictation: {}; {}",
+        how_to(ctx.home).1,
+        if g.chosen_apps {
+            "your words go where your cursor is, or on the clipboard. macOS needs two permissions for it; a third one, for pasting, is optional."
+        } else {
+            "the text is typed where your cursor is. macOS needs three permissions for it."
+        }
     )?;
     let Some(helper) = g.helper.as_mut() else {
         writeln!(
@@ -360,6 +369,7 @@ pub fn permission_steps(
         writeln!(ctx.out, "  - {name} ({what}).")?;
         let mut allowed = false;
         let mut tries = 0;
+        let mut checked = true;
         let mut question = if g.chosen_apps && which != Perm::Microphone {
             format!("Open System Settings for {name} now?")
         } else {
@@ -388,7 +398,10 @@ pub fn permission_steps(
             ctx.input.read_line(&mut line)?;
             match helper.check() {
                 Some(p) => now = p,
-                None => break,
+                None => {
+                    checked = false;
+                    break;
+                }
             }
             if grant(&now, which) == Grant::Allowed {
                 writeln!(ctx.out, "  ✓ {name}: allowed.")?;
@@ -397,13 +410,27 @@ pub fn permission_steps(
             }
             question = format!("Still off. Try again ({} of {MAX_TRIES})?", tries + 1);
         }
-        if !allowed && tries == MAX_TRIES {
+        let optional = g.chosen_apps && which == Perm::Accessibility;
+        if !checked {
+            writeln!(
+                ctx.out,
+                "    utter could not check {name}; after setup, `utter doctor` shows it."
+            )?;
+            left.push(format!("check {name} with `utter doctor`"));
+        } else if !allowed && tries == MAX_TRIES {
             writeln!(
                 ctx.out,
                 "    Tried {MAX_TRIES} times, and {name} is still off. To try again: `utter setup`."
             )?;
-            left.push(format!("allow {name} for utter"));
-        } else if !allowed && g.chosen_apps && which == Perm::Accessibility {
+            if optional {
+                writeln!(
+                    ctx.out,
+                    "    Until then utter copies your words, and you press ⌘V."
+                )?;
+            } else {
+                left.push(format!("allow {name} for utter"));
+            }
+        } else if !allowed && optional {
             writeln!(
                 ctx.out,
                 "    Skipped: utter copies your words, and you press ⌘V. To set it up later: `utter setup`."
@@ -1016,6 +1043,34 @@ mod tests {
         }
 
         #[test]
+        fn on_macos_27_3_pasting_still_off_after_three_tries_is_not_a_task() {
+            let states = vec![Some(perms(Allowed, Allowed, Denied))];
+            let r = run_on(true, states, "\n\n\n\n\n\n", true, true);
+            assert_eq!(r.asked, vec![Perm::Accessibility; 3], "{}", r.err);
+            assert!(r.out.contains("Tried 3 times"), "{}", r.out);
+            assert!(r.out.contains("you press ⌘V"), "{}", r.out);
+            assert!(r.changed && r.left.is_empty(), "{:?}", r.left);
+        }
+
+        #[test]
+        fn on_macos_27_3_the_steps_help_when_utter_is_not_in_the_list() {
+            let states = vec![Some(perms(Allowed, Denied, Allowed))];
+            let r = run_on(true, states, "\n\nn\n", true, true);
+            assert!(r.err.contains("Not there? Click +"), "{}", r.err);
+            assert!(r.out.contains("two permissions"), "{}", r.out);
+        }
+
+        #[test]
+        fn a_check_that_fails_is_not_called_off() {
+            let off = || Some(perms(Allowed, Denied, Allowed));
+            let r = run(vec![off(), off(), off(), None], "\n\n\n\n\n\n", true, true);
+            assert_eq!(r.asked.len(), 3);
+            assert!(!r.out.contains("still off"), "{}", r.out);
+            assert!(r.out.contains("could not check"), "{}", r.out);
+            assert!(!r.changed && r.left.len() == 1, "{:?}", r.left);
+        }
+
+        #[test]
         fn the_third_try_can_still_work() {
             let off = || Some(perms(Allowed, Denied, Allowed));
             let states = vec![off(), off(), off(), Some(perms(Allowed, Allowed, Allowed))];
@@ -1084,6 +1139,7 @@ mod tests {
 
         thread_local! {
             static OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+            static NEW_MACOS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         }
 
         struct Fixed(Option<Permissions>);
@@ -1132,7 +1188,7 @@ mod tests {
                 let mut p = Permits {
                     helper: Some(&mut helper),
                     dictation: !OFF.with(|o| o.get()),
-                    chosen_apps: false,
+                    chosen_apps: NEW_MACOS.with(|o| o.get()),
                     restart: if was_running {
                         Some(&mut restart)
                     } else {
@@ -1158,6 +1214,18 @@ mod tests {
         fn try_it_only_when_dictation_can_work() {
             let (out, _, _) = go(Some(all(Allowed)), None, SETUP, false);
             assert!(out.contains("hold Right Option in any text field"), "{out}");
+            assert!(!out.contains("press ⌘V"), "utter pastes: {out}");
+            let copies = Permissions {
+                post_events: Denied,
+                ..all(Allowed)
+            };
+            NEW_MACOS.with(|o| o.set(true));
+            let (out, _, _) = go(Some(copies), None, "\ny\n\nn\n\n", false);
+            NEW_MACOS.with(|o| o.set(false));
+            assert!(
+                out.contains("Try it") && out.contains("Then press ⌘V"),
+                "{out}"
+            );
             let (out, _, _) = go(None, None, SETUP, false);
             assert!(!out.contains("Try it"), "check failed: {out}");
             OFF.with(|o| o.set(true));

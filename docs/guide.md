@@ -213,7 +213,7 @@ by macOS at first use, or switched on in System Settings):
 |---|---|---|
 | Input Monitoring | to notice the trigger key (utter asks macOS for modifier keys only; for other keys and clicks it reads just how many there were, never which) | no dictation; the menu offers to open Settings |
 | Microphone | to record while you dictate | no dictation |
-| [Pasting](#pasting) (optional) | to press ⌘V | utter copies your words and says "Copied: press ⌘V to paste" |
+| [Pasting](#pasting) (optional on macOS 27.3 and later) | to press ⌘V | utter copies your words and says "Copied: press ⌘V to paste" |
 
 ### Pasting
 
@@ -233,7 +233,9 @@ for this, so `utter setup` opens the page:
 Still not pasting? Quit System Settings, remove utter from the list, and add it again.
 
 In an app you did not choose, utter copies your words instead. It works at once, without a
-restart. If you allowed utter before updating to 27.3, nothing changes for you.
+restart. One case it cannot see: with a floating window such as Spotlight open over an app
+you chose, macOS can drop the paste without telling utter. *Copy last transcript* in the
+menu gets your words back. If you allowed utter before updating to 27.3, nothing changes for you.
 
 **Older macOS:** switch utter on under Privacy & Security > Accessibility. That lets an app
 press keys and click for you in every app; utter only presses ⌘V.

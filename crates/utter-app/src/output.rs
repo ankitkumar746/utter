@@ -113,7 +113,7 @@ impl Reach {
 pub trait Poster {
     /// Whether macOS lets utter press keys in the app in front.
     fn may_post(&self) -> bool;
-    /// Presses ⌘V; false if it could not.
+    /// Presses ⌘V; false if it could not, or if a password field has focus by now.
     fn command_v(&self) -> bool;
 }
 
@@ -240,6 +240,11 @@ impl Output {
             return Pasted::NotDelivered(Reason::ClipboardChanged);
         }
         if !post.command_v() {
+            if !post.may_post() {
+                // The user moved to an app utter may not paste into: a normal copy.
+                pb.write_text(text, false);
+                return Pasted::OnClipboard(Reason::NoPostAccess);
+            }
             self.pending = Some((written, saved));
             self.restore(pb);
             return Pasted::NotDelivered(Reason::PostFailed);
@@ -370,6 +375,8 @@ mod tests {
 
     struct Keys {
         allowed: bool,
+        /// Allowed at first, not any more at ⌘V: the user moved to another app.
+        moved_away: bool,
         works: bool,
         pressed: Cell<u32>,
     }
@@ -377,6 +384,7 @@ mod tests {
     fn keys() -> Keys {
         Keys {
             allowed: true,
+            moved_away: false,
             works: true,
             pressed: Cell::new(0),
         }
@@ -384,7 +392,7 @@ mod tests {
 
     impl Poster for Keys {
         fn may_post(&self) -> bool {
-            self.allowed
+            self.allowed && !(self.moved_away && self.pressed.get() > 0)
         }
         fn command_v(&self) -> bool {
             self.pressed.set(self.pressed.get() + 1);
@@ -479,6 +487,28 @@ mod tests {
         assert_eq!(pb.text(), Some(&b"hello"[..]));
         assert!(!pb.transient, "a normal copy the user can paste anywhere");
         assert!(!out.restore_pending());
+    }
+
+    #[test]
+    fn moving_to_an_app_not_allowed_just_before_the_paste_leaves_a_plain_copy() {
+        for keep in [false, true] {
+            let mut pb = Fake::holding(vec![plain("mine")]);
+            let post = Keys {
+                moved_away: true,
+                works: false,
+                ..keys()
+            };
+            let mut out = Output::default();
+            let pasted = if keep {
+                out.paste_and_keep(&mut pb, &post, "hello")
+            } else {
+                out.paste(&mut pb, &post, "hello")
+            };
+            assert_eq!(pasted, Pasted::OnClipboard(Reason::NoPostAccess));
+            assert_eq!(pb.text(), Some(&b"hello"[..]));
+            assert!(!pb.transient, "a normal copy the user can paste anywhere");
+            assert!(!out.restore_pending());
+        }
     }
 
     #[test]

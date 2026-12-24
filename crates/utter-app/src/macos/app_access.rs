@@ -8,6 +8,7 @@
 #![allow(unsafe_code)]
 
 use std::ffi::{CStr, c_char, c_void};
+use std::sync::OnceLock;
 
 use objc2_foundation::{NSDictionary, NSString};
 
@@ -28,16 +29,21 @@ unsafe extern "C" {
 
 /// Apple's name for the option, or `None` before macOS 27.3. Looked up while running:
 /// linking to it would stop utter from starting on an older macOS.
+/// Looked up once: it cannot change while utter runs (what the user allows can, and is
+/// asked each time).
 fn target_option() -> Option<&'static NSString> {
+    static ADDRESS: OnceLock<usize> = OnceLock::new();
     // SAFETY: the handle is dlsym's own constant and the name is a C string literal.
-    let symbol = unsafe { dlsym(RTLD_DEFAULT, TARGET_OPTION.as_ptr()) };
-    if symbol.is_null() {
+    let address = *ADDRESS
+        .get_or_init(|| unsafe { dlsym(RTLD_DEFAULT, TARGET_OPTION.as_ptr()) }.expose_provenance());
+    if address == 0 {
         return None;
     }
+    let symbol = std::ptr::with_exposed_provenance::<*const NSString>(address);
     // SAFETY: the symbol is Apple's `CFStringRef const` (AXUIElement.h): a pointer to one
     // constant string pointer, set before the framework's code can run, never changed or
     // freed. CFString and NSString are the same object (toll-free bridged).
-    unsafe { symbol.cast::<*const NSString>().read().as_ref() }
+    unsafe { symbol.read().as_ref() }
 }
 
 /// Whether this macOS lets the user allow utter app by app (27.3 and later).
