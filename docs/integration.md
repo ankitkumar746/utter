@@ -92,7 +92,7 @@ curl --unix-socket ~/.utter/utter.sock http://utter/v1/health
 ```
 
 ```json
-{"api": ["v1"], "version": "1.1.1", "build": "3f2c1ab9e0d4", "state": "ready",
+{"api": ["v1"], "version": "1.1.2", "build": "3f2c1ab9e0d4", "state": "ready",
  "models": [{"id": "parakeet-unified-en-0.6b-Q8_0", "loaded": true,
              "languages": ["en"], "hints": false}],
  "busy": false, "queued": 0,
