@@ -3,7 +3,7 @@ use std::cell::Cell;
 use utter_daemon::app_status::{DaemonPhase, DictationSettings};
 
 use super::*;
-use crate::output::{Item, Snapshot};
+use crate::output::{Item, Press, Snapshot};
 use crate::ptt::{Counts, GRACE, TAP};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,8 +119,8 @@ impl Poster for Fake {
     fn may_post(&self) -> bool {
         self.may_post
     }
-    fn command_v(&self) -> bool {
-        true
+    fn command_v(&self) -> Press {
+        Press::Sent
     }
 }
 
@@ -183,8 +183,8 @@ impl Poster for Allowed {
     fn may_post(&self) -> bool {
         true
     }
-    fn command_v(&self) -> bool {
-        true
+    fn command_v(&self) -> Press {
+        Press::Sent
     }
 }
 struct Fails;
@@ -192,8 +192,8 @@ impl Poster for Fails {
     fn may_post(&self) -> bool {
         true
     }
-    fn command_v(&self) -> bool {
-        false
+    fn command_v(&self) -> Press {
+        Press::Refused
     }
 }
 struct NotAllowed;
@@ -201,8 +201,8 @@ impl Poster for NotAllowed {
     fn may_post(&self) -> bool {
         false
     }
-    fn command_v(&self) -> bool {
-        true
+    fn command_v(&self) -> Press {
+        Press::Sent
     }
 }
 
@@ -509,7 +509,9 @@ fn no_accessibility_leaves_the_text_on_the_clipboard() {
     t.dictate();
     t.answer(1, "hello");
     assert_eq!(t.env.clip, "hello");
-    assert_eq!(t.flow.phase(), Phase::Idle);
+    // The user is told: pressing ⌘V is left to them. Nothing went wrong, so no fail sound.
+    assert_eq!(t.flow.phase(), Phase::Failed(Failure::Copied));
+    assert!(!t.env.calls.contains(&Call::Play(Sound::Fail)));
 }
 
 #[test]

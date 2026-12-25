@@ -98,7 +98,7 @@ pub fn dictation_line(on: bool, p: Option<&utter_app::permissions::Permissions>)
         Grant::NotAsked | Grant::Unknown => "?",
     };
     format!(
-        "dictation  on — Microphone {} · Input Monitoring {} · Accessibility {}\n",
+        "dictation  on — Microphone {} · Input Monitoring {} · pasting {}\n",
         mark(p.microphone),
         mark(p.input_monitoring),
         mark(p.post_events)
@@ -219,7 +219,7 @@ mod tests {
         };
         assert_eq!(
             dictation_line(true, Some(&p)),
-            "dictation  on — Microphone ✓ · Input Monitoring ? · Accessibility ✗\n"
+            "dictation  on — Microphone ✓ · Input Monitoring ? · pasting ✗\n"
         );
         assert_eq!(
             dictation_line(true, None),

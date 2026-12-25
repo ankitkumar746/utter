@@ -1,7 +1,7 @@
-//! What the menu shows for each state: fixed texts only (never text from settings or
-//! the engine), the icon, and which items can be clicked.
+//! What the menu shows for each state: fixed texts (never text from settings or the
+//! engine; only a mic's or an app's name is filled in), the icon, and which items can be clicked.
 
-use utter_core::config::{DictationKey, DictationLive, DictationMode};
+use utter_core::config::{DictationKey, DictationLive, DictationMode, Output};
 use utter_daemon::app_status::{AppStatus, DaemonPhase, DictationSettings, Fault};
 use utter_daemon::dictation::DictationError;
 use utter_daemon::health::ErrorReason;
@@ -24,8 +24,12 @@ pub struct Dictation {
     pub keys: bool,
     /// Microphone not refused.
     pub microphone: bool,
-    /// Accessibility granted (for typing).
+    /// Pasting is allowed (macOS 27.3: in at least one app).
     pub post: bool,
+    /// macOS 27.3 and later: pasting is allowed app by app, with no restart.
+    pub chosen_apps: bool,
+    /// The last dictation was only copied, because the user has not chosen this app.
+    pub other_app: Option<String>,
     /// The name of the mic last opened, for the menu's line about a mic problem.
     pub mic: Option<String>,
 }
@@ -40,6 +44,8 @@ impl Default for Dictation {
             keys: true,
             microphone: true,
             post: true,
+            chosen_apps: false,
+            other_app: None,
             mic: None,
         }
     }
@@ -61,13 +67,13 @@ impl Pane {
     pub fn url(self) -> &'static str {
         match self {
             Pane::InputMonitoring => {
-                "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+                "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ListenEvent"
             }
             Pane::Microphone => {
-                "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+                "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Microphone"
             }
             Pane::Accessibility => {
-                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+                "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility"
             }
         }
     }
@@ -96,7 +102,7 @@ pub struct MenuView {
     /// The dictation line, which cannot be clicked.
     pub dictation: String,
     /// A clickable line that opens the Settings pane for a missing permission.
-    pub fix: Option<(&'static str, Pane)>,
+    pub fix: Option<(String, Pane)>,
     /// Whether "Copy last transcript" can be clicked.
     pub copy_enabled: bool,
     /// Whether "Quit utter" can be clicked (not while stopping: a second shutdown
@@ -148,7 +154,7 @@ pub fn view(status: &AppStatus, dictation: &Dictation) -> MenuView {
         status: text,
         icon: own_icon.unwrap_or(icon),
         dictation: with_mic_name(line, dictation),
-        fix: fix(dictation),
+        fix: fix(dictation, status.dictation.output),
         copy_enabled: (status.has_last || dictation.unsent) && !stopping,
         quit_enabled: !stopping,
     }
@@ -246,33 +252,78 @@ pub(crate) fn failure_text(f: Failure) -> &'static str {
             | DictationError::Failed(_),
         ) => "Dictation failed: see utter status",
         Failure::NotDelivered(_) => "Not pasted: use Copy last transcript",
+        Failure::Copied => "Copied: press ⌘V to paste",
         Failure::Interrupted => "Dictation discarded (screen locked)",
         Failure::ClipboardNotRestored => "Typed; your clipboard was too large to put back",
     }
 }
 
-/// The missing permission that matters most, while dictation is meant to work.
-fn fix(d: &Dictation) -> Option<(&'static str, Pane)> {
+/// The missing permission that matters most, while dictation is meant to work; then the
+/// app the last dictation could not be pasted in.
+fn fix(d: &Dictation, output: Output) -> Option<(String, Pane)> {
     if d.phase == Some(Phase::Off) {
         return None;
     }
     if !d.keys {
         // macOS hands these two to a running app only after it restarts.
         Some((
-            "Allow Input Monitoring, then restart utter…",
+            "Allow Input Monitoring, then restart utter…".to_owned(),
             Pane::InputMonitoring,
         ))
     } else if !d.microphone {
-        Some(("Allow the microphone…", Pane::Microphone))
-    } else if !d.post {
-        Some((
-            "Allow typing (Accessibility), then restart utter…",
-            Pane::Accessibility,
-        ))
+        Some(("Allow the microphone…".to_owned(), Pane::Microphone))
+    } else if !d.post && output != Output::Clipboard {
+        let text = if d.chosen_apps {
+            "Let utter paste for you…"
+        } else {
+            "Let utter paste for you, then restart utter…"
+        };
+        Some((text.to_owned(), Pane::Accessibility))
+    } else if let Some(app) = d
+        .other_app
+        .as_deref()
+        .filter(|_| output != Output::Clipboard)
+    {
+        // A lone & would be taken as a menu shortcut marker.
+        let app = app.replace('&', "&&");
+        Some((format!("Let utter paste in {app}…"), Pane::Accessibility))
     } else {
         None
     }
 }
+
+/// One row of the menu, or a group of rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Row {
+    /// What utter is doing.
+    Status,
+    /// What dictation is doing.
+    Dictation,
+    /// A line between two parts.
+    Line,
+    /// "Copy last transcript".
+    Copy,
+    /// The settings submenus ([`setting_menus`]), then the [`hide_line`].
+    Settings,
+    /// "Quit utter".
+    Quit,
+}
+
+/// The menu from top to bottom (user, 2026-12-22: Copy is a part of its own).
+pub const ROWS: [Row; 8] = [
+    Row::Status,
+    Row::Dictation,
+    Row::Line,
+    Row::Copy,
+    Row::Line,
+    Row::Settings,
+    Row::Line,
+    Row::Quit,
+];
+
+/// The permission line's place, while one is missing: after the status and dictation
+/// lines.
+pub const FIX_POSITION: usize = 2;
 
 /// One choice in a settings submenu.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -307,6 +358,34 @@ pub fn needs_paste_window(key: &str, value: &str, now: DictationLive) -> bool {
     key == LIVE_KEY
         && now != DictationLive::Paste
         && value == format!("\"{}\"", DictationLive::Paste.as_str())
+}
+
+/// "Hide capsule in screen sharing", a line with a tick (user, 2026-12-24).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HideLine {
+    /// What it says.
+    pub label: &'static str,
+    /// Ticked: the capsule is hidden.
+    pub checked: bool,
+}
+
+impl HideLine {
+    /// The setting it writes.
+    pub const KEY: &str = "indicator_in_screen_capture";
+
+    /// The setting's value, as TOML text, when the line is `ticked`.
+    pub fn value(ticked: bool) -> &'static str {
+        // The setting says "may be captured", the line says "hide".
+        if ticked { "false" } else { "true" }
+    }
+}
+
+/// The line for `status`.
+pub fn hide_line(status: &AppStatus) -> HideLine {
+    HideLine {
+        label: "Hide capsule in screen sharing",
+        checked: !status.dictation.capturable,
+    }
 }
 
 /// The settings submenus for `status`, in the menu's order.
@@ -417,7 +496,7 @@ pub enum Change {
     /// New dictation line.
     Dictation(String),
     /// The permission line shown, changed or removed.
-    Fix(Option<(&'static str, Pane)>),
+    Fix(Option<(String, Pane)>),
     /// Copy clickable or not.
     Copy(bool),
     /// Quit clickable or not.
@@ -439,7 +518,7 @@ pub fn changes(shown: &MenuView, wanted: &MenuView) -> Vec<Change> {
         out.push(Change::Dictation(wanted.dictation.clone()));
     }
     if shown.fix != wanted.fix {
-        out.push(Change::Fix(wanted.fix));
+        out.push(Change::Fix(wanted.fix.clone()));
     }
     if shown.copy_enabled != wanted.copy_enabled {
         out.push(Change::Copy(wanted.copy_enabled));
@@ -612,6 +691,69 @@ mod tests {
     }
 
     #[test]
+    fn one_ticked_line_hides_the_capsule_in_screen_sharing() {
+        let line = |capturable| {
+            let mut s = ready();
+            s.dictation.capturable = capturable;
+            hide_line(&s)
+        };
+        assert_eq!(line(false).label, "Hide capsule in screen sharing");
+        assert!(line(false).checked, "hidden is the default");
+        assert!(!line(true).checked);
+        assert_eq!(HideLine::value(true), "false", "ticked: not captured");
+        assert_eq!(HideLine::value(false), "true");
+        for on in [true, false] {
+            let text = format!("{} = {}\n", HideLine::KEY, HideLine::value(on));
+            assert!(utter_core::config::parse_config(&text).is_ok(), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_app_that_is_not_chosen_yet_gets_a_line_with_its_name() {
+        let other = |name: &str| Dictation {
+            chosen_apps: true,
+            other_app: Some(name.to_owned()),
+            ..Dictation::default()
+        };
+        let line = |d: &Dictation| view(&ready(), d).fix;
+        assert_eq!(
+            line(&other("Notes")),
+            Some(("Let utter paste in Notes…".to_owned(), Pane::Accessibility))
+        );
+        assert_eq!(
+            line(&other("R&D")).map(|f| f.0).as_deref(),
+            Some("Let utter paste in R&&D…"),
+            "the menu would drop a lone &"
+        );
+        let mut d = other("Notes");
+        d.post = false;
+        assert_eq!(
+            line(&d).map(|f| f.0).as_deref(),
+            Some("Let utter paste for you…"),
+            "no app is chosen yet"
+        );
+        let mut copies = ready();
+        copies.dictation.output = Output::Clipboard;
+        assert_eq!(view(&copies, &other("Notes")).fix, None);
+    }
+
+    #[test]
+    fn the_menu_has_four_parts_and_copy_is_one_of_them() {
+        let parts: Vec<&[Row]> = ROWS.split(|r| *r == Row::Line).collect();
+        assert_eq!(
+            parts,
+            [
+                &[Row::Status, Row::Dictation][..],
+                &[Row::Copy],
+                &[Row::Settings],
+                &[Row::Quit],
+            ]
+        );
+        // The permission line goes right after these two.
+        assert_eq!(ROWS[..FIX_POSITION], [Row::Status, Row::Dictation]);
+    }
+
+    #[test]
     fn the_dictation_line_follows_the_hold() {
         let rows = [
             (Phase::Idle, "Hold right ⌥ to dictate", Icon::Idle),
@@ -721,6 +863,7 @@ mod tests {
                 "Not pasted: use Copy last transcript",
             ),
             (Failure::Interrupted, "Dictation discarded (screen locked)"),
+            (Failure::Copied, "Copied: press ⌘V to paste"),
             (
                 Failure::ClipboardNotRestored,
                 "Typed; your clipboard was too large to put back",
@@ -751,8 +894,29 @@ mod tests {
     }
 
     #[test]
+    fn someone_who_only_wants_copies_is_not_asked_to_allow_pasting() {
+        let mut status = ready();
+        let no_paste = Dictation {
+            post: false,
+            ..Dictation::default()
+        };
+        assert!(view(&status, &no_paste).fix.is_some());
+        status.dictation.output = Output::Clipboard;
+        assert_eq!(view(&status, &no_paste).fix, None);
+        let no_mic = Dictation {
+            microphone: false,
+            ..no_paste
+        };
+        assert!(view(&status, &no_mic).fix.is_some(), "still needed");
+    }
+
+    #[test]
     fn a_missing_permission_offers_its_settings_pane() {
-        let with = |d: Dictation| view(&ready(), &d).fix;
+        let with = |d: Dictation| {
+            view(&ready(), &d)
+                .fix
+                .map(|(text, pane)| (&*text.leak(), pane))
+        };
         assert_eq!(with(Dictation::default()), None);
         assert_eq!(
             with(Dictation {
@@ -778,9 +942,18 @@ mod tests {
                 ..Dictation::default()
             }),
             Some((
-                "Allow typing (Accessibility), then restart utter…",
+                "Let utter paste for you, then restart utter…",
                 Pane::Accessibility
             ))
+        );
+        assert_eq!(
+            with(Dictation {
+                post: false,
+                chosen_apps: true,
+                ..Dictation::default()
+            }),
+            Some(("Let utter paste for you…", Pane::Accessibility)),
+            "macOS 27.3: a running utter sees it"
         );
         assert_eq!(
             with(Dictation {

@@ -18,41 +18,99 @@ version; app authors want [integration.md](integration.md).
 ## Installing, updating, removing
 
 ```sh
-git clone https://github.com/ankitkumar746/utter.git && cd utter
-brew bundle          # build tools: cmake, just, cargo-deny, cargo-about
-just signing-setup   # once: makes utter's own code-signing identity
-just install         # builds and signs ~/Applications/utter.app
-utter setup          # checks the Mac, gets the model, starts utter at every login
+git clone https://github.com/ankitkumar746/utter.git
+cd utter
+./install.sh
 ```
 
-**Why a signed app.** utter runs as a small signed app, `~/Applications/utter.app`, so
-that macOS remembers the permissions you give it across updates. `just signing-setup`
-makes a code-signing identity that never leaves your Mac, kept in its own keychain
-(`~/Library/Keychains/utter-signing.keychain-db`) with a password you choose; nothing
-else uses it. `just install` asks macOS for that password each time it signs a new
-build, then locks the keychain again. The `utter` command (`~/.cargo/bin/utter`) is a
-link to the app, so both are always the same build.
+**What the installer does.** It says what will happen and asks before it starts. Then it:
 
-**What `utter setup` does.** It asks before each step:
+1. checks the build tools. If Apple's command line tools or Homebrew are missing, it stops
+   and says how to get them. If cmake or Rust is missing, it asks, then installs it with
+   Homebrew;
+2. makes utter's signing identity (below), and asks you to choose a password for it;
+3. builds utter from the source in this folder. The first time takes several minutes. What
+   the compiler says goes to `target/install-build.log`, and is shown only when the build
+   fails;
+4. signs utter. macOS opens a window that asks for the password you just chose. Then it puts
+   `utter.app` in your Applications folder, and adds the `utter` command;
+5. starts `utter setup` (below).
 
-1. creates `~/.utter` (private to you) and a client token for the `utter` command itself;
-2. offers the default model's download (you accept its licence there; a correct file
-   already in `~/.utter/models` is used without downloading) and makes it the active model;
-3. gets dictation's three permissions, one at a time: you allow the microphone in macOS's
-   window, and switch utter on in System Settings for Input Monitoring and Accessibility;
-   setup checks each worked;
-4. starts utter as a login service. macOS shows a one-time "Background Activity" notice:
-   that is the login service. A utter that was already running is offered one restart.
+If something stops it, solve what it says and run `./install.sh` again. What is already done
+is skipped.
+
+**When utter is already installed,** the installer says which version you have, and asks what
+to do before it changes anything:
+
+| Installed version | Choices |
+|---|---|
+| the same as in this folder | reinstall, uninstall or quit |
+| the same number, but the folder has newer code | update, uninstall or quit |
+| the same number, but the folder has older code | go back to the older code, uninstall or quit |
+| the same number, but the folder has different code | install the folder's code instead, uninstall or quit |
+| older | update, uninstall or quit |
+| newer | reinstall (this goes back to the older version), uninstall or quit |
+
+The version number changes only with a release. In between, the installer compares the code
+itself (the git commit that utter was built from), so an update is never called "the same". In
+a folder without git, such as a downloaded ZIP file, it can compare only the number.
+
+If it finds a copy in each Applications folder, installing leaves only one. If it cannot remove
+the other, it says so.
+
+**Why there is a password.** macOS remembers the permissions you give an app by the app's
+signature. So utter is signed on your Mac, with an identity made only for it. The identity
+never leaves your Mac. It is kept in its own keychain
+(`~/Library/Keychains/utter-signing.keychain-db`), locked with the password you choose, which
+must have at least 8 characters. Each new version of utter asks for it once, so keep it. If
+you forget it, delete the keychain with
+`security delete-keychain ~/Library/Keychains/utter-signing.keychain-db` and run
+`./install.sh` again. utter then has a new identity, so you have to allow it in macOS
+again.
+
+**Where things go.**
+
+- The app is `/Applications/utter.app`. If you cannot write to that folder, it goes to
+  `~/Applications`, and the installer says so.
+- The `utter` command is a link to the app, so both are always the same version. It goes to
+  the first of `/opt/homebrew/bin`, `~/.cargo/bin` and `~/.local/bin` that your terminal
+  searches. If it searches none of them, the installer uses `~/.local/bin` and shows the one
+  line to run so that `utter` is found. It never replaces another program called `utter`.
+- Older versions put the app in `~/Applications`. An update moves it, and leaves one copy.
+
+**What `utter setup` does.** It makes `~/.utter` (private to you) and a client token for the
+`utter` command itself. Then it goes through:
+
+1. **Permissions**, one at a time: you switch utter on in System Settings for Input
+   Monitoring, allow the microphone in macOS's window, and allow [pasting](#pasting) if you
+   want it. Press Return for each, or `s` to skip it. Setup checks that each one worked, and
+   asks at most three times.
+2. **Speech model.** One question: whether you accept the licences and want the download.
+   utter then uses that model. A correct file already in `~/.utter/models` is used without
+   downloading.
+3. **Start.** utter starts now and at every login. macOS shows a one-time "Background
+   Activity" notice for that. A utter that was already running is offered one restart.
 
 Over SSH, setup asks nothing and tells you to run `utter setup` at the Mac.
 `utter setup --yes` answers every step except the licence: setup asks for that at a
 terminal, and without one tells you to run `utter models download <model>`.
 
-**Updating:** `git pull`, then `just install` (it restarts utter if it is running).
+**Updating:** in the folder you cloned, run `git pull && ./install.sh`, and choose
+**Update**. It asks for the signing password, and restarts utter if it is running. If the update fails, the utter you
+had stays.
 
-**Removing:** `just uninstall` removes the login service, the permissions macOS gave
-utter, the app, the `utter` link and `~/.utter` (models, tokens, settings and kept
-recordings), then asks whether to also delete the signing keychain.
+**Removing:** run `utter uninstall`. It lists what goes and asks once. Then it removes the
+login service, the permissions you gave utter, the app, the `utter` command, and `~/.utter`
+(models, tokens, settings and kept recordings), and the caches and preferences macOS keeps
+for utter. Last, it asks whether to delete the signing keychain too. You do not need the
+cloned folder.
+
+- `utter uninstall --yes` asks nothing, and keeps the signing keychain.
+- If you already moved the app to the Trash, run `scripts/uninstall.sh` in the cloned folder.
+  It removes the rest, and still resets the permissions.
+- If macOS does not reset the permissions, it shows how to remove them by hand.
+- It does not remove the folder you cloned (about 0.6 GB once built) or the build tools from
+  Homebrew.
 
 ## The menu bar icon
 
@@ -64,15 +122,18 @@ While utter runs, its icon sits in the menu bar. Click it for:
   the worker sandbox is turned off;
 - a dictation line: `Hold right ⌥ to dictate` (or your key and mode), `Listening…`, `Transcribing…`, or why
   the last dictation failed (until the next one);
-- when a permission dictation needs is missing, a line that opens the right page of
-  System Settings;
+- when a permission dictation needs is missing, or your last dictation went to an app
+  utter may not paste into, a line that opens the right page of System Settings;
+- **Copy last transcript**: copies your last dictation (greyed out until there is one);
 - **Trigger key** and **Hold or tap**: which key starts a dictation, and how; the same as
   `dictation_key` and `dictation_mode`;
 - **Live words**: see your words while you speak ([below](#live-words)); the same as
   `dictation_live`;
 - **Unload after**: how long the model stays in memory after you last used it
   (5, 10, 15, 30 minutes, 1 hour, or Never); the same as `idle_unload_minutes`;
-- **Copy last transcript**: copies your last dictation (greyed out until there is one);
+- **Hide capsule in screen sharing** (ticked by default): keeps the capsule out of
+  screenshots, recordings and screen sharing; unticked is the same as
+  `indicator_in_screen_capture = true`. You still see it yourself either way. Some apps capture it even when hidden;
 - **Quit utter**: stops utter, the same as `utter stop`. It starts again at your next
   login (if login start is on), with `utter start`, or by opening utter.app.
 
@@ -175,12 +236,41 @@ by macOS at first use, or switched on in System Settings):
 |---|---|---|
 | Input Monitoring | to notice the trigger key (utter asks macOS for modifier keys only; for other keys and clicks it reads just how many there were, never which) | no dictation; the menu offers to open Settings |
 | Microphone | to record while you dictate | no dictation |
-| Accessibility | to press ⌘V | the text is left on the clipboard for you to paste |
+| [Pasting](#pasting) (optional on macOS 27.3 and later) | to press ⌘V | utter copies your words and says "Copied: press ⌘V to paste" |
 
-Accessibility lets an app press keys and click for you: it is full control of the user
-interface. utter uses it only to press ⌘V once per dictation.
+### Pasting
 
-After allowing Input Monitoring or Accessibility, run `utter restart`: macOS tells a
+To put your words where your cursor is, utter presses ⌘V once per dictation. macOS must
+allow that.
+
+**macOS 27.3 and later:** you choose the apps utter may paste into. macOS shows no window
+for this, so `utter setup` opens the page:
+
+1. System Settings > Privacy & Security > System & App Protection Override.
+2. Click +, and pick utter under Recently Requested. If it is not there, click Choose
+   App… and pick utter in Applications.
+3. Click **Choose Apps**. You do not need Override System Protections.
+4. Add the apps you dictate into, and set each one to **Always**. With Ask First, the
+   first paste can be lost.
+
+Still not pasting? Quit System Settings, remove utter from the list, and add it again.
+
+In an app you did not choose, utter copies your words instead, and a small window asks
+whether to let utter paste there too. It never takes the keyboard, so you can press ⌘V at
+once. After **Not Now** it asks once more, on your third dictation there after that, and
+then never again; tick **Don't ask again** to stop it right away. *Let utter paste in …* in
+the menu opens the same Settings page. Left alone, the window closes after 5 minutes. If you chose no app at all, there is only the menu
+line. To know when to ask, utter keeps a list in `~/.utter/state/paste-offers.json`: the
+app's ID, a count and your answer, never any text.
+
+A change in System Settings works at once, without a restart. One case it cannot see: with a floating window such as Spotlight open over an app
+you chose, macOS can drop the paste without telling utter. *Copy last transcript* in the
+menu gets your words back. If you allowed utter before updating to 27.3, nothing changes for you.
+
+**Older macOS:** switch utter on under Privacy & Security > Accessibility. That lets an app
+press keys and click for you in every app; utter only presses ⌘V.
+
+After allowing Input Monitoring (or, before macOS 27.3, Accessibility), run `utter restart`: macOS tells a
 running app about these two only when it starts again.
 
 **Settings:** `dictation` (on), `dictation_key` (`right_option`), `dictation_mode`
@@ -329,8 +419,8 @@ Dictation in particular:
 - **The trigger key does nothing** (utter's icon shows a warning): Input Monitoring is off, or was switched on after utter
   started. Switch utter on under System Settings > Privacy & Security > Input
   Monitoring, then `utter restart`.
-- **The text only lands on the clipboard:** the same for Accessibility (also under
-  Privacy & Security, not the Accessibility item in the sidebar), then `utter restart`.
+- **"Copied: press ⌘V to paste":** utter may not paste into that app. Click *Let utter
+  paste in …* in utter's menu, then follow [Pasting](#pasting).
 - **"Not dictating into a password field" everywhere:** another app has turned on
   secure keyboard input, for example Terminal's Secure Keyboard Entry (Terminal menu);
   turn it off there.
@@ -342,7 +432,7 @@ Dictation in particular:
   - *The mic changed while recording*: macOS switched the input (for example AirPods connected); dictate again.
   - *Heard but no speech detected*: the mic works, but no words were found; speak closer or louder.
 - `utter status` shows `dictation  on — Microphone ✓ · Input Monitoring ✓ ·
-  Accessibility ✓` when all three are allowed.
+  pasting ✓` when all three are allowed.
 
 **Notifications.** When utter has a problem (a broken settings file, a model that fails
 to load, a worker that keeps crashing), macOS shows a notification, at most once per

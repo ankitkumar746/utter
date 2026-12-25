@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+use utter_app::menu::Pane;
 use utter_app::permissions::Permissions;
 
 use crate::setup_cmd::{Perm, PermissionHelper};
@@ -14,6 +15,8 @@ pub struct AppHelper {
     app: PathBuf,
     state_dir: PathBuf,
     nonce: String,
+    /// macOS shows no window for these, so their Settings page is opened (27.3).
+    open_settings: bool,
 }
 
 impl AppHelper {
@@ -29,6 +32,7 @@ impl AppHelper {
             app,
             state_dir,
             nonce,
+            open_settings: utter_app::macos::app_access::available(),
         })
     }
 
@@ -52,11 +56,25 @@ impl AppHelper {
 
 impl PermissionHelper for AppHelper {
     fn request(&mut self, p: Perm) {
+        let mut page = None;
         match p {
-            Perm::InputMonitoring => self.open("input-monitoring", false),
-            Perm::Accessibility => self.open("accessibility", false),
+            Perm::InputMonitoring => {
+                self.open("input-monitoring", false);
+                page = Some(Pane::InputMonitoring);
+            }
+            Perm::Accessibility => {
+                self.open("accessibility", false);
+                page = Some(Pane::Accessibility);
+            }
             // The helper keeps the microphone open only until macOS's window is answered.
             Perm::Microphone => self.open("microphone", false),
+        }
+        if self.open_settings
+            && let Some(page) = page
+        {
+            // The request first: it puts utter in the page's list.
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let _ = Command::new("/usr/bin/open").arg(page.url()).status();
         }
     }
 

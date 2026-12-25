@@ -11,6 +11,7 @@ mod config_cmd;
 mod doctor_cmd;
 mod history_cmd;
 mod log_cmd;
+mod look;
 mod models_cmd;
 mod peer;
 mod permits;
@@ -45,6 +46,17 @@ enum Cmd {
         /// Tags the check result for the setup that asked.
         #[arg(long)]
         nonce: String,
+    },
+    /// The small window that offers to let utter paste in one more app (started by the
+    /// daemon, not by people).
+    #[command(hide = true)]
+    PasteOffer {
+        /// The app's name.
+        #[arg(long)]
+        app: String,
+        /// The second and last time for this app.
+        #[arg(long)]
+        last: bool,
     },
     /// Runs the daemon in the foreground (the login service starts it this way).
     #[command(hide = true)]
@@ -83,6 +95,13 @@ enum Cmd {
     Setup {
         /// Answer yes to every step (a model licence is still only accepted at a
         /// terminal).
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Removes utter from this Mac: the login service, its permissions, the app, this
+    /// command, and `~/.utter` with your models, settings and recordings. Asks first.
+    Uninstall {
+        /// Do not ask (the signing keychain is kept).
         #[arg(long)]
         yes: bool,
     },
@@ -165,7 +184,7 @@ enum ServiceCmd {
     /// The same as `utter disable`.
     Uninstall,
     /// Points an installed login service at this program without starting it (used by
-    /// `just install`).
+    /// `scripts/bundle.sh`).
     #[command(hide = true)]
     Refresh,
     /// Shows whether utter starts at login and whether it is running.
@@ -292,6 +311,7 @@ fn main() -> ExitCode {
         }
         Some(Cmd::Worker { .. }) => run_worker(),
         Some(Cmd::PermissionsHelper { ask, nonce }) => permissions_helper(&ask, &nonce),
+        Some(Cmd::PasteOffer { app, last }) => paste_offer(&app, last),
         Some(Cmd::Daemon { launchd, headless }) => run_daemon(launchd, headless),
         Some(Cmd::Models { cmd }) => run_models(cmd),
         Some(Cmd::Log { tail, follow, json }) => {
@@ -307,12 +327,15 @@ fn main() -> ExitCode {
         Some(Cmd::Service {
             cmd: ServiceCmd::Status { json },
         }) => status(json),
+        Some(Cmd::Uninstall { yes }) => uninstall(yes),
+        Some(Cmd::Service {
+            cmd: ServiceCmd::Refresh,
+        }) => refresh_service(),
         Some(Cmd::Service { cmd }) => with_service(|svc, io| match cmd {
             ServiceCmd::Install => svc.install(io),
             ServiceCmd::Uninstall => svc.uninstall(io),
-            ServiceCmd::Refresh => svc.refresh(io),
-            // Answered above, as `utter status`.
-            ServiceCmd::Status { .. } => Ok(()),
+            // Answered above.
+            ServiceCmd::Refresh | ServiceCmd::Status { .. } => Ok(()),
         }),
         Some(Cmd::Config { cmd }) => run(|home, io| match cmd {
             ConfigCmd::Get { key } => config_cmd::get(home, &key, io),
@@ -528,6 +551,39 @@ fn with_service(
     })
 }
 
+/// `utter service refresh`: on a new Mac there is no `~/.utter` yet, and nothing to do.
+fn refresh_service() -> ExitCode {
+    run(|home, io| {
+        service::require_default_home(home)?;
+        service_parts()?.service(home).refresh(io)
+    })
+}
+
+/// `utter uninstall`: the script `just uninstall` runs, carried in this program so that
+/// the source folder is not needed. bash takes this process over with the whole script in
+/// memory, so it can remove the app this program is in.
+fn uninstall(yes: bool) -> ExitCode {
+    use std::os::unix::process::CommandExt;
+    let failed = uninstall_command(yes, cfg!(debug_assertions)).exec();
+    finish(Err(cmd::CmdError(format!(
+        "cannot run /bin/bash: {failed}"
+    ))))
+}
+
+/// What `utter uninstall` runs.
+fn uninstall_command(yes: bool, debug_build: bool) -> std::process::Command {
+    const SCRIPT: &str = include_str!("../../../scripts/uninstall.sh");
+    let mut bash = std::process::Command::new("/bin/bash");
+    // -p: no functions or start-up file from the environment.
+    bash.args(["-p", "-c", SCRIPT, "utter uninstall"])
+        .args(yes.then_some("--yes"));
+    if !debug_build {
+        // Only tests may point the script at stand-ins.
+        bash.env_remove("UTTER_TEST_DIR");
+    }
+    bash
+}
+
 /// `utter status` (and its other name, `utter service status`).
 fn status(json: bool) -> ExitCode {
     use std::io::IsTerminal;
@@ -595,6 +651,7 @@ fn run_models(cmd: ModelsCmd) -> ExitCode {
         interactive,
         base: None,
         engine: utter_engine::ENGINE_VERSION,
+        look: look::Look::PLAIN,
     };
     let result = match cmd {
         ModelsCmd::List { json } => models_cmd::list(&mut ctx, json),
@@ -614,6 +671,7 @@ fn run_setup(yes: bool) -> ExitCode {
         let interactive = stdin.is_terminal() && std::io::stderr().is_terminal();
         let mut input = stdin.lock();
         let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
+        let out_is_terminal = out.is_terminal();
         let mut ctx = models_cmd::Ctx {
             home: &home,
             list: utter_core::models::LIST,
@@ -623,6 +681,7 @@ fn run_setup(yes: bool) -> ExitCode {
             interactive,
             base: None,
             engine: utter_engine::ENGINE_VERSION,
+            look: look::Look::new(out_is_terminal),
         };
         let parts = match service::require_default_home(&home) {
             Ok(()) => Some(service_parts()?),
@@ -660,6 +719,7 @@ fn run_setup(yes: bool) -> ExitCode {
                 .map(|h| h as &mut dyn setup_cmd::PermissionHelper),
             dictation: utter_core::config::load_config(&home.config_file())
                 .map_or(true, |c| c.dictation),
+            chosen_apps: utter_app::macos::app_access::available(),
             running: doctor_cmd::trusted_permissions(&home, running_before),
             restart: running_before.then_some(
                 &mut restart as &mut dyn FnMut(&mut cmd::Out<'_>) -> Result<(), cmd::CmdError>,
@@ -716,6 +776,16 @@ fn permissions_helper(ask: &str, nonce: &str) -> ExitCode {
     match run(ask, &home.state_dir(), nonce) {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::from(1),
+    }
+}
+
+/// `utter paste-offer`: the answer is the exit code (see utter_app::other_app).
+fn paste_offer(app: &str, last: bool) -> ExitCode {
+    use utter_app::other_app::{Offer, short_name};
+    let offer = if last { Offer::Last } else { Offer::First };
+    match utter_app::macos::ask::show_offer(&offer.words(&short_name(app))) {
+        Some(answer) => ExitCode::from(answer.code()),
+        None => ExitCode::FAILURE,
     }
 }
 
@@ -967,6 +1037,20 @@ async fn daemon_exit(
 /// as on: a failure to start is exactly when the user needs to hear.
 fn notifications_on(config_file: &std::path::Path) -> bool {
     utter_core::config::load_config(config_file).map_or(true, |c| c.notifications)
+}
+
+#[cfg(test)]
+mod uninstall_tests {
+    #[test]
+    fn only_a_debug_build_passes_the_test_folder_on() {
+        let removed = |debug_build| {
+            super::uninstall_command(true, debug_build)
+                .get_envs()
+                .any(|(name, value)| name == "UTTER_TEST_DIR" && value.is_none())
+        };
+        assert!(removed(false), "a release build always works on this Mac");
+        assert!(!removed(true));
+    }
 }
 
 #[cfg(test)]

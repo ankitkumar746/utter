@@ -18,11 +18,12 @@ use super::awake::Awake;
 use super::keytap::{self, TapError, TriggerKey};
 use super::mic::{Feed, Mic};
 use super::pasteboard::General;
-use super::post::Keys;
+use super::post::{Keys, Went};
 use super::{session, sounds};
 use crate::dictation::{Env, Event, FAIL_ICON, Flow, MicError, Sound};
 use crate::indicator::{self, Show};
-use crate::menu::Dictation as MenuDictation;
+use crate::menu::{Dictation as MenuDictation, Pane};
+use crate::other_app::{Answer, App, Offer, Offers};
 use crate::output::{Pasteboard, Poster};
 use crate::permissions::{self, Grant, Permissions};
 use crate::ptt::{Counts, Input};
@@ -192,6 +193,10 @@ struct Running {
     awake: Option<Awake>,
     /// The failure whose message timer is set.
     message_for: Option<Instant>,
+    /// The app the last dictation could not be pasted in, for the menu.
+    other_app: Option<App>,
+    /// The apps utter offered to add.
+    offers: Offers,
 }
 
 thread_local! {
@@ -229,6 +234,7 @@ fn handle(event: Event) {
     {
         return;
     }
+    let mut offer = None;
     let failed_now = RUNNING.with(|r| {
         let mut r = r.borrow_mut();
         let r = r.as_mut()?;
@@ -236,6 +242,22 @@ fn handle(event: Event) {
         let was_recent = r.flow.recent_failure(now);
         let was_active = r.flow.key_active();
         r.flow.handle(&mut r.env, event, now);
+        match r.env.keys.take_went() {
+            Some(Went::Sent) => r.other_app = None,
+            Some(Went::NotIn(app)) => {
+                // Only to someone who chose some apps: the others copy on purpose.
+                if let Some(app) = &app
+                    && super::app_access::some_app()
+                {
+                    offer = r
+                        .offers
+                        .dictated(&app.id, !super::ask::offer_open())
+                        .map(|which| (app.clone(), which));
+                }
+                r.other_app = app;
+            }
+            None => {}
+        }
         let active = r.flow.key_active();
         r.active.store(active, Ordering::SeqCst);
         if !r.flow.latched() {
@@ -268,12 +290,37 @@ fn handle(event: Event) {
     };
     super::tray::refresh();
     refresh_indicator();
+    if let Some((app, which)) = offer {
+        let name = app.name.clone();
+        super::ask::offer(&name, which, move |answer| {
+            offer_answered(&app, which, answer)
+        });
+    }
     if let Some(after) = new_message {
         super::indicator::after_main(after, refresh_indicator);
     }
     if failed_now == Some(true) {
         // Calm the icon down once the failure is no longer recent.
         super::indicator::after_main(FAIL_ICON, super::tray::refresh);
+    }
+}
+
+/// The user answered the offer to let utter paste in `app`; `None`: its window could not
+/// be shown (main thread).
+fn offer_answered(app: &App, which: Offer, answer: Option<Answer>) {
+    RUNNING.with(|r| {
+        if let Ok(mut r) = r.try_borrow_mut()
+            && let Some(r) = r.as_mut()
+        {
+            match answer {
+                Some(answer) if answer.never => r.offers.never(&app.id),
+                Some(_) => {}
+                None => r.offers.not_shown(&app.id, which),
+            }
+        }
+    });
+    if answer.is_some_and(|a| a.open) {
+        super::tray::open_pane(Pane::Accessibility);
     }
 }
 
@@ -324,6 +371,8 @@ pub fn menu_state() -> MenuDictation {
                 .granted
                 .as_ref()
                 .is_none_or(|g| g.post_events != Grant::Denied),
+            chosen_apps: super::app_access::available(),
+            other_app: r.other_app.as_ref().map(|app| app.name.clone()),
             mic: r.env.mic.name(),
         },
         None => MenuDictation {
@@ -349,7 +398,10 @@ pub(crate) fn granted() -> Permissions {
         },
         // macOS only says granted or not (not whether it has asked).
         input_monitoring: yes_no(objc2_core_graphics::CGPreflightListenEventAccess()),
-        post_events: yes_no(objc2_core_graphics::CGPreflightPostEventAccess()),
+        // In every app, or in the apps the user chose (macOS 27.3).
+        post_events: yes_no(
+            objc2_core_graphics::CGPreflightPostEventAccess() || super::app_access::some_app(),
+        ),
     }
 }
 
@@ -411,11 +463,13 @@ pub fn start(
             to,
             rt,
             pasteboard: General,
-            keys: Keys,
+            keys: Keys::default(),
         },
         key,
         active,
         watch,
+        offers: Offers::load(&state_dir),
+        other_app: None,
         state_dir,
         granted: None,
         settings: first.dictation,

@@ -1,6 +1,7 @@
 //! The macOS side: thin calls, no decisions. Safe calls only (plan C10).
 
-mod ask;
+pub mod app_access;
+pub mod ask;
 pub mod awake;
 pub mod dictation;
 pub mod indicator;

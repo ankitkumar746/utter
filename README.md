@@ -20,7 +20,7 @@ through a small private API.
 
 - Runs only on Macs with Apple Silicon; no Intel, Windows or Linux.
 - English only: the speech models utter offers today are English.
-- No prebuilt download: you build it from source (five commands, below).
+- No prebuilt download: you build it from source (one command, below).
 - `utter transcribe` takes WAV files (16 kHz, mono, 16-bit, up to about 5 minutes); other
   formats need converting first.
 
@@ -28,24 +28,26 @@ through a small private API.
 
 - A Mac with Apple Silicon, 8 GB of memory or more. Tested on macOS 27; the oldest
   supported version is not established yet.
-- About 1.5 GB of disk for a speech model, plus about 3 GB while building.
-- Xcode command line tools (`xcode-select --install`), [Homebrew](https://brew.sh) and
-  [Rust](https://rustup.rs). The exact Rust version is pinned in `rust-toolchain.toml`
-  and installed on the first build.
+- About 1.5 GB of disk for a speech model, plus about 1 GB for building utter.
+- Apple's command line tools (`xcode-select --install`) and [Homebrew](https://brew.sh).
+  The installer offers to add the other two build tools, cmake and Rust.
 
 ## Install
 
 ```sh
-git clone https://github.com/ankitkumar746/utter.git && cd utter
-brew bundle          # build tools: cmake, just, cargo-deny, cargo-about
-just signing-setup   # once: a code-signing identity that never leaves your Mac
-just install         # builds and signs ~/Applications/utter.app
-utter setup          # checks the Mac, downloads the model, asks for permissions, starts utter at login
+git clone https://github.com/ankitkumar746/utter.git
+cd utter
+./install.sh
 ```
 
-`utter setup` asks before each step. utter is a signed app so that macOS remembers the
-permissions you give it across updates; [the guide](docs/guide.md#installing-updating-removing)
-explains each step.
+The installer first says what it will do, and asks before it starts. It builds utter (the
+first time takes several minutes), puts it in your Applications folder, and starts the
+setup, which downloads the speech model and helps you allow utter in macOS. Building also
+downloads the libraries utter is built from.
+
+It also asks you to choose a password, at least 8 characters long. Keep it: each update asks
+for it. [The guide](docs/guide.md#installing-updating-removing) says why, and explains each
+step. If the installer stops, solve what it says and run `./install.sh` again.
 
 ## Try it
 
@@ -78,6 +80,7 @@ The first request loads the model (a few seconds); after that, replies are quick
 | `utter history list` | Your last 3 dictations (kept so you can look back; `keep_recordings 0` keeps none) |
 | `utter stop` / `utter start` / `utter restart` | Stops or starts utter (it also starts at every login) |
 | `utter doctor` | Finds problems and says how to fix each |
+| `utter uninstall` | Removes utter and everything it stored; asks first |
 
 Every command has `--help`, and commands that print data take `--json`. While utter runs,
 its menu bar icon shows its state, copies your last dictation, and quits it.
@@ -105,7 +108,7 @@ Dictation needs three macOS permissions, which `utter setup` asks for:
 |---|---|
 | Microphone | to record while you dictate |
 | Input Monitoring | to notice the trigger key (never which other keys you type) |
-| Accessibility | to press ⌘V once per dictation; without it the text is left on the clipboard |
+| Pasting (optional on macOS 27.3 and later) | to press ⌘V once per dictation; without it your words are copied and you press ⌘V. macOS 27.3 calls it "System & App Protection Override", older versions "Accessibility" |
 
 **The trigger key does nothing?** Switch utter on under System Settings › Privacy &
 Security › Input Monitoring, then run `utter restart`. More in
@@ -140,14 +143,25 @@ app; [openapi.json](docs/openapi.json) describes it for tools.
 
 ## Update and uninstall
 
+To update, run this in the `utter` folder you cloned. It restarts utter if it is running:
+
 ```sh
-git pull && just install   # update (restarts utter if it is running)
-just uninstall             # removes utter, its permissions and ~/.utter (asks about the signing keychain)
+git pull && ./install.sh
 ```
+
+To remove utter, its permissions, and everything it stored (models, settings, recent
+dictations):
+
+```sh
+utter uninstall
+```
+
+It lists what goes and asks first. You do not need the cloned folder for it.
 
 ## Building and checking
 
 ```sh
+brew bundle  # the developer tools: just, cargo-deny, cargo-about (and cmake)
 just hooks   # once after cloning: run the checks before every push
 just check   # formatting, lints, tests, dependency licences, accuracy
 ```

@@ -49,8 +49,8 @@ pub fn show(phase: Option<Phase>, failed_recently: bool, words: bool) -> Show {
         Some(Phase::Transcribing) => Show::Transcribing,
         Some(Phase::Failed(f)) if failed_recently => Show::Message {
             text: crate::menu::failure_text(f),
-            // The text was typed; only the clipboard was not put back.
-            failed: f != Failure::ClipboardNotRestored,
+            // The text was typed (only the clipboard was not put back) or copied.
+            failed: !matches!(f, Failure::ClipboardNotRestored | Failure::Copied),
         },
         Some(Phase::Failed(_)) => Show::Hidden,
     }
@@ -360,6 +360,17 @@ mod tests {
             assert!(failed, "{f:?}");
             assert_eq!(text, crate::menu::failure_text(f));
         }
+    }
+
+    #[test]
+    fn copied_text_is_not_shown_as_a_failure() {
+        assert_eq!(
+            show(Some(Phase::Failed(Failure::Copied)), true, false),
+            Show::Message {
+                text: "Copied: press ⌘V to paste",
+                failed: false
+            }
+        );
     }
 
     #[test]

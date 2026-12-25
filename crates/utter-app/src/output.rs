@@ -85,18 +85,53 @@ pub trait Pasteboard {
     fn clear(&mut self);
 }
 
+/// Where macOS lets utter press keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    /// In every app (allowed before macOS 27.3, or "Override System Protections").
+    Everywhere,
+    /// In the app in front, which the user chose ("Choose Apps", macOS 27.3).
+    ThisApp,
+    /// Not in the app in front.
+    No,
+}
+
+impl Reach {
+    /// From macOS's two answers; the second is asked only when the first is no.
+    pub fn of(everywhere: bool, this_app: impl FnOnce() -> bool) -> Reach {
+        if everywhere {
+            Reach::Everywhere
+        } else if this_app() {
+            Reach::ThisApp
+        } else {
+            Reach::No
+        }
+    }
+}
+
+/// What became of a ⌘V.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Press {
+    /// Sent.
+    Sent,
+    /// Not sent: the user moved to an app utter may not press keys in.
+    NotAllowed,
+    /// Not sent: a password field has focus, the screen is locked, or it failed.
+    Refused,
+}
+
 /// Presses keys for utter.
 pub trait Poster {
-    /// Whether macOS lets utter press keys (Accessibility).
+    /// Whether macOS lets utter press keys in the app in front.
     fn may_post(&self) -> bool;
-    /// Presses ⌘V; false if it could not.
-    fn command_v(&self) -> bool;
+    /// Presses ⌘V, unless something changed since the last look.
+    fn command_v(&self) -> Press;
 }
 
 /// Why the text was not typed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
-    /// No Accessibility permission: the text is on the clipboard instead.
+    /// utter may not press keys in this app: the text is on the clipboard instead.
     NoPostAccess,
     /// The clipboard changed between utter's write and ⌘V: nothing pasted, and the
     /// other content is left alone.
@@ -215,13 +250,31 @@ impl Output {
         if pb.change_count() != written {
             return Pasted::NotDelivered(Reason::ClipboardChanged);
         }
-        if !post.command_v() {
-            self.pending = Some((written, saved));
-            self.restore(pb);
-            return Pasted::NotDelivered(Reason::PostFailed);
+        match post.command_v() {
+            Press::Sent => {
+                self.pending = Some((written, saved));
+                Pasted::Typed
+            }
+            Press::NotAllowed => {
+                pb.write_text(text, false);
+                Pasted::OnClipboard(Reason::NoPostAccess)
+            }
+            // Never a normal copy here: a password field may have focus.
+            Press::Refused => {
+                match saved {
+                    After::Restore(_) => {
+                        self.pending = Some((written, saved));
+                        if self.restore(pb) == Some(Restored::NotSaved) {
+                            pb.clear();
+                        }
+                    }
+                    // The old clipboard was never read, so there is nothing to put back.
+                    After::Keep(_) if pb.change_count() == written => pb.clear(),
+                    After::Keep(_) => {}
+                }
+                Pasted::NotDelivered(Reason::PostFailed)
+            }
         }
-        self.pending = Some((written, saved));
-        Pasted::Typed
     }
 
     /// Puts `text` on the clipboard only (`dictation_output = "clipboard"`).
@@ -346,14 +399,14 @@ mod tests {
 
     struct Keys {
         allowed: bool,
-        works: bool,
+        press: Press,
         pressed: Cell<u32>,
     }
 
     fn keys() -> Keys {
         Keys {
             allowed: true,
-            works: true,
+            press: Press::Sent,
             pressed: Cell::new(0),
         }
     }
@@ -362,9 +415,9 @@ mod tests {
         fn may_post(&self) -> bool {
             self.allowed
         }
-        fn command_v(&self) -> bool {
+        fn command_v(&self) -> Press {
             self.pressed.set(self.pressed.get() + 1);
-            self.works
+            self.press
         }
     }
 
@@ -380,6 +433,14 @@ mod tests {
             ("public.png".into(), vec![0x89, b'P', b'N', b'G', 1, 2, 3]),
             ("public.tiff".into(), vec![b'I', b'I', 42, 0]),
         ])
+    }
+
+    #[test]
+    fn one_app_is_asked_about_only_without_the_wider_permission() {
+        let unasked = || -> bool { panic!("already allowed everywhere") };
+        assert_eq!(Reach::of(true, unasked), Reach::Everywhere);
+        assert_eq!(Reach::of(false, || true), Reach::ThisApp);
+        assert_eq!(Reach::of(false, || false), Reach::No);
     }
 
     #[test]
@@ -450,10 +511,63 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_key_press_puts_the_clipboard_back_at_once() {
+    fn moving_to_an_app_not_allowed_just_before_the_paste_leaves_a_plain_copy() {
+        for keep in [false, true] {
+            let mut pb = Fake::holding(vec![plain("mine")]);
+            let post = Keys {
+                press: Press::NotAllowed,
+                ..keys()
+            };
+            let mut out = Output::default();
+            let pasted = if keep {
+                out.paste_and_keep(&mut pb, &post, "hello")
+            } else {
+                out.paste(&mut pb, &post, "hello")
+            };
+            assert_eq!(pasted, Pasted::OnClipboard(Reason::NoPostAccess));
+            assert_eq!(pb.text(), Some(&b"hello"[..]));
+            assert!(!pb.transient, "a normal copy the user can paste anywhere");
+            assert!(!out.restore_pending());
+        }
+    }
+
+    #[test]
+    fn a_refused_key_press_leaves_no_copy_with_type_and_copy_either() {
+        let mut pb = Fake::holding(vec![plain("mine")]);
+        let post = Keys {
+            press: Press::Refused,
+            ..keys()
+        };
+        let mut out = Output::default();
+        assert_eq!(
+            out.paste_and_keep(&mut pb, &post, "hello"),
+            Pasted::NotDelivered(Reason::PostFailed)
+        );
+        assert_eq!(pb.text(), None, "a password field may have focus");
+        assert!(!out.restore_pending());
+    }
+
+    #[test]
+    fn a_refused_key_press_leaves_no_copy_when_the_clipboard_was_not_saved() {
+        let mut pb = Fake::holding(vec![plain("mine")]);
+        pb.unreadable = true;
+        let post = Keys {
+            press: Press::Refused,
+            ..keys()
+        };
+        let mut out = Output::default();
+        assert_eq!(
+            out.paste(&mut pb, &post, "hello"),
+            Pasted::NotDelivered(Reason::PostFailed)
+        );
+        assert_eq!(pb.text(), None);
+    }
+
+    #[test]
+    fn a_refused_key_press_puts_the_clipboard_back_at_once() {
         let mut pb = Fake::holding(vec![image()]);
         let post = Keys {
-            works: false,
+            press: Press::Refused,
             ..keys()
         };
         let mut out = Output::default();

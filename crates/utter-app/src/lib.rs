@@ -12,6 +12,7 @@ pub mod live;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod menu;
+pub mod other_app;
 pub mod output;
 pub mod permissions;
 pub mod ptt;

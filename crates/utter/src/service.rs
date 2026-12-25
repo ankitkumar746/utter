@@ -221,7 +221,7 @@ impl Service<'_> {
         Ok(())
     }
 
-    /// `utter service refresh` (run by `just install`): when the login service is
+    /// `utter service refresh` (run by `scripts/bundle.sh`): when the login service is
     /// installed, points it at this program; never starts or stops utter.
     pub fn refresh(&self, io: &mut Out<'_>) -> Result<(), CmdError> {
         let mut changed = false;
@@ -315,7 +315,7 @@ impl Service<'_> {
         Ok(())
     }
 
-    /// `utter service uninstall` (used by `just uninstall`): utter stops now and no
+    /// `utter service uninstall`: utter stops now and no
     /// longer starts at login.
     pub fn uninstall(&self, io: &mut Out<'_>) -> Result<(), CmdError> {
         if self.loaded()?.is_some() {
@@ -699,7 +699,7 @@ pub fn check_program(program: &Path, signature: &dyn Signature) -> Result<(), Cm
     }
     if real.components().any(|c| c.as_os_str() == "target") {
         return Err(CmdError(format!(
-            "{} is a development build; install utter with `just install` and run that one",
+            "{} is a development build; install utter with `./install.sh` and run that one",
             real.display()
         )));
     }
@@ -714,13 +714,13 @@ pub fn check_program(program: &Path, signature: &dyn Signature) -> Result<(), Cm
     }
     let Some(bundle) = bundle_of(&real) else {
         return Err(CmdError(format!(
-            "{} is not inside utter.app; install utter with `just install` and run that one",
+            "{} is not inside utter.app; install utter with `./install.sh` and run that one",
             real.display()
         )));
     };
     signature
         .verify(bundle)
-        .map_err(|e| CmdError(format!("{e}; install utter again with `just install`")))?;
+        .map_err(|e| CmdError(format!("{e}; install utter again with `./install.sh`")))?;
     Ok(())
 }
 
@@ -1370,7 +1370,7 @@ mod tests {
         let dev = target.join("utter");
         std::fs::write(&dev, b"x").expect("dev");
         let dev = std::fs::canonicalize(&dev).expect("real");
-        assert!(check_program(&dev, &SignedOk).is_err_and(|e| e.0.contains("just install")));
+        assert!(check_program(&dev, &SignedOk).is_err_and(|e| e.0.contains("./install.sh")));
         check_program(&s.program, &SignedOk).expect("a private folder is fine");
         let odd: PathBuf = {
             use std::os::unix::ffi::OsStringExt;
@@ -1398,7 +1398,7 @@ mod tests {
         let bare = std::fs::canonicalize(&bare).expect("real");
         assert!(check_program(&bare, &SignedOk).is_err_and(|e| e.0.contains("utter.app")));
         assert!(check_program(&s.program, &SignedBad).is_err_and(|e| {
-            e.0.contains("signature does not match") && e.0.contains("just install")
+            e.0.contains("signature does not match") && e.0.contains("./install.sh")
         }));
     }
 

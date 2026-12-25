@@ -19,7 +19,7 @@ fmt:
 # Lints, with warnings treated as errors; scripts are syntax-checked.
 lint:
     cargo clippy --workspace --all-targets -- -D warnings
-    for f in scripts/*.sh; do /bin/bash -n "$f" || exit 1; done
+    for f in install.sh scripts/*.sh; do /bin/bash -n "$f" || exit 1; done
 
 # Unit and integration tests (no real model needed).
 test:
@@ -58,16 +58,18 @@ model-memory-free:
         exit 1
     fi
 
-# Build, sign and install ~/Applications/utter.app (what the login service runs), link
-# ~/.cargo/bin/utter to it, and restart a running utter. Needs `just signing-setup` once;
-# macOS asks for the signing keychain's password.
+# Build, sign and install utter.app (in /Applications, or ~/Applications when you cannot
+# write there), link the `utter` command to it, and restart a running utter. Needs
+# `just signing-setup` once; macOS asks for the signing keychain's password. New users run
+# ./install.sh instead, which does all of it.
 install:
     scripts/bundle.sh
 
 # Remove utter: login service, permissions, app, command link and ~/.utter (models,
-# settings, history, client tokens). Asks before deleting the signing keychain.
-uninstall:
-    scripts/uninstall.sh
+# settings, history, client tokens). Asks first, and again about the signing keychain. The
+# same as `utter uninstall`; works when the app is already gone. `--yes` asks nothing.
+uninstall *args:
+    scripts/uninstall.sh {{args}}
 
 # One-time: create utter's code-signing identity in its own keychain (asks for a new
 # password). See docs/development.md.

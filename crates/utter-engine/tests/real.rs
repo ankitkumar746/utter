@@ -6,8 +6,9 @@
 
 #![cfg(feature = "real-engine")]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use utter_engine::transcribe_cpp::TranscribeCpp;
 use utter_engine::{Engine, EngineError, JobOptions, LoadSpec};
@@ -48,18 +49,36 @@ fn spec(vad: Option<PathBuf>) -> LoadSpec {
     }
 }
 
+/// `say` into a file. It normally takes about a second, but once in a while macOS never
+/// answers it: then it is ended and tried again.
+fn say(aiff: &Path, text: &str) {
+    for _ in 0..3 {
+        let mut say = Command::new("/usr/bin/say")
+            .arg("-o")
+            .arg(aiff)
+            .arg(text)
+            .spawn()
+            .expect("say");
+        let end = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < end {
+            if let Some(status) = say.try_wait().expect("say") {
+                assert!(status.success());
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        say.kill().expect("end say");
+        say.wait().expect("end say");
+    }
+    panic!("`say` did not answer three times");
+}
+
 /// Speaks `text` with `say` and returns 16 kHz mono 16-bit samples.
 fn speak(text: &str) -> Vec<i16> {
     let dir = tempfile::tempdir().expect("tempdir");
     let aiff = dir.path().join("s.aiff");
     let wav = dir.path().join("s.wav");
-    let ok = Command::new("/usr/bin/say")
-        .args(["-o"])
-        .arg(&aiff)
-        .arg(text)
-        .status()
-        .expect("say");
-    assert!(ok.success());
+    say(&aiff, text);
     let ok = Command::new("/usr/bin/afconvert")
         .args(["-f", "WAVE", "-d", "LEI16@16000", "-c", "1"])
         .arg(&aiff)
