@@ -575,7 +575,14 @@ fn model_steps(
         ),
     )?;
     let mut done = "Already downloaded";
-    if !utter_core::download::is_verified(ctx.home, entry) {
+    // The silence detector counts too: without it silence is not cut out.
+    let there = match models_cmd::files(ctx.list, ctx.engine, id) {
+        Ok(files) => files
+            .iter()
+            .all(|e| utter_core::download::is_verified(ctx.home, e)),
+        Err(_) => utter_core::download::is_verified(ctx.home, entry),
+    };
+    if !there {
         match get_model(ctx, yes, mac, entry)? {
             Some(Done::Downloaded) => done = "Downloaded, checked",
             Some(_) => done = "Found on disk and checked",
@@ -630,18 +637,7 @@ fn get_model(
             return Ok(None);
         }
     } else {
-        say(ctx, PAD, "\nIts licences (utter does not redistribute it):")?;
-        for e in &pending {
-            let what = if e.kind == Kind::Speech {
-                "the speech model"
-            } else {
-                "the small part that finds silence"
-            };
-            say(ctx, "    ", &format!("{}, for {what}", e.licence))?;
-            let url = ctx.look.grey(e.licence_url);
-            say(ctx, "    ", &url)?;
-        }
-        writeln!(ctx.out)?;
+        show_licences(ctx, &pending)?;
         if !ctx.interactive {
             say(
                 ctx,
@@ -684,6 +680,27 @@ fn get_model(
         }
     }
     Ok(speech)
+}
+
+/// Shows the licences on the side the question is on, so that nobody accepts what they did
+/// not see (as with `utter setup > setup.log`).
+fn show_licences(ctx: &mut Ctx<'_>, pending: &[&Entry]) -> Result<(), CmdError> {
+    let mut text = format!("\n{PAD}Its licences (utter does not redistribute it):\n");
+    for e in pending {
+        let what = if e.kind == Kind::Speech {
+            "the speech model"
+        } else {
+            "the small part that finds silence"
+        };
+        let url = ctx.look.grey(e.licence_url);
+        text += &format!("{PAD}  {}, for {what}\n{PAD}  {url}\n", e.licence);
+    }
+    if ctx.interactive {
+        writeln!(ctx.err, "{text}")?;
+    } else {
+        writeln!(ctx.out, "{text}")?;
+    }
+    Ok(())
 }
 
 /// The answer to a question; `None` at the end of input (Ctrl-D).
@@ -833,9 +850,6 @@ mod tests {
         for said in [
             "m-small",
             "uses it for your dictation",
-            "Model Licence",
-            "https://example.com/l",
-            "MIT",
             "✓ Downloaded, checked, and set as your model",
         ] {
             assert!(r.out.contains(said), "{said}: {}", r.out);
@@ -873,6 +887,37 @@ mod tests {
             "{}",
             r.out
         );
+    }
+
+    #[test]
+    fn the_licences_are_shown_where_the_question_is() {
+        // As with `utter setup > setup.log`: only the question's side is on screen.
+        let (_d, home) = home();
+        let r = run(&home, "y\n\n", true, false, MAC, true);
+        r.result.expect("setup");
+        let question = r.err.find("Accept the licences").expect("asked");
+        for said in ["Model Licence", "https://example.com/l", "MIT"] {
+            let at = r.err.find(said);
+            assert!(at.is_some_and(|at| at < question), "{said}: {}", r.err);
+        }
+    }
+
+    #[test]
+    fn a_missing_silence_detector_is_downloaded_again() {
+        let (_d, home) = home();
+        run(&home, "y\n\n", true, false, MAC, true)
+            .result
+            .expect("setup");
+        let list = test_list();
+        let vad = list
+            .iter()
+            .find(|e| e.kind == Kind::SilenceDetector)
+            .expect("vad");
+        std::fs::remove_file(home.models_dir().join(vad.file)).expect("remove");
+        let r = run(&home, "\n\n", true, false, MAC, true);
+        r.result.expect("setup");
+        assert!(r.err.contains("Download it?"), "{}", r.err);
+        assert!(utter_core::download::is_verified(&home, vad), "{}", r.out);
     }
 
     #[test]

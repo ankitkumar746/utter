@@ -1064,6 +1064,8 @@ fn install_sh_tells_other_code_with_the_same_version_apart() {
             "but different code",
             "1) Install",
         ),
+        // Installed from a folder without git: nobody can tell which is newer.
+        (Some("none"), None, "but different code", "1) Install"),
         (
             Some("not a commit; rm"),
             None,
@@ -1100,7 +1102,7 @@ fn an_install_writes_down_which_code_it_was_built_from() {
     let mac = Mac::new();
     let file = "Applications/utter.app/Contents/Resources/source-id";
     mac.bundle().ok();
-    assert_eq!(mac.read(file), "", "not a git folder");
+    assert_eq!(mac.read(file), "none\n", "not a git folder");
     mac.write("commit", "c0c0c0c0c0c0\n");
     mac.write("version", "1.0.1");
     mac.bundle().ok();

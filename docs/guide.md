@@ -46,6 +46,8 @@ to do before it changes anything:
 |---|---|
 | the same as in this folder | reinstall, uninstall or quit |
 | the same number, but the folder has newer code | update, uninstall or quit |
+| the same number, but the folder has older code | go back to the older code, uninstall or quit |
+| the same number, but the folder has different code | install the folder's code instead, uninstall or quit |
 | older | update, uninstall or quit |
 | newer | reinstall (this goes back to the older version), uninstall or quit |
 

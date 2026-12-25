@@ -113,7 +113,8 @@ assemble() {
     sed "s/@VERSION@/$version/g" "$ROOT/packaging/Info.plist.in" > "$app/Contents/Info.plist"
     cp "$ROOT/packaging/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
     build_id "$exe" > "$app/Contents/Resources/build-id"
-    if [[ -n "${SOURCE:-}" ]]; then echo "$SOURCE" > "$app/Contents/Resources/source-id"; fi
+    # "none": built in a folder without git, so nobody can tell later which code it is.
+    echo "${SOURCE:-none}" > "$app/Contents/Resources/source-id"
     cp "$exe" "$app/Contents/MacOS/utter"
     chmod 755 "$app/Contents/MacOS/utter"
 }
