@@ -59,12 +59,16 @@ jobs:
       - run: just test
 
   dependencies:
-    runs-on: xcode-27
+    # Only reads the dependency tree (for macOS, see deny.toml and about.toml), so it does not
+    # wait for one of GitHub's few Macs.
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Homebrew is there but not on PATH.
+      - run: echo /home/linuxbrew/.linuxbrew/bin >> "$GITHUB_PATH"
       - run: brew install --quiet just cargo-deny cargo-about
       - run: cargo fetch --locked
       - run: just deny
