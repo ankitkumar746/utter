@@ -29,7 +29,9 @@ cd utter
    and says how to get them. If cmake or Rust is missing, it asks, then installs it with
    Homebrew;
 2. makes utter's signing identity (below), and asks you to choose a password for it;
-3. builds utter from the source in this folder. The first time takes several minutes;
+3. builds utter from the source in this folder. The first time takes several minutes. What
+   the compiler says goes to `target/install-build.log`, and is shown only when the build
+   fails;
 4. signs utter. macOS opens a window that asks for the password you just chose. Then it puts
    `utter.app` in your Applications folder, and adds the `utter` command;
 5. starts `utter setup` (below).
@@ -43,8 +45,13 @@ to do before it changes anything:
 | Installed version | Choices |
 |---|---|
 | the same as in this folder | reinstall, uninstall or quit |
+| the same number, but the folder has newer code | update, uninstall or quit |
 | older | update, uninstall or quit |
 | newer | reinstall (this goes back to the older version), uninstall or quit |
+
+The version number changes only with a release. In between, the installer compares the code
+itself (the git commit that utter was built from), so an update is never called "the same". In
+a folder without git, such as a downloaded ZIP file, it can compare only the number.
 
 If it finds a copy in each Applications folder, installing leaves only one. If it cannot remove
 the other, it says so.
@@ -69,16 +76,18 @@ again.
   line to run so that `utter` is found. It never replaces another program called `utter`.
 - Older versions put the app in `~/Applications`. An update moves it, and leaves one copy.
 
-**What `utter setup` does.** It asks before each step:
+**What `utter setup` does.** It makes `~/.utter` (private to you) and a client token for the
+`utter` command itself. Then it goes through:
 
-1. creates `~/.utter` (private to you) and a client token for the `utter` command itself;
-2. offers the default model's download (you accept its licence there; a correct file
-   already in `~/.utter/models` is used without downloading) and makes it the active model;
-3. gets dictation's three permissions, one at a time: you allow the microphone in macOS's
-   window, and switch utter on in System Settings for Input Monitoring and
-   [pasting](#pasting); setup checks each worked, and asks at most three times;
-4. starts utter as a login service. macOS shows a one-time "Background Activity" notice:
-   that is the login service. A utter that was already running is offered one restart.
+1. **Permissions**, one at a time: you switch utter on in System Settings for Input
+   Monitoring, allow the microphone in macOS's window, and allow [pasting](#pasting) if you
+   want it. Press Return for each, or `s` to skip it. Setup checks that each one worked, and
+   asks at most three times.
+2. **Speech model.** One question: whether you accept the licences and want the download.
+   utter then uses that model. A correct file already in `~/.utter/models` is used without
+   downloading.
+3. **Start.** utter starts now and at every login. macOS shows a one-time "Background
+   Activity" notice for that. A utter that was already running is offered one restart.
 
 Over SSH, setup asks nothing and tells you to run `utter setup` at the Mac.
 `utter setup --yes` answers every step except the licence: setup asks for that at a
@@ -98,7 +107,7 @@ cloned folder.
 - If you already moved the app to the Trash, run `scripts/uninstall.sh` in the cloned folder.
   It removes the rest, and still resets the permissions.
 - If macOS does not reset the permissions, it shows how to remove them by hand.
-- It does not remove the folder you cloned (about 3 GB once built) or the build tools from
+- It does not remove the folder you cloned (about 0.6 GB once built) or the build tools from
   Homebrew.
 
 ## The menu bar icon

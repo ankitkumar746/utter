@@ -29,6 +29,9 @@ LOGIN="$HOME/Library/Keychains/login.keychain-db"
 SSL=/usr/bin/openssl
 SECURITY=$(tool /usr/bin/security)
 
+# shellcheck source=scripts/look.sh
+source "$(dirname "$0")/look.sh"
+
 # Passwords never go into a command's arguments (other processes can read those):
 # `security -i` reads the command, password included, on its input instead.
 quote() { local v=${1//\\/\\\\}; printf '%s' "${v//\"/\\\"}"; }
@@ -45,7 +48,7 @@ fi
 
 ask() {
     local a=""
-    printf '%s [y/N] ' "$1"
+    printf '%s%s [y/N] ' "$IN" "$1"
     read -r a || echo
     [[ "$a" == [yY] || "$a" == [yY][eE][sS] ]]
 }
@@ -63,39 +66,36 @@ fi
 choose_password() {
     local try again
     for try in 1 2 3; do
-        [[ $try == 1 ]] || echo "Try again ($try of 3)."
+        [[ $try == 1 ]] || say "Try again ($try of 3)."
         PW="" again=""
-        printf 'Choose a password (at least 8 characters; nothing shows while you type): '
+        printf '%sChoose a password (nothing shows while you type): ' "$IN"
         IFS= read -r -s PW || { echo; return 1; }
         echo
         if [[ ${#PW} -lt 8 ]]; then
-            echo "That is too short: use at least 8 characters."
+            say "That is too short: use at least 8 characters."
             continue
         fi
-        printf 'Type it again: '
+        printf '%sType it again: ' "$IN"
         IFS= read -r -s again || { echo; return 1; }
         echo
         [[ "$PW" != "$again" ]] || return 0
-        echo "The two are not the same."
+        say "The two are not the same."
     done
     return 1
 }
 
-echo "utter needs a signing identity of its own. macOS uses it to know that a new utter is"
-echo "still utter, so the permissions you give it last across updates."
-echo
-echo "It is kept in its own keychain, locked with a password that you choose now:"
-echo "  - at least 8 characters; it need not be your Mac's password"
-echo "  - every update of utter asks for it, so keep it (a password manager is a good place)"
-echo "  - neither the password nor the identity leaves this Mac"
-echo
-echo "This makes $KC"
-echo "with a new self-signed certificate \"$NAME\" in it, which only signs code."
+say "macOS recognises utter by its signature, so the permissions you give it last across" \
+    "updates. The signature is made on this Mac, and locked with a password you choose now:" \
+    "  - at least 8 characters; it need not be your Mac's password" \
+    "  - every update of utter asks for it, so keep it (a password manager is a good place)" \
+    "  - neither the password nor the signing key leaves this Mac"
+if [[ -z "${UTTER_INSTALLER:-}" ]]; then
+    say "This makes $KC" "with a new self-signed certificate \"$NAME\" in it, which only signs code."
+fi
 OLD=$("$SECURITY" find-identity -p codesigning "$LOGIN" 2>/dev/null | grep -F "\"$NAME\"" || true)
 if [[ -n "$OLD" ]]; then
-    echo "Your login keychain has an older \"$NAME\"; you are asked about deleting it at the end."
+    say "Your login keychain has an older \"$NAME\"; you are asked about deleting it at the end."
 fi
-echo
 if [[ -z "${UTTER_INSTALLER:-}" ]]; then
     ask "Continue?" || { echo "Nothing done."; exit 0; }
 fi
@@ -110,6 +110,7 @@ if [[ ${#SEARCH[@]} -eq 0 ]]; then
     echo "Could not read your Mac's list of keychains, so nothing was changed. To try again, run: $AGAIN" >&2
     exit 1
 fi
+echo
 if ! choose_password; then
     echo "No password chosen, so nothing was changed. To try again, run: $AGAIN" >&2
     exit 1
@@ -176,4 +177,4 @@ if [[ -n "$OLD" ]]; then
         echo "Kept. Delete it later with: security delete-identity -c $NAME \"$LOGIN\""
     fi
 fi
-echo "The signing identity is ready."
+good "The signing identity is ready"

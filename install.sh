@@ -34,6 +34,9 @@ if [[ -n "$T" ]]; then PATH="$T/bin:$PATH"; fi
 # The scripts then skip what is said and asked here.
 export UTTER_INSTALLER=1
 
+# shellcheck source=scripts/look.sh
+source scripts/look.sh
+
 stop() { printf '\n%s\n' "$*" >&2; exit 1; }
 ask() {
     local a=""
@@ -77,7 +80,19 @@ if [[ -n "$FOUND" ]]; then
     case "$(compare "$HAVE" "$HERE")" in
         same)
             echo "utter $HAVE is already installed: $WHERE"
-            echo "This folder has the same version." ;;
+            # The number changes only with a release; the code may differ in between.
+            case "$(/bin/bash scripts/bundle.sh --code "$WHERE")" in
+                newer)
+                    echo "This folder has the same version number, but newer code."
+                    first="Update to the newer code" ;;
+                older)
+                    echo "This folder has the same version number, but older code. To get the newest, run: git pull"
+                    first="Go back to this folder's older code (it may not understand newer settings)" ;;
+                other)
+                    echo "This folder has the same version number, but different code."
+                    first="Install this folder's code instead" ;;
+                *) echo "This folder has the same version." ;;
+            esac ;;
         older)
             echo "utter $HAVE is installed: $WHERE"
             echo "This folder has a newer version: $HERE."
@@ -105,34 +120,34 @@ if [[ -n "$FOUND" ]]; then
             *) echo "Please type 1, 2 or 3." ;;
         esac
     done
-    cat <<'TEXT'
+    cat <<TEXT
 
 This builds utter from the source in this folder, which can take several minutes. Your
 settings, models and recent dictations stay. macOS may ask for the password of utter's
 signing keychain. If this fails, the utter you have stays.
 TEXT
 else
-cat <<'TEXT'
-This installs utter: hold a key, speak, let go, and your words are typed where your
-cursor is.
+cat <<TEXT
 
-It will:
-  1. check the tools it needs, and ask before it installs any
-  2. make a signing identity for utter (you choose a password for it)
-  3. build utter from the source in this folder (the first time takes several minutes
-     and about 3 GB of disk)
-  4. put utter.app in your Applications folder, and add the `utter` command
-  5. start the setup: it downloads a speech model, if you say yes, and helps you allow
-     utter in macOS
+${BOLD}Install utter${OFF}
+Hold a key, speak, let go, and your words are typed where your cursor is.
 
-macOS will ask you to allow utter:
-  - Microphone: to hear you while you dictate
-  - Input Monitoring: to notice the key you hold
-  - pressing ⌘V for you: to put the text where your cursor is
+  ${BOLD}What happens now${OFF}
+    1  Check the build tools (it asks before it installs any)
+    2  Make a signing identity (you choose a password for it)
+    3  Build utter from this folder (several minutes the first time, about 1 GB of disk)
+    4  Put utter in your Applications folder, and add the \`utter\` command
+    5  Set it up: macOS permissions, then the speech model
 
-Your speech and your text stay on this Mac. utter opens no network port, and goes online
-only to download the speech model. This installer also downloads build tools and the
-libraries utter is built from. utter is open source: all of it is in this folder.
+  ${BOLD}What macOS will ask you to allow${OFF}
+    Microphone         to hear you while you dictate
+    Input Monitoring   to notice the key you hold
+    Paste for you      optional: to press ⌘V where your cursor is
+
+  ${BOLD}Your privacy${OFF}
+    Your speech and your text stay on this Mac. utter opens no network port, and goes
+    online only to download the speech model. This installer also downloads build tools
+    and the libraries utter is built from. utter is open source: all of it is in this folder.
 
 TEXT
 if ! ask "Continue?"; then
@@ -148,8 +163,7 @@ fi' EXIT
 
 # ---- 1. Tools ----
 
-echo
-echo "[1/5] Checking the tools"
+step 1 "Checking the tools"
 [[ "$("$SYSCTL" -n hw.optional.arm64 2>/dev/null)" == 1 ]] ||
     stop "utter needs a Mac with Apple Silicon (M1 or later). This Mac has an Intel processor."
 [[ "$("$UNAME" -m)" == arm64 ]] ||
@@ -184,22 +198,19 @@ if ! find_cargo; then
     "$BREW" install rustup
     find_cargo || stop "Homebrew installed rustup, but cargo is not in $BREW_PREFIX/opt/rustup/bin."
 fi
-echo "All there."
+good "All there"
 
 # ---- 2. Signing identity ----
 
-echo
-echo "[2/5] Signing identity"
+step 2 "Signing identity"
 if [[ -e "$KC" ]] && "$SECURITY" find-identity -p codesigning "$KC" | grep -F "\"$NAME\"" >/dev/null; then
-    echo "Already there."
+    good "Already there"
 else
     /bin/bash scripts/signing-setup.sh
 fi
 
 # ---- 3 and 4. Build and install ----
 
-echo
-echo "[3/5] Building and [4/5] installing"
 /bin/bash scripts/bundle.sh
 APP=$(/bin/bash scripts/bundle.sh --where)
 
@@ -209,16 +220,14 @@ trap - EXIT
 # Said before the setup: Ctrl-C there ends this script, too.
 note=$(/bin/bash scripts/bundle.sh --path-help)
 CMD=$(/bin/bash scripts/bundle.sh --command)
-if [[ -n "$note" ]]; then printf '\n%s\n' "$note"; fi
-echo
-echo "[5/5] Setup"
+if [[ -n "$note" ]]; then echo; echo "$note" | indent; fi
+step 5 "Setting up"
 code=0
 if [[ -d "$HOME/.utter" && -e "$HOME/Library/LaunchAgents/local.utter.plist" ]] &&
-    ! ask "utter is already set up. Go through the setup again?"; then
-    echo "utter is up to date."
+    ! ask "${IN}utter is already set up. Go through the setup again?"; then
+    good "utter is up to date"
 else
-    echo "If you stop here, go on later with: $CMD setup"
-    echo
+    aside "If you stop here, go on later with: $CMD setup"
     "$APP/Contents/MacOS/utter" setup || code=$?
 fi
 exit $code

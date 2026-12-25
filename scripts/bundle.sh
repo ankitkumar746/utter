@@ -4,6 +4,8 @@
 #   scripts/bundle.sh                         build, sign, install, restart a running utter
 #   scripts/bundle.sh --where                 only print where utter.app goes
 #   scripts/bundle.sh --command               only print what to type to run utter
+#   scripts/bundle.sh --installed             only list the installed utter.apps (version, tab, path)
+#   scripts/bundle.sh --code APP              only say how this folder's code stands to APP's
 #   scripts/bundle.sh --path-help             only say how to make `utter` found, if it is not
 #   scripts/bundle.sh --assemble-only APP EXE VERSION
 #                                             only lay out an unsigned bundle (for tests)
@@ -30,6 +32,7 @@ fi
 tool() { if [[ -n "$T" ]]; then echo "$T/bin/${1##*/}"; else echo "$1"; fi; }
 SECURITY=$(tool /usr/bin/security)
 CODESIGN=$(tool /usr/bin/codesign)
+GIT=$(tool /usr/bin/git)
 LAUNCHCTL=$(tool /bin/launchctl)
 LSREGISTER=$(tool /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister)
 SYSTEM_APPS="$T/Applications"
@@ -39,13 +42,15 @@ USER_PATH="${UTTER_USER_PATH:-$PATH}"
 if [[ -n "$T" ]]; then PATH="$T/bin:$PATH"; fi
 ID=local.utter
 
-die() { echo "utter install: $*" >&2; exit 1; }
+# shellcheck source=scripts/look.sh
+source "$ROOT/scripts/look.sh"
+die() { printf '\nutter install: %s\n' "$*" >&2; exit 1; }
 [[ $EUID -ne 0 ]] || die "run this as yourself, not with sudo"
 
 ask() { # question → 0 for yes; no terminal means no
     local a=""
     [[ -t 0 || -n "$T" ]] || return 1
-    printf '%s [y/N] ' "$1"
+    printf '%s%s [y/N] ' "$IN" "$1"
     read -r a || echo
     [[ "$a" == [yY] || "$a" == [yY][eE][sS] ]]
 }
@@ -58,6 +63,47 @@ build_id() { # EXE
         "$ROOT/packaging/AppIcon.icns" "$ROOT/packaging/utter.entitlements") | cut -d' ' -f1
 }
 
+# Which code this folder has: its commit, and a hash of the changes that are not committed.
+# Empty when it is not a git folder. (Without .git, git is not even started: on a Mac
+# without the command line tools that would open a window.)
+source_id() {
+    local commit changes
+    [[ -e "$ROOT/.git" ]] || return 0
+    commit=$("$GIT" -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null) || return 0
+    if [[ -n "$("$GIT" -C "$ROOT" status --porcelain 2>/dev/null)" ]]; then
+        changes=$({
+            "$GIT" -C "$ROOT" diff --no-ext-diff --binary HEAD
+            (cd "$ROOT" && "$GIT" ls-files -z --others --exclude-standard | xargs -0 cat)
+        } 2>/dev/null | /usr/bin/shasum -a 256 | cut -c1-12)
+        commit="$commit+$changes"
+    fi
+    echo "$commit"
+}
+
+# How this folder's code stands to the code APP was built from: same, newer, older, other, or
+# unknown (this is not a git folder).
+code_against() { # APP
+    local file="$1/Contents/Resources/source-id" here there a b
+    here=$(source_id)
+    [[ -n "$here" ]] || { echo unknown; return; }
+    # Only an installer older than this one leaves the file out.
+    [[ -e "$file" ]] || { echo newer; return; }
+    there=$(head -c 100 "$file" | head -n 1)
+    [[ "$there" =~ ^[0-9a-f]{12,40}(\+[0-9a-f]{12})?$ ]] || { echo other; return; }
+    a=${there%%+*} b=${here%%+*}
+    if [[ "$there" == "$here" ]]; then
+        echo same
+    elif [[ "$a" == "$b" ]]; then
+        echo other
+    elif "$GIT" -C "$ROOT" merge-base --is-ancestor "$a" "$b" 2>/dev/null; then
+        echo newer
+    elif "$GIT" -C "$ROOT" merge-base --is-ancestor "$b" "$a" 2>/dev/null; then
+        echo older
+    else
+        echo other
+    fi
+}
+
 # Lays out APP (which must not exist) with EXE as its program, for VERSION.
 assemble() {
     local app=$1 exe=$2 version=$3
@@ -67,6 +113,7 @@ assemble() {
     sed "s/@VERSION@/$version/g" "$ROOT/packaging/Info.plist.in" > "$app/Contents/Info.plist"
     cp "$ROOT/packaging/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
     build_id "$exe" > "$app/Contents/Resources/build-id"
+    if [[ -n "${SOURCE:-}" ]]; then echo "$SOURCE" > "$app/Contents/Resources/source-id"; fi
     cp "$exe" "$app/Contents/MacOS/utter"
     chmod 755 "$app/Contents/MacOS/utter"
 }
@@ -167,7 +214,7 @@ link_command() {
     LINK=""
     usable() { # folder → whether `utter` can go there; says so when a foreign file is in the way
         if ! there "$1/utter" || own_link "$1/utter"; then return 0; fi
-        echo "Left $1/utter alone: it is not utter's link."
+        say "Left $1/utter alone: it is not utter's link."
         return 1
     }
     for dir in "${dirs[@]}"; do
@@ -185,14 +232,14 @@ link_command() {
         # Atomic: there is always a whole link.
         ln -sfn "$target" "${LINK%/*}/.utter.link.$$"
         mv -f "${LINK%/*}/.utter.link.$$" "$LINK"
-        echo "The \`utter\` command is $LINK."
+        good "The \`utter\` command is $LINK"
     fi
     for dir in "${dirs[@]}"; do
         if [[ "$dir/utter" != "$LINK" ]] && own_link "$dir/utter"; then
             if rm -f "$dir/utter" 2>/dev/null; then
-                echo "Removed the old link $dir/utter (in terminals already open, run: hash -r)."
+                say "Removed the old link $dir/utter (in terminals already open, run: hash -r)."
             else
-                echo "Could not remove the old link $dir/utter; remove it yourself."
+                say "Could not remove the old link $dir/utter; remove it yourself."
             fi
         fi
     done
@@ -275,6 +322,7 @@ case "${1:-}" in
             if ours "$app"; then printf '%s\t%s\n' "$(version_of "$app")" "$app"; fi
         done
         exit 0 ;;
+    --code) [[ -n "${2:-}" ]] || die "usage: bundle.sh --code APP"; code_against "$2"; exit 0 ;;
     --path-help) path_help; exit 0 ;;
     --command) command_name; exit 0 ;;
     *) die "unknown option $1" ;;
@@ -282,7 +330,7 @@ esac
 
 # 1. The folder must not be changeable by other users (the login service refuses).
 # The admin group may change it, as it may /Applications: admins can become root anyway.
-[[ -z "$WHY" ]] || echo "utter.app goes to $APPS: $WHY."
+[[ -z "$WHY" ]] || printf '\n%s\n' "utter.app goes to $APPS: $WHY."
 mkdir -p "$APPS"
 if [[ -n "$(/usr/bin/find -L "$APPS" -maxdepth 0 \( -perm +002 -o \( -perm +020 ! -group admin \) \))" ]]; then
     ls -ld "$APPS"
@@ -309,9 +357,42 @@ SHA1=$(printf '%s\n' "$matches" | awk '{print $2}')
 [[ "$SHA1" =~ ^[0-9A-F]{40}$ ]] || die "could not read the identity's fingerprint"
 
 # 3. Build (engine settings from the shell cleared, so the installed program is the tested one).
-echo "Building utter. The first time takes several minutes..."
-(cd "$ROOT" && env -u TRANSCRIBE_DIR -u CMAKE_ARGS -u TRANSCRIBE_CMAKE_ARGS \
-    cargo build --release --locked -p utter --bin utter --target-dir "$TARGET")
+step 3 "Building utter"
+aside "The first time takes several minutes."
+SOURCE=$(source_id)
+LOG="$TARGET/install-build.log"
+mkdir -p "$TARGET"
+minutes() { printf '%dm %02ds' $(($1 / 60)) $(($1 % 60)); }
+# Shows for how long it has been building, in a terminal only.
+CLOCK=""
+start_clock() {
+    [[ -t 1 ]] || return 0
+    # (Ends by itself when this script is gone.)
+    (while sleep 1 && kill -0 $$ 2>/dev/null; do printf '\r%sBuilding… %s ' "$IN" "$(minutes $SECONDS)"; done) &
+    CLOCK=$!
+}
+stop_clock() {
+    [[ -n "$CLOCK" ]] || return 0
+    kill "$CLOCK" 2>/dev/null || true
+    wait "$CLOCK" 2>/dev/null || true
+    CLOCK=""
+    printf '\r%40s\r' ""
+}
+trap stop_clock EXIT
+trap 'stop_clock; exit 130' INT TERM HUP
+SECONDS=0
+start_clock
+if ! (cd "$ROOT" && env -u TRANSCRIBE_DIR -u CMAKE_ARGS -u TRANSCRIBE_CMAKE_ARGS \
+    cargo build --release --locked -p utter --bin utter --target-dir "$TARGET") > "$LOG" 2>&1; then
+    stop_clock
+    tail -n 40 "$LOG" >&2
+    die "utter could not be built (see above; all of it is in $LOG)"
+fi
+stop_clock
+trap - EXIT INT TERM HUP
+good "Built in $(minutes $SECONDS)"
+
+step 4 "Installing"
 EXE="$TARGET/release/utter"
 VERSION=$("$EXE" --version | awk '{print $2}')
 
@@ -319,7 +400,7 @@ if [[ -d "$APP" && "$(cat "$APP/Contents/Resources/build-id" 2>/dev/null)" == "$
     check_signature "$APP" >/dev/null; then
     # Nothing to sign, so no password.
     drop_leftovers "$APPS"
-    echo "This build is already installed: $APP (version $VERSION)."
+    good "This build is already installed: $APP (version $VERSION)"
 else
     # 4. Assemble beside the old app, then sign. Only codesign runs while unlocked.
     drop_leftovers "$APPS"
@@ -344,11 +425,12 @@ else
     trap cleanup EXIT
     trap 'cleanup; exit 130' INT TERM HUP
     assemble "$NEW" "$EXE" "$VERSION"
-    echo "Signing utter.app. macOS opens a window that asks for a password: type the one you"
-    echo "chose for utter's signing keychain (\"$(basename "${KC%.keychain-db}")\"), not your Mac's."
-    "$CODESIGN" --force --options runtime --entitlements "$ROOT/packaging/utter.entitlements" \
-        --identifier "$ID" --keychain "$KC" --sign "$SHA1" "$NEW" ||
-        die "utter.app was not signed (see above).
+    say "macOS opens a window that asks for a password. Type the one you chose for utter's" \
+        "signing keychain (\"$(basename "${KC%.keychain-db}")\"), not your Mac's."
+    signing=$("$CODESIGN" --force --options runtime --entitlements "$ROOT/packaging/utter.entitlements" \
+        --identifier "$ID" --keychain "$KC" --sign "$SHA1" "$NEW" 2>&1) ||
+        die "$signing
+utter.app was not signed (see above).
 If you forgot the password of the signing keychain, delete that keychain:
   security delete-keychain \"$KC\"
 Then run ./install.sh again and choose a new password. You then have to allow utter in macOS again."
@@ -366,7 +448,7 @@ Then run ./install.sh again and choose a new password. You then have to allow ut
     UNCHECKED=0
     trap - EXIT INT TERM HUP
     drop_leftovers "$APPS"
-    echo "Installed $APP (version $VERSION)."
+    good "utter $VERSION is installed: $APP"
 fi
 "$LSREGISTER" -f "$APP"
 
@@ -385,7 +467,7 @@ if [[ -d "$HOME/.utter" ]]; then SET_UP=1; fi
 printed=$("$LAUNCHCTL" print "gui/$(id -u)/$ID" 2>/dev/null) || printed=""
 if [[ "$printed" =~ $'\n'[[:space:]]*pid\ =\ [0-9]+ ]]; then
     RUNNING=1
-    utter restart || PROBLEM="utter did not restart (see above); try \`utter restart\`"
+    utter restart | indent || PROBLEM="utter did not restart (see above); try \`utter restart\`"
 else
     if [[ -n "$printed" ]]; then
         # Loaded but not running (Quit or `utter stop`): unload the old build's entry,
@@ -393,7 +475,7 @@ else
         utter stop >/dev/null || true
     fi
     # Point the entries at the new app without starting it.
-    utter service refresh || PROBLEM="utter's login entry was not updated (see above)"
+    utter service refresh | indent || PROBLEM="utter's login entry was not updated (see above)"
 fi
 
 # 8. Never two copies: the one in the other folder goes, once nothing starts it any more.
@@ -409,16 +491,16 @@ entry_moved() {
 }
 if ours "$OTHER"; then
     if ! entry_moved; then
-        echo "Kept the old copy $OTHER: the login entry still starts it."
+        say "Kept the old copy $OTHER: the login entry still starts it."
         [[ -n "$PROBLEM" ]] || PROBLEM="utter's login entry was not updated"
     elif [[ ! -w "$OTHER_APPS" ]]; then
-        echo "There is an old copy, $OTHER, that you cannot remove; ask this Mac's administrator to."
+        say "There is an old copy, $OTHER, that you cannot remove; ask this Mac's administrator to."
     else
         "$LSREGISTER" -u "$OTHER" || true
         if rm -rf "$OTHER"; then
-            echo "Removed the old copy $OTHER."
+            say "Removed the old copy $OTHER."
         else
-            echo "Could not remove the old copy $OTHER; drag it to the Trash."
+            say "Could not remove the old copy $OTHER; drag it to the Trash."
         fi
     fi
 fi
@@ -427,6 +509,7 @@ if [[ -w "$OTHER_APPS" ]]; then drop_leftovers "$OTHER_APPS"; fi
 
 # 9. What is next (install.sh goes on by itself).
 [[ -z "${UTTER_INSTALLER:-}" ]] || exit 0
+echo
 path_help
 CMD=$(command_name)
 if [[ $SET_UP == 0 ]]; then

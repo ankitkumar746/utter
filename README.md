@@ -28,7 +28,7 @@ through a small private API.
 
 - A Mac with Apple Silicon, 8 GB of memory or more. Tested on macOS 27; the oldest
   supported version is not established yet.
-- About 1.5 GB of disk for a speech model, plus about 3 GB while building.
+- About 1.5 GB of disk for a speech model, plus about 1 GB for building utter.
 - Apple's command line tools (`xcode-select --install`) and [Homebrew](https://brew.sh).
   The installer offers to add the other two build tools, cmake and Rust.
 

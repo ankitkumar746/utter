@@ -245,5 +245,5 @@ if [[ $RESET == 0 ]]; then
     echo "     list. If there is no such button, switch utter off."
 fi
 if [[ $LEFT == 0 ]]; then echo "utter is removed."; fi
-echo "Not removed: the folder you cloned utter into (about 3 GB once built), and the build tools from Homebrew."
+echo "Not removed: the folder you cloned utter into (about 0.6 GB once built), and the build tools from Homebrew."
 exit $LEFT

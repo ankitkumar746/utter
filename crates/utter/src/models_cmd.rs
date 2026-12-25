@@ -27,6 +27,8 @@ pub struct Ctx<'a> {
     pub base: Option<String>,
     /// This build's engine, checked against each model's tested engines.
     pub engine: &'a str,
+    /// Colour or not (only `utter setup` uses it).
+    pub look: crate::look::Look,
 }
 
 pub use crate::cmd::CmdError;
@@ -61,13 +63,13 @@ fn active(home: &UtterHome) -> Result<Option<String>, CmdError> {
 }
 
 /// Refuses a model this build was not tested with.
-fn compatible(ctx: &Ctx<'_>, e: &Entry) -> Result<(), CmdError> {
-    if e.engines.contains(&ctx.engine) {
+fn compatible(engine: &str, e: &Entry) -> Result<(), CmdError> {
+    if e.engines.contains(&engine) {
         Ok(())
     } else {
         Err(CmdError(format!(
             "'{}' needs another version of utter (it was not tested with {})",
-            e.id, ctx.engine
+            e.id, engine
         )))
     }
 }
@@ -199,6 +201,43 @@ pub fn list(ctx: &mut Ctx<'_>, json: bool) -> Result<(), CmdError> {
     Ok(())
 }
 
+/// What downloading the model `id` gets: the model, then the silence detector.
+pub fn files<'a>(list: &'a [Entry], engine: &str, id: &str) -> Result<Vec<&'a Entry>, CmdError> {
+    let entry = find(list, id)?;
+    compatible(engine, entry)?;
+    let mut files = vec![entry];
+    if entry.kind == Kind::Speech
+        && let Some(vad) = list.iter().find(|e| e.kind == Kind::SilenceDetector)
+    {
+        files.push(vad);
+    }
+    Ok(files)
+}
+
+/// Those of `files` whose licence the user has not accepted yet.
+pub fn pending<'a>(home: &UtterHome, files: &[&'a Entry]) -> Vec<&'a Entry> {
+    let accepted = licences::load(&licences::path(home));
+    files
+        .iter()
+        .filter(|e| !accepted.has(e.id))
+        .copied()
+        .collect()
+}
+
+/// Records that the user accepted the licences of `files`.
+pub fn accept(home: &UtterHome, files: &[&Entry]) -> Result<(), CmdError> {
+    let path = licences::path(home);
+    let mut accepted = licences::load(&path);
+    if files.iter().all(|e| accepted.has(e.id)) {
+        return Ok(());
+    }
+    for e in files {
+        accepted.add(e.id);
+    }
+    licences::save(&path, &accepted)?;
+    Ok(())
+}
+
 /// `utter models download <id> [--yes]`: the model and the silence detector. The model
 /// must be named; without one, the error shows the default's full command.
 pub fn download(ctx: &mut Ctx<'_>, id: Option<&str>, yes: bool) -> Result<(), CmdError> {
@@ -212,18 +251,16 @@ pub fn download(ctx: &mut Ctx<'_>, id: Option<&str>, yes: bool) -> Result<(), Cm
             "name the model to download; for the default model:\n  utter models download {default}\n(all models: utter models list)"
         )));
     };
-    let entry = find(ctx.list, id)?;
-    compatible(ctx, entry)?;
-    let mut files = vec![entry];
-    if entry.kind == Kind::Speech
-        && let Some(vad) = ctx.list.iter().find(|e| e.kind == Kind::SilenceDetector)
-    {
-        files.push(vad);
-    }
+    let files = files(ctx.list, ctx.engine, id)?;
+    let entry = files[0];
     ctx.home.ensure()?;
     accept_licences(ctx, &files, yes)?;
     for e in files {
-        let done = fetch_one(ctx, e)?;
+        let done = fetch_one(ctx, e, e.id);
+        if ctx.interactive {
+            writeln!(ctx.err)?;
+        }
+        let done = done?;
         let what = match done {
             Done::AlreadyVerified => "already downloaded and verified",
             Done::Adopted => "found on disk, checksum matches; recorded (nothing downloaded)",
@@ -238,9 +275,7 @@ pub fn download(ctx: &mut Ctx<'_>, id: Option<&str>, yes: bool) -> Result<(), Cm
 }
 
 fn accept_licences(ctx: &mut Ctx<'_>, files: &[&Entry], yes: bool) -> Result<(), CmdError> {
-    let path = licences::path(ctx.home);
-    let mut accepted = licences::load(&path);
-    let pending: Vec<&&Entry> = files.iter().filter(|e| !accepted.has(e.id)).collect();
+    let pending = pending(ctx.home, files);
     if pending.is_empty() {
         return Ok(());
     }
@@ -265,14 +300,12 @@ fn accept_licences(ctx: &mut Ctx<'_>, files: &[&Entry], yes: bool) -> Result<(),
             return Err(CmdError("not accepted; nothing downloaded".into()));
         }
     }
-    for e in pending {
-        accepted.add(e.id);
-    }
-    licences::save(&path, &accepted)?;
-    Ok(())
+    accept(ctx.home, files)
 }
 
-fn fetch_one(ctx: &mut Ctx<'_>, e: &Entry) -> Result<Done, CmdError> {
+/// Downloads one file. At a terminal it shows how far it is, as `label`, on one line that it
+/// does not end.
+pub fn fetch_one(ctx: &mut Ctx<'_>, e: &Entry, label: &str) -> Result<Done, CmdError> {
     let url = match &ctx.base {
         Some(base) => e.url().replacen("https://huggingface.co", base, 1),
         None => e.url(),
@@ -293,20 +326,28 @@ fn fetch_one(ctx: &mut Ctx<'_>, e: &Entry) -> Result<Done, CmdError> {
         let now = mb(n);
         if now != last {
             last = now;
-            let _ = write!(err, "\r{}: {what} {now} of {total} MB   ", e.id);
+            let _ = write!(err, "\r{label}: {what} {now} of {total} MB   ");
             let _ = err.flush();
         }
     });
-    if interactive {
-        writeln!(ctx.err)?;
-    }
     Ok(result?)
 }
 
 /// `utter models use <id>`.
 pub fn use_model(ctx: &mut Ctx<'_>, id: &str) -> Result<(), CmdError> {
+    activate(ctx, id)?;
+    writeln!(
+        ctx.out,
+        "Active model: {id}. A running utter switches within a few seconds (after the \
+         transcription in progress, if any) and tests it first (about half a minute)."
+    )?;
+    Ok(())
+}
+
+/// Makes a downloaded model the active one.
+pub fn activate(ctx: &Ctx<'_>, id: &str) -> Result<(), CmdError> {
     let e = speech(ctx.list, id)?;
-    compatible(ctx, e)?;
+    compatible(ctx.engine, e)?;
     // Nothing removes or replaces the file between this check and the switch.
     let _hold = download::hold(ctx.home)?;
     if !download::is_verified(ctx.home, e) {
@@ -315,11 +356,6 @@ pub fn use_model(ctx: &mut Ctx<'_>, id: &str) -> Result<(), CmdError> {
         )));
     }
     set_model(&ctx.home.config_file(), &e.model_id())?;
-    writeln!(
-        ctx.out,
-        "Active model: {id}. A running utter switches within a few seconds (after the \
-         transcription in progress, if any) and tests it first (about half a minute)."
-    )?;
     Ok(())
 }
 
@@ -452,6 +488,7 @@ pub(crate) mod tests {
                 interactive,
                 base: Some(base.to_owned()),
                 engine: "e",
+                look: crate::look::Look::PLAIN,
             };
             f(&mut ctx)
         };

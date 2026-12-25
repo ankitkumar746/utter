@@ -74,6 +74,7 @@ codesign)
     fi
     case "$1" in
         --force)
+            echo "$app: replacing existing signature" >&2
             while [[ $# -gt 1 && "$1" != --sign ]]; do shift; done
             mkdir -p "$app/${signature%/*}"
             printf '%s' "$2" | tr 'A-F' 'a-f' > "$app/$signature" ;;
@@ -88,6 +89,16 @@ codesign)
     case "$*" in
         "-d -r- "*) echo 'designated => identifier "local.utter" and certificate leaf = H"0123456789abcdef0123456789abcdef01234567"' ;;
         "-dv "*) echo 'CodeDirectory v=20500 size=1 flags=0x10000(runtime) hashes=1+7 location=embedded' >&2 ;;
+    esac ;;
+git) # $T/commit: this folder's commit (none: not a git folder); $T/older: those it comes after
+    case "$*" in
+        *rev-parse*) cat "$T/commit" 2>/dev/null || exit 128 ;;
+        *status*) cat "$T/changes" 2>/dev/null ;;
+        *merge-base*) # --is-ancestor A B
+            a=${*: -2:1} b=${!#}
+            if [[ "$b" == "$(cat "$T/commit")" ]]; then grep -qxF "$a" "$T/older" 2>/dev/null; else grep -qxF "$b" "$T/newer" 2>/dev/null; fi
+            exit $? ;;
+        *diff*) cat "$T/changes" 2>/dev/null ;;
     esac ;;
 sysctl) echo 1 ;;
 uname) echo arm64 ;;
@@ -111,6 +122,8 @@ cargo)
         install) cat "$T/cargo-installed" 2>/dev/null ;;
         uninstall) rm -f "$HOME/.cargo/bin/utter" ;;
         build)
+            echo "   Compiling libc v0.2.191" >&2
+            if [[ -e "$T/broken-code" ]]; then echo "error: it does not compile" >&2; exit 101; fi
             mkdir -p "$T/target/release"
             # The "program": this script, with the version the test asks for.
             { cat "$0"; echo "# $(cat "$T/version" 2>/dev/null)"; } > "$T/target/release/utter"

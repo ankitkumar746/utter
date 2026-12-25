@@ -11,6 +11,7 @@ mod config_cmd;
 mod doctor_cmd;
 mod history_cmd;
 mod log_cmd;
+mod look;
 mod models_cmd;
 mod peer;
 mod permits;
@@ -650,6 +651,7 @@ fn run_models(cmd: ModelsCmd) -> ExitCode {
         interactive,
         base: None,
         engine: utter_engine::ENGINE_VERSION,
+        look: look::Look::PLAIN,
     };
     let result = match cmd {
         ModelsCmd::List { json } => models_cmd::list(&mut ctx, json),
@@ -669,6 +671,7 @@ fn run_setup(yes: bool) -> ExitCode {
         let interactive = stdin.is_terminal() && std::io::stderr().is_terminal();
         let mut input = stdin.lock();
         let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
+        let out_is_terminal = out.is_terminal();
         let mut ctx = models_cmd::Ctx {
             home: &home,
             list: utter_core::models::LIST,
@@ -678,6 +681,7 @@ fn run_setup(yes: bool) -> ExitCode {
             interactive,
             base: None,
             engine: utter_engine::ENGINE_VERSION,
+            look: look::Look::new(out_is_terminal),
         };
         let parts = match service::require_default_home(&home) {
             Ok(()) => Some(service_parts()?),

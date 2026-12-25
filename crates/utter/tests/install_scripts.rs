@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// The tools the scripts may run. `cargo` and `cmake` too: nothing is built here.
-const TOOLS: [&str; 12] = [
+const TOOLS: [&str; 13] = [
+    "git",
     "launchctl",
     "lsregister",
     "tccutil",
@@ -852,6 +853,11 @@ fn install_sh_goes_from_nothing_to_setup() {
         "opens no network port",
         "only to download",
         "open source",
+        "[1/5] ",
+        "[2/5] ",
+        "[3/5] ",
+        "[4/5] ",
+        "[5/5] ",
         "at least 8 characters",
     ] {
         assert!(text.contains(said), "{said}: {text}");
@@ -863,6 +869,27 @@ fn install_sh_goes_from_nothing_to_setup() {
         "it is next anyway: {text}"
     );
     assert_eq!(text.matches("[y/N]").count(), 1, "one question: {text}");
+    // The compiler's and codesign's own lines, and where the key is kept, are not shown.
+    for hidden in ["Compiling", "replacing existing signature", "keychain-db"] {
+        assert!(!text.contains(hidden), "{hidden}: {text}");
+    }
+    assert!(mac.read("target/install-build.log").contains("Compiling"));
+    assert!(!text.contains('\u{1b}'), "no colour outside a terminal");
+    // (The folders of this pretend Mac have long names.)
+    let folder = mac.dir.path().display().to_string();
+    for line in text.lines().filter(|l| !l.contains(&folder)) {
+        assert!(line.chars().count() <= 92, "{line}");
+    }
+}
+
+#[test]
+fn a_build_that_fails_shows_what_the_compiler_said() {
+    let mac = Mac::new();
+    mac.write("broken-code", "");
+    let text = mac.script("install.sh", &[], "y\n").failed();
+    assert!(text.contains("error: it does not compile"), "{text}");
+    assert!(text.contains("install-build.log"), "{text}");
+    assert!(text.contains("run ./install.sh again"), "{text}");
 }
 
 #[test]
@@ -999,6 +1026,93 @@ fn install_sh_says_which_utter_is_installed_and_what_can_be_done() {
 }
 
 #[test]
+fn install_sh_tells_other_code_with_the_same_version_apart() {
+    // The installed app's code (`None`: put there by an older installer), what git knows about
+    // it, and what is said.
+    let changed = "a1a1a1a1a1a1+0123456789ab";
+    for (installed, known, says, first) in [
+        (
+            Some("c0c0c0c0c0c0"),
+            None,
+            "the same version",
+            "1) Reinstall",
+        ),
+        (
+            Some("a1a1a1a1a1a1"),
+            Some("older"),
+            "but newer code",
+            "1) Update to",
+        ),
+        (
+            Some(changed),
+            Some("older"),
+            "but newer code",
+            "1) Update to",
+        ),
+        (None, None, "but newer code", "1) Update to"),
+        (
+            Some("b2b2b2b2b2b2"),
+            Some("newer"),
+            "but older code",
+            "1) Go back",
+        ),
+        (
+            Some("d3d3d3d3d3d3"),
+            None,
+            "but different code",
+            "1) Install",
+        ),
+        (
+            Some("not a commit; rm"),
+            None,
+            "but different code",
+            "1) Install",
+        ),
+    ] {
+        let mac = Mac::new();
+        mac.write("commit", "c0c0c0c0c0c0\n");
+        let app = mac.app("Applications", HERE);
+        if let Some(code) = installed {
+            mac.write(
+                "Applications/utter.app/Contents/Resources/source-id",
+                &format!("{code}\n"),
+            );
+            if let Some(file) = known {
+                mac.write(file, code.split('+').next().expect("commit"));
+            }
+        }
+        let text = mac.script("install.sh", &[], "3\n").ok();
+        assert!(text.contains(says), "{installed:?}: {text}");
+        assert!(text.contains(first), "{installed:?}: {text}");
+        assert!(there(&app));
+    }
+    // Without git (a downloaded ZIP), only the version counts.
+    let mac = Mac::new();
+    mac.app("Applications", HERE);
+    let text = mac.script("install.sh", &[], "3\n").ok();
+    assert!(text.contains("the same version"), "{text}");
+}
+
+#[test]
+fn an_install_writes_down_which_code_it_was_built_from() {
+    let mac = Mac::new();
+    let file = "Applications/utter.app/Contents/Resources/source-id";
+    mac.bundle().ok();
+    assert_eq!(mac.read(file), "", "not a git folder");
+    mac.write("commit", "c0c0c0c0c0c0\n");
+    mac.write("version", "1.0.1");
+    mac.bundle().ok();
+    assert_eq!(mac.read(file), "c0c0c0c0c0c0\n");
+    // Changes that are not committed count, too.
+    mac.write("changes", " M install.sh\n");
+    mac.write("version", "1.0.2");
+    mac.bundle().ok();
+    let changed = mac.read(file);
+    assert!(changed.starts_with("c0c0c0c0c0c0+"), "{changed}");
+    assert_eq!(changed.trim().len(), 25, "{changed}");
+}
+
+#[test]
 fn install_sh_replaces_the_installed_utter_and_leaves_one() {
     for installed in ["0.9.10", HERE, "99.0.0"] {
         let mac = Mac::new();
@@ -1093,7 +1207,7 @@ fn uninstall_removes_everything_of_utters() {
         text.trim_end()
             .lines()
             .last()
-            .is_some_and(|l| l.contains("Not removed") && l.contains("3 GB")),
+            .is_some_and(|l| l.contains("Not removed") && l.contains("0.6 GB")),
         "{text}"
     );
     let asked = text.find("[y/N]").expect("question");
