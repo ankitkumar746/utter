@@ -1,12 +1,20 @@
-# Local checks for utter. There is no CI service: `just check` is the gate, and the
-# pre-push hook runs it. Build jobs are capped in .cargo/config.toml (8 GB machine).
+# Checks for utter. GitHub runs all that needs no speech model on every pull request
+# (.github/workflows/check.yml); `just check-mac` is for this Mac. Build jobs are capped in
+# .cargo/config.toml (8 GB machine).
 
 # List the recipes.
 default:
     @just --list
 
-# Everything that must pass before a push.
-check: fmt-check lint test deny notices-check test-model golden
+# What GitHub runs on every pull request.
+check-ci: fmt-check lint test deny notices-check
+
+# Before a release, or a change to the engine, the worker, the audio or a dependency is merged.
+# What only a Mac with the speech model can run.
+check-mac: test-model golden
+
+# Everything.
+check: check-ci check-mac
 
 # Formatting, without changing files.
 fmt-check:
