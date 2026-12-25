@@ -8,10 +8,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use objc2::MainThreadMarker;
+use objc2::rc::Retained;
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSApplication,
     NSApplicationActivationOptions, NSApplicationActivationPolicy, NSControlStateValueOn,
-    NSFloatingWindowLevel, NSWindowCollectionBehavior, NSWorkspace,
+    NSFloatingWindowLevel, NSModalResponse, NSWindowCollectionBehavior, NSWorkspace,
 };
 use objc2_foundation::NSString;
 use utter_core::config::DictationLive;
@@ -34,8 +35,34 @@ pub fn paste_live(state_dir: &Path) -> bool {
     if OPEN.swap(true, Ordering::SeqCst) {
         return false;
     }
-    let (yes, never_again) = show(mtm);
+    let alert = paste_alert(mtm);
+    let answer = show(mtm, &alert);
     OPEN.store(false, Ordering::SeqCst);
+    said_yes(&alert, answer, state_dir)
+}
+
+/// The question about "Paste live". utter's window shows the same one.
+pub(super) fn paste_alert(mtm: MainThreadMarker) -> Retained<NSAlert> {
+    let text = NSString::from_str;
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&text("Paste the live words?"));
+    alert.setInformativeText(&text(DictationLive::PASTE_WARNING));
+    alert.addButtonWithTitle(&text("Turn On"));
+    alert.addButtonWithTitle(&text("Cancel"));
+    alert.setShowsSuppressionButton(true);
+    if let Some(b) = alert.suppressionButton() {
+        b.setTitle(&text("Don\u{2019}t show this again"));
+    }
+    alert
+}
+
+/// Whether `answer` to [`paste_alert`] was Turn On; if its box was ticked too, it is not
+/// asked again.
+pub(super) fn said_yes(alert: &NSAlert, answer: NSModalResponse, state_dir: &Path) -> bool {
+    let yes = answer == NSAlertFirstButtonReturn;
+    let never_again = alert
+        .suppressionButton()
+        .is_some_and(|b| b.state() == NSControlStateValueOn);
     if yes
         && never_again
         && let Err(e) = crate::live::turn_window_off(state_dir)
@@ -45,19 +72,8 @@ pub fn paste_live(state_dir: &Path) -> bool {
     yes
 }
 
-/// (Turn On was clicked, the checkbox was ticked).
-fn show(mtm: MainThreadMarker) -> (bool, bool) {
-    let text = NSString::from_str;
-    let alert = NSAlert::new(mtm);
-    alert.setMessageText(&text("Paste the live words?"));
-    alert.setInformativeText(&text(DictationLive::PASTE_WARNING));
-    alert.addButtonWithTitle(&text("Turn On"));
-    alert.addButtonWithTitle(&text("Cancel"));
-    alert.setShowsSuppressionButton(true);
-    let never_again = alert.suppressionButton();
-    if let Some(b) = &never_again {
-        b.setTitle(&text("Don\u{2019}t show this again"));
-    }
+/// Shows `alert` over every app and waits for the answer.
+fn show(mtm: MainThreadMarker, alert: &NSAlert) -> NSModalResponse {
     alert.window().setLevel(NSFloatingWindowLevel);
 
     // utter has no windows of its own: the app in use gets the keyboard back after.
@@ -72,10 +88,7 @@ fn show(mtm: MainThreadMarker) -> (bool, bool) {
     if let Some(app) = before {
         app.activateWithOptions(NSApplicationActivationOptions::empty());
     }
-    (
-        answer == NSAlertFirstButtonReturn,
-        never_again.is_some_and(|b| b.state() == NSControlStateValueOn),
-    )
+    answer
 }
 
 /// The offer's window is open.

@@ -5,6 +5,7 @@ version; app authors want [integration.md](integration.md).
 
 - [Installing, updating, removing](#installing-updating-removing)
 - [The menu bar icon](#the-menu-bar-icon)
+- [utter's window](#utters-window)
 - [Dictation](#dictation)
 - [Running utter](#running-utter)
 - [Transcribing a file](#transcribing-a-file)
@@ -134,6 +135,7 @@ While utter runs, its icon sits in the menu bar. Click it for:
 - **Hide capsule in screen sharing** (ticked by default): keeps the capsule out of
   screenshots, recordings and screen sharing; unticked is the same as
   `indicator_in_screen_capture = true`. You still see it yourself either way. Some apps capture it even when hidden;
+- **Open utter…**: opens [utter's window](#utters-window);
 - **Quit utter**: stops utter, the same as `utter stop`. It starts again at your next
   login (if login start is on), with `utter start`, or by opening utter.app.
 
@@ -141,6 +143,24 @@ There is only ever one utter. Opening utter.app from Finder, or typing `utter da
 does what `utter start` does. Only `utter daemon --headless` (for debugging) runs inside
 the terminal, without the icon, and only when no other utter is running. The icon never
 appears over SSH, or for a development home (`UTTER_HOME`).
+
+## utter's window
+
+**Open utter…** in the menu, or `utter window`, opens a window with utter's settings
+and state, your models, permissions and last dictations. It is a separate, short-lived part
+of utter: dictation goes on without it, and closing it stops only a model download that it
+started. While it is open, utter has an icon in the Dock.
+
+- **General** and **Dictation**: start at login, sounds, the capsule, the trigger key.
+- **Model**: which model is used, and downloading one.
+- **Privacy & History**: the permissions, and your last dictations.
+- **About**: the version, **Check for Updates** (asks GitHub only when you click), **Run Check** for
+  problems, and uninstalling, which removes the same as `utter uninstall`.
+- **Advanced**: the rarely needed settings.
+
+The first time, before utter was set up, the window goes through the setup instead: the same
+steps as `utter setup` in the Terminal. Changes take effect within 2 seconds (another model
+is tested first), and `config.toml` stays the only place where settings are kept.
 
 ## Dictation
 
@@ -347,7 +367,7 @@ transcriptions and `utter status` says what is wrong.
 | `dictation_mode` | hold | `hold`: hold the key while speaking; `tap`: tap to start, tap again to stop |
 | `dictation_live` | off | Words shown while you speak: `off`, `preview` (the accurate text is typed) or `paste` (the live words are typed: faster, more mistakes) |
 | `sounds` | true | Sounds when dictation starts, stops and fails |
-| `dictation_output` | type | `type` types the text (your clipboard is put back); `clipboard` only copies it; `type_and_copy` types it and leaves it on the clipboard as a normal copy (replacing what was there; it can sync to your other devices) |
+| `dictation_output` | type | `type` types the text (your clipboard is put back); `clipboard` only copies it; `type_and_copy` types it and leaves it on the clipboard as a normal copy (replacing what was there) |
 | `dictation_indicator` | true | The capsule at the bottom of the screen while you dictate |
 | `indicator_in_screen_capture` | false | Let screenshots, recordings and screen sharing show the capsule |
 | `indicator_message_seconds` | 2 | Seconds the capsule shows a problem (1 to 30) |
@@ -478,8 +498,12 @@ is the same.
 
 ## Privacy and security
 
-- Recordings and text stay on your Mac. utter connects to the internet only to download
-  a model, and only when you ask.
+- Recordings and text stay on your Mac. utter connects to the internet only when you ask:
+  to download a model, or to look for a new version (one request to GitHub that says
+  nothing about you or your Mac beyond what any web request does).
+- Text that utter puts on the clipboard stays on this Mac: Universal Clipboard does not
+  offer it to your iPhone, iPad or other Macs. When utter puts your own clipboard
+  back after typing, that copy stays on this Mac, too.
 - Only your macOS user account can reach utter's socket, and each app needs its own
   token (`utter clients`), which you can revoke.
 - The microphone is open only while you hold the trigger key or, in tap mode, between your

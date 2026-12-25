@@ -1,0 +1,62 @@
+//! How the menu opens utter's window: as an app of its own.
+
+use std::path::Path;
+use std::process::Command;
+
+/// Opens the window of the utter at `exe`.
+///
+/// utter.app is opened through macOS (`open -n`), not started as utter's child: the window
+/// may restart utter, and launchd ends a service's children with it.
+pub fn command(exe: &Path) -> Command {
+    let app = exe.ancestors().nth(3).filter(|app| {
+        app.extension().is_some_and(|e| e == "app") && exe.starts_with(app.join("Contents/MacOS"))
+    });
+    let Some(app) = app else {
+        // A development build has no app to open.
+        let mut command = Command::new(exe);
+        command.arg("window");
+        return command;
+    };
+    let mut command = Command::new("/usr/bin/open");
+    command
+        .args(["-n", "-a"])
+        .arg(app)
+        .args(["--args", "window"]);
+    command
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(exe: &str) -> Vec<String> {
+        let command = command(Path::new(exe));
+        [command.get_program()]
+            .into_iter()
+            .chain(command.get_args())
+            .map(|w| w.to_str().expect("utf8").to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn the_app_is_opened_by_macos_as_a_second_copy() {
+        assert_eq!(
+            words("/A b/utter.app/Contents/MacOS/utter"),
+            [
+                "/usr/bin/open",
+                "-n",
+                "-a",
+                "/A b/utter.app",
+                "--args",
+                "window"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_development_build_is_started_directly() {
+        for exe in ["/src/target/release/utter", "/x.app/utter", "/utter"] {
+            assert_eq!(words(exe), [exe, "window"]);
+        }
+    }
+}
