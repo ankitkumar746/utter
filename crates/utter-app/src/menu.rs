@@ -305,18 +305,23 @@ pub enum Row {
     Copy,
     /// The settings submenus ([`setting_menus`]), then the [`hide_line`].
     Settings,
+    /// "Open utter…": utter's window.
+    Open,
     /// "Quit utter".
     Quit,
 }
 
-/// The menu from top to bottom (user, 2026-12-22: Copy is a part of its own).
-pub const ROWS: [Row; 8] = [
+/// The menu from top to bottom (user, 2026-12-22: Copy is a part of its own; 2026-12-25:
+/// "Open utter…" just above Quit).
+pub const ROWS: [Row; 10] = [
     Row::Status,
     Row::Dictation,
     Row::Line,
     Row::Copy,
     Row::Line,
     Row::Settings,
+    Row::Line,
+    Row::Open,
     Row::Line,
     Row::Quit,
 ];
@@ -390,20 +395,25 @@ pub fn hide_line(status: &AppStatus) -> HideLine {
 
 /// The settings submenus for `status`, in the menu's order.
 pub fn setting_menus(status: &AppStatus) -> [SettingMenu; 4] {
+    choices(&status.dictation, status.idle_unload_minutes)
+}
+
+/// The choices for these settings: the menu's submenus, and utter's window uses the same.
+pub fn choices(dictation: &DictationSettings, idle_unload_minutes: u32) -> [SettingMenu; 4] {
     let word = |label: &str, value: &str, checked| Choice {
         label: label.to_owned(),
         value: format!("\"{value}\""),
         checked,
         enabled: true,
     };
-    let key = |label, key: DictationKey| word(label, key.as_str(), status.dictation.key == key);
-    let mode = |label, m: DictationMode| word(label, m.as_str(), status.dictation.mode == m);
-    let live = |label, l: DictationLive| word(label, l.as_str(), status.dictation.live == l);
+    let key = |label, key: DictationKey| word(label, key.as_str(), dictation.key == key);
+    let mode = |label, m: DictationMode| word(label, m.as_str(), dictation.mode == m);
+    let live = |label, l: DictationLive| word(label, l.as_str(), dictation.live == l);
     let fixed = unload_choices(0).len();
     // A tap on fn also opens the emoji picker (or whatever macOS's Globe key setting
     // says). Both together can still be set by command.
-    let tap = status.dictation.mode == DictationMode::Tap;
-    let fn_key = status.dictation.key == DictationKey::Fn;
+    let tap = dictation.mode == DictationMode::Tap;
+    let fn_key = dictation.key == DictationKey::Fn;
     let not_with = |clash: bool, why: &str, c: Choice| {
         if clash {
             Choice {
@@ -450,7 +460,7 @@ pub fn setting_menus(status: &AppStatus) -> [SettingMenu; 4] {
         SettingMenu {
             title: "Unload after",
             key: "idle_unload_minutes",
-            choices: unload_choices(status.idle_unload_minutes)
+            choices: unload_choices(idle_unload_minutes)
                 .into_iter()
                 .enumerate()
                 .map(|(i, (label, minutes, checked))| Choice {
@@ -738,7 +748,7 @@ mod tests {
     }
 
     #[test]
-    fn the_menu_has_four_parts_and_copy_is_one_of_them() {
+    fn the_menu_has_five_parts_and_open_is_just_above_quit() {
         let parts: Vec<&[Row]> = ROWS.split(|r| *r == Row::Line).collect();
         assert_eq!(
             parts,
@@ -746,6 +756,7 @@ mod tests {
                 &[Row::Status, Row::Dictation][..],
                 &[Row::Copy],
                 &[Row::Settings],
+                &[Row::Open],
                 &[Row::Quit],
             ]
         );

@@ -20,6 +20,7 @@ mod sandbox_probe;
 mod service;
 mod setup_cmd;
 mod summary;
+mod window_cmd;
 
 #[derive(Debug, Parser)]
 #[command(name = "utter", version, about = "Local speech-to-text for the Mac")]
@@ -46,6 +47,34 @@ enum Cmd {
         /// Tags the check result for the setup that asked.
         #[arg(long)]
         nonce: String,
+    },
+    /// utter's window: its settings, state, models, permissions and history.
+    #[command(hide = true)]
+    Window {
+        /// Light or dark, whatever the Mac uses.
+        #[arg(long)]
+        appearance: Option<WindowAppearance>,
+        /// The page to start on.
+        #[arg(long, default_value = "general")]
+        page: WindowPage,
+        /// Only pretend, starting in this state (development). Needs `UTTER_HOME` set to a
+        /// scratch folder: the settings in it are real; nothing else is.
+        #[arg(long, num_args = 0..=1, default_missing_value = "running")]
+        pretend: Option<WindowState>,
+        /// Open the uninstall sheet.
+        #[arg(long)]
+        uninstall: bool,
+        /// Open the sheet with the steps that let utter paste.
+        #[arg(long, conflicts_with = "uninstall")]
+        paste_steps: bool,
+        /// Make the window as high as its page, so nothing has to scroll.
+        #[arg(long)]
+        whole: bool,
+        /// Write a picture of the window (or of its sheet) to this new PNG file, then end.
+        /// Nothing comes on screen. Only with `--pretend`: the real window may show
+        /// dictations.
+        #[arg(long, value_name = "FILE", requires = "pretend")]
+        snapshot: Option<std::path::PathBuf>,
     },
     /// The small window that offers to let utter paste in one more app (started by the
     /// daemon, not by people).
@@ -177,6 +206,55 @@ enum Cmd {
     },
 }
 
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum WindowAppearance {
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum WindowPage {
+    General,
+    Dictation,
+    Model,
+    Privacy,
+    About,
+    Advanced,
+    /// The first-run setup, even if it was done before.
+    Setup,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum WindowState {
+    Running,
+    Restarting,
+    Trouble,
+    Problems,
+    Asking,
+    Newest,
+    NoAnswer,
+    NewVersion,
+    Downloading,
+    Stopped,
+    NothingYet,
+    SetupWelcome,
+    SetupPermissions,
+    SetupWaiting,
+    SetupPaste,
+    SetupPasteOld,
+    SetupAllowed,
+    SetupSkipped,
+    SetupLater,
+    SetupModel,
+    SetupDownloading,
+    SetupDownloaded,
+    SetupTry,
+    SetupWorked,
+    Removing,
+    Removed,
+    RemovedPartly,
+}
+
 #[derive(Debug, Subcommand)]
 enum ServiceCmd {
     /// The same as `utter enable`.
@@ -301,6 +379,7 @@ enum ModelsCmd {
 }
 
 fn main() -> ExitCode {
+    let started = std::time::Instant::now();
     let cli = Cli::parse();
     match cli.command {
         Some(Cmd::Worker {
@@ -311,6 +390,77 @@ fn main() -> ExitCode {
         }
         Some(Cmd::Worker { .. }) => run_worker(),
         Some(Cmd::PermissionsHelper { ask, nonce }) => permissions_helper(&ask, &nonce),
+        Some(Cmd::Window {
+            appearance,
+            page,
+            pretend,
+            uninstall,
+            paste_steps,
+            whole,
+            snapshot,
+        }) => run(|home, _| {
+            use utter_app::macos::window::{Appearance, Options, SheetKind};
+            use utter_app::window::{Section, trial::Pretend};
+            let options = Options {
+                file: home.config_file(),
+                appearance: appearance.map(|a| match a {
+                    WindowAppearance::Light => Appearance::Light,
+                    WindowAppearance::Dark => Appearance::Dark,
+                }),
+                page: match page {
+                    WindowPage::General | WindowPage::Setup => Section::General,
+                    WindowPage::Dictation => Section::Dictation,
+                    WindowPage::Model => Section::Model,
+                    WindowPage::Privacy => Section::Privacy,
+                    WindowPage::About => Section::About,
+                    WindowPage::Advanced => Section::Advanced,
+                },
+                sheet: match (uninstall, paste_steps) {
+                    (true, _) => Some(SheetKind::Uninstall),
+                    (_, true) => Some(SheetKind::PasteSteps),
+                    _ => None,
+                },
+                whole,
+                snapshot,
+                started,
+            };
+            let pretend = pretend.map(|p| match p {
+                WindowState::Running => Pretend::Running,
+                WindowState::Restarting => Pretend::Restarting,
+                WindowState::Trouble => Pretend::Trouble,
+                WindowState::Problems => Pretend::Problems,
+                WindowState::Asking => Pretend::Asking,
+                WindowState::Newest => Pretend::Newest,
+                WindowState::NoAnswer => Pretend::NoAnswer,
+                WindowState::NewVersion => Pretend::NewVersion,
+                WindowState::Downloading => Pretend::Downloading,
+                WindowState::Stopped => Pretend::Stopped,
+                WindowState::NothingYet => Pretend::NothingYet,
+                WindowState::SetupWelcome => Pretend::SetupWelcome,
+                WindowState::SetupPermissions => Pretend::SetupPermissions,
+                WindowState::SetupWaiting => Pretend::SetupWaiting,
+                WindowState::SetupPaste => Pretend::SetupPaste,
+                WindowState::SetupPasteOld => Pretend::SetupPasteOld,
+                WindowState::SetupAllowed => Pretend::SetupAllowed,
+                WindowState::SetupSkipped => Pretend::SetupSkipped,
+                WindowState::SetupLater => Pretend::SetupLater,
+                WindowState::SetupModel => Pretend::SetupModel,
+                WindowState::SetupDownloading => Pretend::SetupDownloading,
+                WindowState::SetupDownloaded => Pretend::SetupDownloaded,
+                WindowState::SetupTry => Pretend::SetupTry,
+                WindowState::SetupWorked => Pretend::SetupWorked,
+                WindowState::Removing => Pretend::Removing,
+                WindowState::Removed => Pretend::Removed,
+                WindowState::RemovedPartly => Pretend::RemovedPartly,
+            });
+            let setup = matches!(page, WindowPage::Setup);
+            // Setup's page is a pretended state of its own.
+            let pretend = pretend.map(|p| match p {
+                Pretend::Running if setup => Pretend::SetupWelcome,
+                p => p,
+            });
+            open_window(home, pretend, setup, options)
+        }),
         Some(Cmd::PasteOffer { app, last }) => paste_offer(&app, last),
         Some(Cmd::Daemon { launchd, headless }) => run_daemon(launchd, headless),
         Some(Cmd::Models { cmd }) => run_models(cmd),
@@ -363,25 +513,7 @@ fn main() -> ExitCode {
         Some(Cmd::Setup { yes }) => run_setup(yes),
         // Doctor reports an unsafe home as a finding rather than refusing to look.
         Some(Cmd::Doctor { json, fix, engine }) => run_unchecked(|home, io| {
-            let service = match service::require_default_home(home) {
-                Err(_) => service::ServiceView::NotForThisHome,
-                Ok(()) => {
-                    let parts = service_parts()?;
-                    let svc = parts.service(home);
-                    svc.view()?
-                }
-            };
-            let d = doctor_cmd::Doctor {
-                home,
-                list: utter_core::models::LIST,
-                engine: utter_engine::ENGINE_VERSION,
-                service,
-                pressure: utter_daemon::memory::pressure().as_str(),
-                fix,
-                sandbox: std::env::current_exe()
-                    .ok()
-                    .map(|exe| utter_daemon::sandbox::Setup::new(exe, home.models_dir())),
-            };
+            let d = doctor_for(home, fix)?;
             let findings = doctor_cmd::check(&d, io.err);
             let checked = doctor_cmd::report(&findings, io, json);
             if engine {
@@ -498,6 +630,64 @@ fn run(
     finish(result)
 }
 
+/// What `utter doctor` looks at on this Mac.
+fn doctor_for(
+    home: &utter_core::paths::UtterHome,
+    fix: bool,
+) -> Result<doctor_cmd::Doctor<'_>, cmd::CmdError> {
+    let service = match service::require_default_home(home) {
+        Err(_) => service::ServiceView::NotForThisHome,
+        Ok(()) => service_parts()?.service(home).view()?,
+    };
+    Ok(doctor_cmd::Doctor {
+        home,
+        list: utter_core::models::LIST,
+        engine: utter_engine::ENGINE_VERSION,
+        service,
+        pressure: utter_daemon::memory::pressure().as_str(),
+        fix,
+        sandbox: std::env::current_exe()
+            .ok()
+            .map(|exe| utter_daemon::sandbox::Setup::new(exe, home.models_dir())),
+    })
+}
+
+/// `utter window`. With `pretend` it works on a scratch home only, so it can never change
+/// the user's settings, and its daemon only pretends. Otherwise it opens with setup if utter
+/// was never set up, or if `setup` asks for that.
+fn open_window(
+    home: &utter_core::paths::UtterHome,
+    pretend: Option<utter_app::window::trial::Pretend>,
+    setup: bool,
+    options: utter_app::macos::window::Options,
+) -> Result<(), cmd::CmdError> {
+    use utter_app::window::trial::TrialDaemon;
+    let Some(pretend) = pretend else {
+        let daemon = window_cmd::RealDaemon::new(home.clone(), window_cmd::Mac, setup);
+        return utter_app::macos::window::run(daemon, options).map_err(cmd::CmdError);
+    };
+    let real = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".utter"));
+    if !scratch_home(home.root(), real.as_deref()) {
+        return Err(cmd::CmdError(
+            "`--pretend` needs UTTER_HOME set to an existing folder that is not your real one"
+                .into(),
+        ));
+    }
+    let daemon = TrialDaemon::pretending(pretend).with_settings(home.config_file());
+    utter_app::macos::window::run(daemon, options).map_err(cmd::CmdError)
+}
+
+/// Whether `root` is an existing folder other than (and not inside) `real`, links resolved.
+fn scratch_home(root: &std::path::Path, real: Option<&std::path::Path>) -> bool {
+    let Ok(root) = std::fs::canonicalize(root) else {
+        return false;
+    };
+    real.is_some_and(|real| {
+        let real = std::fs::canonicalize(real).unwrap_or_else(|_| real.to_path_buf());
+        !root.starts_with(real)
+    })
+}
+
 /// What a [`service::Service`] needs besides the home.
 struct ServiceParts {
     plist: std::path::PathBuf,
@@ -538,17 +728,21 @@ fn service_parts() -> Result<ServiceParts, cmd::CmdError> {
 fn with_service(
     f: impl FnOnce(&service::Service<'_>, &mut cmd::Out<'_>) -> Result<(), cmd::CmdError>,
 ) -> ExitCode {
-    run(|home, io| {
-        service::require_default_home(home)?;
-        if !home.root().exists() {
-            return Err(cmd::CmdError(format!(
-                "{} does not exist yet; run `utter setup`",
-                home.root().display()
-            )));
-        }
-        let parts = service_parts()?;
-        f(&parts.service(home), io)
-    })
+    run(|home, io| on_service(home, |svc| f(svc, io)))
+}
+
+fn on_service(
+    home: &utter_core::paths::UtterHome,
+    f: impl FnOnce(&service::Service<'_>) -> Result<(), cmd::CmdError>,
+) -> Result<(), cmd::CmdError> {
+    service::require_default_home(home)?;
+    if !home.root().exists() {
+        return Err(cmd::CmdError(format!(
+            "{} does not exist yet; run `utter setup`",
+            home.root().display()
+        )));
+    }
+    f(&service_parts()?.service(home))
 }
 
 /// `utter service refresh`: on a new Mac there is no `~/.utter` yet, and nothing to do.
@@ -564,19 +758,20 @@ fn refresh_service() -> ExitCode {
 /// memory, so it can remove the app this program is in.
 fn uninstall(yes: bool) -> ExitCode {
     use std::os::unix::process::CommandExt;
-    let failed = uninstall_command(yes, cfg!(debug_assertions)).exec();
+    let options = if yes { &["--yes"][..] } else { &[] };
+    let failed = uninstall_command(options, cfg!(debug_assertions)).exec();
     finish(Err(cmd::CmdError(format!(
         "cannot run /bin/bash: {failed}"
     ))))
 }
 
-/// What `utter uninstall` runs.
-fn uninstall_command(yes: bool, debug_build: bool) -> std::process::Command {
+/// What `utter uninstall` and the window's Uninstall run; the options are the script's.
+fn uninstall_command(options: &[&str], debug_build: bool) -> std::process::Command {
     const SCRIPT: &str = include_str!("../../../scripts/uninstall.sh");
     let mut bash = std::process::Command::new("/bin/bash");
     // -p: no functions or start-up file from the environment.
     bash.args(["-p", "-c", SCRIPT, "utter uninstall"])
-        .args(yes.then_some("--yes"));
+        .args(options);
     if !debug_build {
         // Only tests may point the script at stand-ins.
         bash.env_remove("UTTER_TEST_DIR");
@@ -1044,7 +1239,7 @@ mod uninstall_tests {
     #[test]
     fn only_a_debug_build_passes_the_test_folder_on() {
         let removed = |debug_build| {
-            super::uninstall_command(true, debug_build)
+            super::uninstall_command(&["--yes"], debug_build)
                 .get_envs()
                 .any(|(name, value)| name == "UTTER_TEST_DIR" && value.is_none())
         };
@@ -1212,6 +1407,43 @@ mod docs_tests {
             }
         }
         out
+    }
+
+    /// The window's trial never opens on the owner's own settings, whatever the path.
+    #[test]
+    fn the_window_trial_needs_a_scratch_home() {
+        let dir = tempfile::tempdir().expect("dir");
+        let real = dir.path().join(".utter");
+        let scratch = dir.path().join("scratch");
+        let link = dir.path().join("link");
+        for d in [&real, &real.join("state"), &scratch] {
+            std::fs::create_dir(d).expect("mkdir");
+        }
+        std::os::unix::fs::symlink(&real, &link).expect("link");
+        let ok = |root: &std::path::Path| super::scratch_home(root, Some(&real));
+        assert!(ok(&scratch));
+        assert!(!ok(&real));
+        assert!(!ok(&link));
+        assert!(!ok(&real.join("state")));
+        assert!(!ok(&dir.path().join("missing")));
+        assert!(!super::scratch_home(&scratch, None));
+    }
+
+    /// A picture of the real window could have dictations in it.
+    #[test]
+    fn only_a_pretended_window_has_its_picture_taken() {
+        use clap::Parser;
+        let parse = |more: &[&str]| {
+            super::Cli::try_parse_from(
+                ["utter", "window", "--snapshot", "a.png"]
+                    .iter()
+                    .chain(more),
+            )
+        };
+        let refused = parse(&[]).expect_err("refused").kind();
+        assert_eq!(refused, clap::error::ErrorKind::MissingRequiredArgument);
+        assert!(parse(&["--pretend"]).is_ok());
+        assert!(parse(&["--pretend", "stopped"]).is_ok());
     }
 
     #[test]

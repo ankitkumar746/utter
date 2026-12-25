@@ -36,12 +36,14 @@ impl AppHelper {
         })
     }
 
-    /// `open -n [-W] -a <app> --args permissions-helper --ask <what> --nonce <n>`.
+    /// `open -n [-W -g] -a <app> --args permissions-helper --ask <what> --nonce <n>`.
     fn open(&self, what: &str, wait: bool) {
         let mut cmd = Command::new("/usr/bin/open");
         cmd.arg("-n");
         if wait {
-            cmd.arg("-W");
+            // In the background: the window looks every two seconds while the user is busy in
+            // System Settings, which must stay in front.
+            cmd.args(["-W", "-g"]);
         }
         cmd.arg("-a")
             .arg(&self.app)

@@ -7,6 +7,7 @@
 
 use std::io::Write;
 
+use utter_app::window::setup::MAX_TRIES;
 use utter_core::download::Done;
 use utter_core::models::{Entry, Kind};
 
@@ -23,6 +24,13 @@ pub struct Mac {
     pub memory_gb: u64,
     /// Free space where utter's folder is, in MB.
     pub free_mb: u64,
+}
+
+impl Mac {
+    /// utter is made for 8 GB or more.
+    pub fn is_small(&self) -> bool {
+        self.memory_gb < 8
+    }
 }
 
 /// What [`prepare`] did about the `cli` client token.
@@ -105,7 +113,7 @@ pub fn setup(
             "utter needs a Mac with Apple Silicon (M1 or later): its speech engine runs on the Mac's graphics processor".into(),
         ));
     }
-    if mac.memory_gb < 8 {
+    if mac.is_small() {
         say(
             ctx,
             PAD,
@@ -146,12 +154,8 @@ pub fn setup(
         ready = steps.ready;
         copies = steps.grants.as_ref().is_some_and(|g| !allowed(g)[2]);
         // A running utter sees grants as they were when it started.
-        let stale = match (&steps.grants, &p.running) {
-            (Some(fresh), Some(seen)) => allowed(fresh) != allowed(seen),
-            (Some(_), None) => true,
-            (None, _) => false,
-        };
-        if stale {
+        let fresh = steps.grants.as_ref();
+        if fresh.is_some_and(|fresh| is_stale(fresh, p.running.as_ref())) {
             restart_after = p.restart.take();
         }
     }
@@ -195,6 +199,8 @@ pub fn setup(
         }
     }
     if left.is_empty() {
+        // The window need not go on with a setup it began.
+        utter_app::window::setup::Progress::forget(&ctx.home.state_dir())?;
         section(ctx, "READY")?;
         let try_it = if ready {
             let then = if copies { "\nThen press ⌘V." } else { "" };
@@ -285,8 +291,14 @@ fn allowed(p: &utter_app::permissions::Permissions) -> [bool; 3] {
     ]
 }
 
-/// How often setup asks for one permission before it goes on without it.
-const MAX_TRIES: u32 = 3;
+/// Whether the running utter does not see the grants as they are now (`fresh`); `seen` is
+/// what it says itself, if it does.
+pub fn is_stale(
+    fresh: &utter_app::permissions::Permissions,
+    seen: Option<&utter_app::permissions::Permissions>,
+) -> bool {
+    seen.is_none_or(|seen| allowed(fresh) != allowed(seen))
+}
 
 /// What setup says about one permission.
 struct Words {

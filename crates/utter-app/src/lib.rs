@@ -16,6 +16,7 @@ pub mod other_app;
 pub mod output;
 pub mod permissions;
 pub mod ptt;
+pub mod window;
 
 #[cfg(target_os = "macos")]
 pub use run::{Channels, MenuFiles, exit_process, run_menu};

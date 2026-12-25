@@ -7,7 +7,7 @@ through a small private API.
 <p align="center"><img src="https://raw.githubusercontent.com/ankitkumar746/media/294ede7bc73ce6783301f146b90f8a3473abc274/utter/svg/dictation-desktop.svg" width="860" alt="Hold Right Option and speak: utter pastes a prompt into a coding agent in Terminal, then a message into a chat app"></p>
 
 - **Private.** The speech model runs on your Mac. No account, no cloud; utter goes online
-  only to download a model, when you ask.
+  only when you ask: to download a model, or to look for a new version.
 - **Fast.** A short sentence is typed about a second after you let go: 0.1 to
   0.2 s of work per second of speech on an 8 GB Apple Silicon MacBook, with 1.4% of
   words wrong on the public test clips.

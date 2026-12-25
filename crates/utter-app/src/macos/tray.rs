@@ -4,8 +4,6 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 
-use objc2_app_kit::NSPasteboard;
-use objc2_foundation::NSString;
 use tray_icon::menu::{
     CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu,
 };
@@ -17,10 +15,7 @@ use crate::menu::{
     Change, FIX_POSITION, HideLine, Icon, MenuView, Pane, ROWS, Row, SettingMenu, changes,
     hide_line, needs_paste_window, setting_menus, view,
 };
-
-/// AppKit's `NSPasteboardTypeString`. Reading the AppKit constant is an unsafe extern
-/// static, so the value is written out (the M0 spike checked it matches).
-const TYPE_STRING: &str = "public.utf8-plain-text";
+use crate::output::Pasteboard;
 
 struct Ui {
     tray: TrayIcon,
@@ -86,6 +81,25 @@ pub(super) fn open_pane(pane: Pane) {
         .spawn();
 }
 
+/// Opens utter's window (one that is open comes to the front, see `window::run`).
+fn open_window() {
+    let Ok(exe) = std::env::current_exe().and_then(|exe| exe.canonicalize()) else {
+        return;
+    };
+    let mut open = crate::window::open::command(&exe);
+    // Waited for on a thread of its own, so that no ended process is left behind.
+    let waiting = std::thread::Builder::new()
+        .name("utter-open".into())
+        .spawn(move || {
+            if let Err(e) = open.status() {
+                eprintln!("utter: could not open the window ({e})");
+            }
+        });
+    if let Err(e) = waiting {
+        eprintln!("utter: could not open the window ({e})");
+    }
+}
+
 thread_local! {
     static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
 }
@@ -118,6 +132,7 @@ pub fn build(
     let dictation = MenuItem::new(&shown.dictation, false, None);
     let fix = MenuItem::new("", true, None);
     let copy = MenuItem::new("Copy last transcript", shown.copy_enabled, None);
+    let open = MenuItem::new("Open utter…", true, None);
     let quit = MenuItem::new("Quit utter", shown.quit_enabled, None);
     let settings: Vec<SettingUi> = setting_menus(first).map(SettingUi::new).into();
     let hide_shown = hide_line(first);
@@ -135,6 +150,7 @@ pub fn build(
                 .map(|s| &s.submenu as &dyn IsMenuItem)
                 .chain([&hide as _])
                 .collect(),
+            Row::Open => vec![&open],
             Row::Quit => vec![&quit],
         };
         menu.append_items(&items)
@@ -148,6 +164,7 @@ pub fn build(
     tray.set_icon_templated(icon(shown.icon))
         .map_err(|e| format!("menu bar icon: {e}"))?;
     let (copy_id, quit_id, fix_id) = (copy.id().clone(), quit.id().clone(), fix.id().clone());
+    let open_id = open.id().clone();
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
         if e.id == quit_id {
             crate::macos::dictation::shutdown();
@@ -162,6 +179,8 @@ pub fn build(
                     });
                 }
             });
+        } else if e.id == open_id {
+            open_window();
         } else if e.id == fix_id {
             let pane = UI.with(|ui| ui.borrow().as_ref().and_then(|ui| ui.fix_pane));
             if let Some(pane) = pane {
@@ -319,7 +338,5 @@ fn setting_clicked(e: &MenuEvent) -> Option<(&'static str, String)> {
 
 /// A plain copy, as the user asked for it (not marked temporary).
 fn copy_text(text: &str) {
-    let pb = NSPasteboard::generalPasteboard();
-    pb.clearContents();
-    pb.setString_forType(&NSString::from_str(text), &NSString::from_str(TYPE_STRING));
+    super::pasteboard::General.write_text(text, false);
 }

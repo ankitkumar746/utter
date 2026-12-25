@@ -1266,6 +1266,50 @@ fn uninstall_deletes_the_signing_keychain_after_a_second_yes() {
     assert!(!there(&mac.home(KEYCHAIN)));
 }
 
+/// The window's box: there is no terminal to ask in.
+#[test]
+fn uninstall_deletes_the_signing_keychain_without_asking_when_told_to() {
+    let mac = Mac::new();
+    let app = mac.app("Applications", "1.0.0");
+    mac.set_up(&app);
+    let text = mac.uninstall(&["--yes", "--delete-keychain"], "").ok();
+    assert!(!text.contains("[y/N]"), "{text}");
+    assert!(!there(&app) && !there(&mac.home(".utter")));
+    assert!(!there(&mac.home(KEYCHAIN)), "{text}");
+    assert!(text.contains("Deleted the signing keychain."), "{text}");
+    assert!(!text.contains("Kept"), "{text}");
+
+    // Only together with --yes: alone it is a mistake, not half an answer.
+    let mac = Mac::new();
+    let before = mac.everything();
+    for args in [
+        &["--delete-keychain"][..],
+        &["--delete-keychain", "--yes"],
+        &["--yes --delete-keychain"],
+        &["--yes", "--delete-keychain", "--yes"],
+    ] {
+        let ran = mac.uninstall(args, "y\ny\n");
+        assert_eq!(ran.code, Some(2), "{args:?}: {}", ran.text);
+    }
+    assert_eq!(mac.everything(), before);
+}
+
+#[test]
+fn uninstall_says_so_when_the_signing_keychain_cannot_be_deleted() {
+    let mac = Mac::new();
+    mac.fail("security-delete-keychain");
+    let text = mac.uninstall(&["--yes", "--delete-keychain"], "").failed();
+    assert!(
+        text.contains("Could not delete utter's signing keychain"),
+        "{text}"
+    );
+    assert!(!text.contains("utter is removed."), "{text}");
+    assert!(
+        text.contains("Not removed: the folder"),
+        "to its end: {text}"
+    );
+}
+
 #[test]
 fn uninstall_resets_permissions_when_the_app_is_already_gone() {
     let mac = Mac::new();
@@ -1355,13 +1399,17 @@ fn uninstall_deletes_only_a_keychain_with_utters_own_name() {
     let mac = Mac::new();
     mac.write("home/Library/Keychains/login.keychain-db", "passwords");
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/uninstall.sh");
-    let mut cmd = Command::new("/bin/bash");
-    cmd.arg("-c")
-        .arg("export UTTER_SIGN_KEYCHAIN=\"$HOME/Library/Keychains/login.keychain-db\"; exec /bin/bash \"$0\"")
-        .arg(script);
-    let text = mac.run(cmd, "y\ny\ny\n").ok();
-    assert!(!mac.calls().contains("delete-keychain"), "{text}");
-    assert!(text.contains("security delete-keychain"), "{text}");
+    for args in [&[][..], &["--yes", "--delete-keychain"]] {
+        let mut cmd = Command::new("/bin/bash");
+        cmd.arg("-c")
+            .arg("export UTTER_SIGN_KEYCHAIN=\"$HOME/Library/Keychains/login.keychain-db\"; exec /bin/bash \"$0\" \"$@\"")
+            .arg(&script)
+            .args(args);
+        let text = mac.run(cmd, "y\ny\ny\n").ok();
+        assert!(!mac.calls().contains("delete-keychain"), "{text}");
+        assert!(text.contains("security delete-keychain"), "{text}");
+    }
+    assert!(there(&mac.home("Library/Keychains/login.keychain-db")));
 }
 
 #[test]
