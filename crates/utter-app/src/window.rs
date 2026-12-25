@@ -929,6 +929,8 @@ pub fn serve(
         // Every waiting job first: showing the file between two quick clicks on one switch
         // would flip it back and forth.
         while let Some(job) = next {
+            // Whoever uses the window sees it, whatever macOS said last.
+            watched = true;
             let done = match job {
                 // A number that was still being typed, for example, must not make utter's
                 // folder again.

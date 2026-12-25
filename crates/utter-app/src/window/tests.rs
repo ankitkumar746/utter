@@ -1506,13 +1506,13 @@ fn nothing_is_looked_up_while_the_window_cannot_be_seen() {
         });
         tx.send(Job::Act(Action::Start)).expect("send");
         tx.send(Job::Watch(false)).expect("send");
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(600));
         let before = looks.load(Ordering::Relaxed);
-        std::thread::sleep(POLL + Duration::from_millis(300));
+        std::thread::sleep(POLL + Duration::from_millis(600));
         let hidden = looks.load(Ordering::Relaxed);
         assert_eq!(hidden > before, looks_while_hidden, "setup: {in_setup}");
         tx.send(Job::Watch(true)).expect("send");
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(600));
         assert!(looks.load(Ordering::Relaxed) > hidden, "looks at once");
         drop(tx);
         let shown = worker.join().expect("worker");
@@ -1521,4 +1521,44 @@ fn nothing_is_looked_up_while_the_window_cannot_be_seen() {
         assert_eq!(last.answers, 1);
         assert!(last.problem.is_some());
     }
+}
+
+/// Whoever clicks sees the window, whatever macOS said about it last: the result of
+/// something that takes long must still show up.
+#[test]
+fn a_click_is_followed_up_even_if_the_window_was_thought_hidden() {
+    use std::cell::Cell;
+    struct Slow(Cell<u32>);
+    impl Daemon for Slow {
+        fn state(&self) -> State {
+            self.0.set(self.0.get() + 1);
+            let mut state = TrialDaemon::default().state();
+            // At the start and right after the click it still goes on.
+            state.run = if self.0.get() <= 2 {
+                Run::Changing(Change::Restart)
+            } else {
+                Run::Stopped
+            };
+            state
+        }
+        fn act(&mut self, _: Action) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().expect("dir");
+    let file = dir.path().join("config.toml");
+    let (tx, rx) = mpsc::channel();
+    let (over, ended) = mpsc::channel();
+    tx.send(Job::Watch(false)).expect("send");
+    tx.send(Job::Act(Action::Restart)).expect("send");
+    std::thread::spawn(move || {
+        serve(&rx, &file, Slow(Cell::new(0)), &mut |_| {}, &mut |f| {
+            if f.state.run == Run::Stopped {
+                let _ = over.send(());
+            }
+        });
+    });
+    let shown = ended.recv_timeout(POLL * 5);
+    drop(tx);
+    shown.expect("the end of the restart is shown");
 }

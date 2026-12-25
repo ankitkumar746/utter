@@ -26,8 +26,8 @@ use objc2::{
 use objc2_app_kit::{
     NSAccessibility, NSAlert, NSAlertFirstButtonReturn, NSAppearance, NSApplication,
     NSApplicationActivationOptions, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle, NSBezierPath,
-    NSBitmapImageFileType, NSButton, NSButtonType, NSCellImagePosition, NSColor,
+    NSApplicationOcclusionState, NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle,
+    NSBezierPath, NSBitmapImageFileType, NSButton, NSButtonType, NSCellImagePosition, NSColor,
     NSColorSystemEffect, NSControl, NSControlSize, NSControlStateValueOn,
     NSControlTextEditingDelegate, NSFont, NSFontAttributeName, NSForegroundColorAttributeName,
     NSImage, NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSLineBreakMode,
@@ -35,8 +35,8 @@ use objc2_app_kit::{
     NSScrollView, NSSplitViewController, NSSplitViewItem, NSStepper, NSSwitch, NSTableCellView,
     NSTableColumn, NSTableView, NSTableViewDataSource, NSTableViewDelegate,
     NSTableViewRowSizeStyle, NSTableViewStyle, NSTextAlignment, NSTextField, NSTextFieldDelegate,
-    NSToolbar, NSView, NSViewController, NSWindow, NSWindowOcclusionState, NSWindowOrderingMode,
-    NSWindowStyleMask, NSWindowTitleVisibility,
+    NSToolbar, NSView, NSViewController, NSWindow, NSWindowOrderingMode, NSWindowStyleMask,
+    NSWindowTitleVisibility,
 };
 use objc2_foundation::{
     NSAttributedString, NSData, NSDictionary, NSIndexSet, NSMutableAttributedString,
@@ -640,9 +640,8 @@ impl Ui {
         }
         let shown = self.shown.replace(Some((now, answers)));
         if new_page {
-            if !matches!(now, Showing::Page(_)) {
-                self.screen.clear();
-            }
+            // Also when setup ends: the box for the first dictation holds its words.
+            self.screen.clear();
             self.scroll.setDocumentView(Some(&self.page().view));
         }
         // A page shown again may hold what was typed there before.
@@ -662,6 +661,8 @@ impl Ui {
         if self.in_setup.replace(Some(setup)) == Some(setup) {
             return;
         }
+        // Read first: hiding the sidebar may already change it.
+        let NSRect { origin, size } = self.window.frame();
         self.sidebar.item.setCollapsed(setup);
         self.title.setHidden(setup);
         self.edge.setHidden(setup);
@@ -676,7 +677,6 @@ impl Ui {
         };
         self.window.setTitleVisibility(title);
         // Around the same middle, with the title bar where it is.
-        let NSRect { origin, size } = self.window.frame();
         let x = origin.x + ((size.width - width) / 2.0).round();
         let y = origin.y + size.height - height;
         let frame = ns_rect(x, y, width, height);
@@ -933,8 +933,11 @@ impl Ui {
 
     /// The window came in sight, or went out of it.
     fn sight_changed(&self) {
-        let visible = NSWindowOcclusionState::Visible;
-        self.send(Job::Watch(self.window.occlusionState().contains(visible)));
+        // The app's own state: the event is about that one, and the window is all it shows.
+        let now = NSApplication::sharedApplication(self.kit.mtm).occlusionState();
+        self.send(Job::Watch(
+            now.contains(NSApplicationOcclusionState::Visible),
+        ));
     }
 
     /// Before the process ends: takes a number still being typed, and waits for the last
