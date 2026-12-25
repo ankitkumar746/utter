@@ -2,11 +2,13 @@
 
 ## Checks
 
-`just check` runs everything a push needs: formatting, lints, the unit, integration and
-contract tests (with a fake speech engine), dependency checks, a check that
-`THIRD-PARTY-LICENSES.md` is current (`just notices` rewrites it; needs `cargo-about`
-from the Brewfile), the real-model tests and the golden run.
-The pre-push hook runs it (`just hooks` once after cloning).
+| | runs | when |
+|---|---|---|
+| `just check-ci` | formatting, lints, the unit, integration and contract tests (with a fake speech engine), dependency checks, and whether `THIRD-PARTY-LICENSES.md` is current (`just notices` rewrites it; needs `cargo-about` from the Brewfile) | GitHub, on every pull request and on `main` |
+| `just check-mac` | the real-model tests and the golden run | on a Mac with the model: before a release, and before merging a change to the engine, the worker, the audio or a dependency |
+
+`just check` runs both. The pre-push hook checks only the formatting (`just hooks` once after
+cloning).
 
 ## The app bundle and signing
 

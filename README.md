@@ -162,12 +162,13 @@ It lists what goes and asks first. You do not need the cloned folder for it.
 
 ```sh
 brew bundle  # the developer tools: just, cargo-deny, cargo-about (and cmake)
-just hooks   # once after cloning: run the checks before every push
+just hooks   # once after cloning: check the formatting before every push
 just check   # formatting, lints, tests, dependency licences, accuracy
 ```
 
-`just check` includes the real-model tests and the accuracy run, so it needs the default
-model downloaded. Builds use at most three parallel jobs, to stay comfortable on 8 GB.
+GitHub runs all but the real-model tests and the accuracy run on every pull request. Those
+two need the default model downloaded (`just check-mac`). Builds use at most three parallel
+jobs, to stay comfortable on 8 GB.
 See [docs/development.md](docs/development.md).
 
 ## Licence
