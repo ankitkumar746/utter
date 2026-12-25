@@ -23,10 +23,11 @@ env:
   HOMEBREW_NO_INSTALL_CLEANUP: "1"
 
 jobs:
-  lint:
-    # macOS 27 on Apple silicon.
+  mac:
+    # macOS 27 on Apple silicon. One job, not two: GitHub is often short of Macs, and a job
+    # that gets none within 15 minutes is cancelled ("not acquired by Runner"; run it again).
     runs-on: xcode-27
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       # Actions are pinned to a commit: a tag can be moved.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -37,25 +38,10 @@ jobs:
           path: |
             ~/.cargo/registry
             target
-          key: lint-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          key: mac-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - run: brew install --quiet cmake just
       - run: just fmt-check
       - run: just lint
-
-  test:
-    runs-on: xcode-27
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            target
-          key: test-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - run: brew install --quiet cmake just
       - run: just test
 
   dependencies:
