@@ -17,5 +17,5 @@ step() { # number title → a heading (the number only during install.sh)
 heading() { printf '\n%s%s%s\n' "$BOLD" "$*" "$OFF"; }
 say() { printf "$IN%s\n" "$@"; } # one line for each argument
 aside() { printf "$IN$GREY%s$OFF\n" "$@"; }
-good() { printf "$IN$GREEN✓$OFF %s\n" "$*"; }
+good() { printf "$IN${GREEN}✓${OFF} %s\n" "$*"; }
 indent() { sed "s/^/$IN/"; }

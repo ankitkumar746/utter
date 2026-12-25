@@ -194,6 +194,8 @@ impl Mac {
             .env("HOME", self.at("home"))
             .env("TMPDIR", std::env::temp_dir())
             .env("SHELL", self.shell)
+            // As in Terminal: macOS's bash reads some characters differently with it.
+            .env("LANG", "en_US.UTF-8")
             .env("PATH", path)
             .stdin(Stdio::piped())
             .stderr(out.try_clone().expect("output"))

@@ -147,7 +147,8 @@ Hold a key, speak, let go, and your words are typed where your cursor is.
   ${BOLD}Your privacy${OFF}
     Your speech and your text stay on this Mac. utter opens no network port, and goes
     online only to download the speech model. This installer also downloads build tools
-    and the libraries utter is built from. utter is open source: all of it is in this folder.
+    and the libraries utter is built from. utter is open source: all of it is in this
+    folder.
 
 TEXT
 if ! ask "Continue?"; then
