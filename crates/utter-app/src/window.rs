@@ -686,6 +686,8 @@ pub enum Job {
     ShowFile,
     /// Only put the controls back to what is true.
     Refresh,
+    /// Whether the user can see the window (not while it is covered or in the Dock).
+    Watch(bool),
 }
 
 /// A value without the quotes TOML puts around words.
@@ -900,12 +902,25 @@ pub fn serve(
     let mut facts = look(&daemon, None, 0);
     show(facts.clone());
     let mut removing = false;
+    let mut watched = true;
     loop {
-        let mut next = match jobs.recv_timeout(POLL) {
+        // Setup and uninstalling go on beside System Settings, which may cover the window.
+        let idle = !watched && facts.state.setup.is_none() && facts.state.removal.is_none();
+        let next = if idle {
+            jobs.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            jobs.recv_timeout(POLL)
+        };
+        let mut next = match next {
             Ok(job) => Some(job),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return,
         };
+        // Not something the user did to a control: it answers nothing.
+        while let Some(Job::Watch(now)) = next {
+            watched = now;
+            next = jobs.try_recv().ok();
+        }
         let (mut problem, mut answers) = (facts.problem.clone(), facts.answers);
         if next.is_some() {
             problem = None;
@@ -933,6 +948,10 @@ pub fn serve(
                     Ok(())
                 }
                 Job::Refresh => Ok(()),
+                Job::Watch(now) => {
+                    watched = now;
+                    Ok(())
+                }
             };
             if let Err((key, text)) = done {
                 // The first one: a later change that worked must not hide it.

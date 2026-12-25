@@ -1471,3 +1471,54 @@ fn the_update_lines_go_to_the_folder_utter_was_built_in() {
         .0;
     assert!(Path::new(folder).join("install.sh").is_file(), "{lines}");
 }
+
+/// A window that is covered or in the Dock costs nothing: utter is asked again only once the
+/// user can see it.
+#[test]
+fn nothing_is_looked_up_while_the_window_cannot_be_seen() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Counts(Arc<AtomicUsize>, bool);
+    impl Daemon for Counts {
+        fn state(&self) -> State {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            let mut state = TrialDaemon::default().state();
+            if self.1 {
+                state.setup = TrialDaemon::pretending(Pretend::SetupWelcome).state().setup;
+            }
+            state
+        }
+        fn act(&mut self, _: Action) -> Result<(), String> {
+            Err("no".into())
+        }
+    }
+    // Setup goes on beside System Settings, which may cover it.
+    for (in_setup, looks_while_hidden) in [(false, false), (true, true)] {
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("config.toml");
+        let looks = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel();
+        let daemon = Counts(looks.clone(), in_setup);
+        let worker = std::thread::spawn(move || {
+            let mut shown = Vec::new();
+            serve(&rx, &file, daemon, &mut |_| {}, &mut |f| shown.push(f));
+            shown
+        });
+        tx.send(Job::Act(Action::Start)).expect("send");
+        tx.send(Job::Watch(false)).expect("send");
+        std::thread::sleep(Duration::from_millis(300));
+        let before = looks.load(Ordering::Relaxed);
+        std::thread::sleep(POLL + Duration::from_millis(300));
+        let hidden = looks.load(Ordering::Relaxed);
+        assert_eq!(hidden > before, looks_while_hidden, "setup: {in_setup}");
+        tx.send(Job::Watch(true)).expect("send");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(looks.load(Ordering::Relaxed) > hidden, "looks at once");
+        drop(tx);
+        let shown = worker.join().expect("worker");
+        // Coming into sight is no answer to a click: what is typed and the problem stay.
+        let last = shown.last().expect("shown");
+        assert_eq!(last.answers, 1);
+        assert!(last.problem.is_some());
+    }
+}

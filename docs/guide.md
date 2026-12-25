@@ -136,7 +136,7 @@ While utter runs, its icon sits in the menu bar. Click it for:
   screenshots, recordings and screen sharing; unticked is the same as
   `indicator_in_screen_capture = true`. You still see it yourself either way. Some apps capture it even when hidden;
 - **Open utter…**: opens [utter's window](#utters-window);
-- **Quit utter**: stops utter, the same as `utter stop`. It starts again at your next
+- **Quit utter**: stops utter, the same as `utter stop`, and closes its window. It starts again at your next
   login (if login start is on), with `utter start`, or by opening utter.app.
 
 There is only ever one utter. Opening utter.app from Finder, or typing `utter daemon`,

@@ -18,3 +18,4 @@ pub mod session;
 pub mod sounds;
 pub mod tray;
 pub mod window;
+pub mod window_process;

@@ -169,6 +169,8 @@ pub fn build(
         if e.id == quit_id {
             crate::macos::dictation::shutdown();
             handle.shutdown();
+            // Quit means all of utter: its window too.
+            super::window_process::close();
             // Show it at once, so a second click cannot happen while the daemon is busy.
             dispatch2::DispatchQueue::main().exec_async(|| {
                 let last = UI.with(|ui| ui.borrow().as_ref().map(|ui| ui.last.clone()));

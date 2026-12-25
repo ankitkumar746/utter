@@ -26,18 +26,21 @@ use objc2::{
 use objc2_app_kit::{
     NSAccessibility, NSAlert, NSAlertFirstButtonReturn, NSAppearance, NSApplication,
     NSApplicationActivationOptions, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSBackingStoreType, NSBezelStyle, NSBezierPath, NSBitmapImageFileType, NSButton, NSButtonType,
-    NSCellImagePosition, NSColor, NSColorSystemEffect, NSControl, NSControlSize,
-    NSControlStateValueOn, NSControlTextEditingDelegate, NSEvent, NSEventType, NSFont,
-    NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSImageScaling,
-    NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSPopUpButton, NSProgressIndicator,
-    NSProgressIndicatorStyle, NSRunningApplication, NSScrollElasticity, NSScrollView, NSStepper,
-    NSSwitch, NSTextAlignment, NSTextField, NSTextFieldDelegate, NSToolbar, NSView, NSWindow,
-    NSWindowOrderingMode, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle, NSBezierPath,
+    NSBitmapImageFileType, NSButton, NSButtonType, NSCellImagePosition, NSColor,
+    NSColorSystemEffect, NSControl, NSControlSize, NSControlStateValueOn,
+    NSControlTextEditingDelegate, NSFont, NSFontAttributeName, NSForegroundColorAttributeName,
+    NSImage, NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSLineBreakMode,
+    NSPopUpButton, NSProgressIndicator, NSProgressIndicatorStyle, NSResponder, NSScrollElasticity,
+    NSScrollView, NSSplitViewController, NSSplitViewItem, NSStepper, NSSwitch, NSTableCellView,
+    NSTableColumn, NSTableView, NSTableViewDataSource, NSTableViewDelegate,
+    NSTableViewRowSizeStyle, NSTableViewStyle, NSTextAlignment, NSTextField, NSTextFieldDelegate,
+    NSToolbar, NSView, NSViewController, NSWindow, NSWindowOcclusionState, NSWindowOrderingMode,
+    NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
-    NSAttributedString, NSData, NSDictionary, NSMutableAttributedString, NSNotification, NSObject,
-    NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+    NSAttributedString, NSData, NSDictionary, NSIndexSet, NSMutableAttributedString,
+    NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
 };
 use tray_icon::menu::{Menu, PredefinedMenuItem, Submenu};
 use utter_core::paths::UtterHome;
@@ -54,8 +57,7 @@ use crate::window::{
 };
 
 const WIDTH: f64 = 840.0;
-const MIN_HEIGHT: f64 = 600.0;
-/// A page that needs more than this scrolls.
+/// The same for every page, so the window does not jump; a page that needs more scrolls.
 const MAX_HEIGHT: f64 = 740.0;
 const SHEET_WIDTH: f64 = 480.0;
 /// The steps for pasting have long lines.
@@ -66,18 +68,13 @@ const SETUP_HEIGHT: f64 = 560.0;
 /// Below the title bar.
 const SETUP_TOP: f64 = 42.0;
 const SETUP_PAD: f64 = 60.0;
-const SIDEBAR: Rect = Rect {
-    x: 8.0,
-    y: 8.0,
-    w: 212.0,
-    h: 0.0,
-};
-const PAGE_X: f64 = SIDEBAR.x + SIDEBAR.w;
+const SIDEBAR: f64 = 220.0;
+/// Where the sidebar's list starts: below the title bar's buttons.
+const LIST_TOP: f64 = 46.0;
+const ROW: f64 = 36.0;
 /// A label draws its text this far inside its frame.
 const LABEL_INSET: f64 = 2.0;
-/// Tags of the sidebar's buttons and of the sheet's controls; a page's controls are tagged
-/// with their place in it.
-const SECTION_TAG: isize = 1_000_000;
+/// Tag of the sheet's controls; a page's controls are tagged with their place in it.
 const SHEET_TAG: isize = 2_000_000;
 /// The sheet's hidden button for the Esc key.
 const ESCAPE_TAG: isize = 3_000_000;
@@ -180,14 +177,10 @@ pub fn run(daemon: impl Daemon + 'static, options: Options) -> Result<(), String
     Ok(())
 }
 
-/// Brings a window that is open already to the front; whether there is one. Of utter's
-/// processes only the one with the window has a Dock icon ("regular"), and this one has none yet.
+/// Brings a window that is open already to the front; whether there is one. This process has
+/// no Dock icon yet, so it does not find itself.
 fn show_the_open_one(app: &NSApplication) -> bool {
-    let id = NSString::from_str("local.utter");
-    let open = NSRunningApplication::runningApplicationsWithBundleIdentifier(&id)
-        .iter()
-        .find(|a| a.activationPolicy() == NSApplicationActivationPolicy::Regular);
-    let Some(open) = open else {
+    let Some(open) = super::window_process::open_ones().into_iter().next() else {
         return false;
     };
     // macOS lets an app come forward when the active one makes way for it: this process was
@@ -427,10 +420,13 @@ impl Surface {
     }
 }
 
-struct SidebarItem {
-    button: Retained<SidebarButton>,
-    selection: Retained<Fill>,
-    label: Retained<NSTextField>,
+/// The sidebar: macOS's own list, so that clicks, keys, VoiceOver and the look of the chosen
+/// row are the system's.
+struct Sidebar {
+    item: Retained<NSSplitViewItem>,
+    table: Retained<NSTableView>,
+    dot: Retained<Fill>,
+    status: [Retained<NSTextField>; 2],
 }
 
 struct OpenSheet {
@@ -443,16 +439,16 @@ struct Ui {
     kit: Kit,
     window: Retained<NSWindow>,
     _menu: Menu,
-    sidebar: Retained<Fill>,
-    sections: Vec<SidebarItem>,
-    line: Retained<Fill>,
-    dot: Retained<Fill>,
-    status: [Retained<NSTextField>; 2],
+    sidebar: Sidebar,
     title: Retained<NSTextField>,
     /// The line under the title of a page that scrolls.
     edge: Retained<Fill>,
     scroll: Retained<NSScrollView>,
-    page: Surface,
+    /// The pages, in the sidebar's order. Each keeps its controls once it was shown: building
+    /// them again for every click is slower, and AppKit does not give all their memory back.
+    pages: [Surface; Section::ALL.len()],
+    /// The screens of setup and of uninstalling.
+    screen: Surface,
     /// The bar at the bottom of setup.
     foot: Surface,
     /// Whether the window has setup's shape; `None` before it is first drawn.
@@ -492,59 +488,46 @@ impl Ui {
         };
         let window = new_window(
             mtm,
-            (WIDTH, MIN_HEIGHT),
+            (WIDTH, MAX_HEIGHT),
             NSWindowStyleMask::Titled
                 | NSWindowStyleMask::Closable
                 | NSWindowStyleMask::Miniaturizable
                 | NSWindowStyleMask::FullSizeContentView,
         );
         window.setTitle(&NSString::from_str("utter"));
+        window.setBackgroundColor(Some(&NSColor::textBackgroundColor()));
         let content = Fill::new(mtm, Paint::Window);
-        window.setContentView(Some(&content));
-        let sidebar = Fill::new(mtm, Paint::Sidebar);
-        content.addSubview(&sidebar);
+        let sidebar = Sidebar::new(&kit, options.page);
+        let panes = NSSplitViewController::new(mtm);
+        panes.addSplitViewItem(&sidebar.item);
+        let pane = NSViewController::new(mtm);
+        pane.setView(&content);
+        panes.addSplitViewItem(&NSSplitViewItem::splitViewItemWithViewController(&pane));
+        window.setContentViewController(Some(&panes));
 
         let title = new_text(mtm, Style::Title);
         let edge = Fill::new(mtm, Paint::Line);
-        let page = Fill::new(mtm, Paint::Nothing);
         let scroll = NSScrollView::new(mtm);
         scroll.setDrawsBackground(false);
         scroll.setAutomaticallyAdjustsContentInsets(false);
         scroll.setHasVerticalScroller(true);
         scroll.setAutohidesScrollers(true);
         scroll.setHorizontalScrollElasticity(NSScrollElasticity::None);
-        scroll.setDocumentView(Some(&page));
         let foot = Fill::new(mtm, Paint::Nothing);
         for v in [&scroll as &NSView, &title, &edge, &foot] {
             content.addSubview(v);
         }
 
-        let sections = Section::ALL
-            .iter()
-            .enumerate()
-            .map(|(i, section)| new_sidebar_item(&kit, &sidebar, i, *section))
-            .collect();
-        let line = Fill::new(mtm, Paint::Line);
-        let dot = Fill::new(mtm, Paint::Dot(false));
-        let status = [0.3, 0.0]
-            .map(|weight| new_label(mtm, "", &NSFont::systemFontOfSize_weight(11.0, weight)));
-        status[1].setTextColor(Some(&NSColor::secondaryLabelColor()));
-        for v in [&line as &NSView, &dot, &status[0], &status[1]] {
-            sidebar.addSubview(v);
-        }
         Ui {
             kit,
             window,
             _menu: menu,
             sidebar,
-            sections,
-            line,
-            dot,
-            status,
             title,
             edge,
             scroll,
-            page: Surface::new(page, 0),
+            pages: Section::ALL.map(|_| Surface::new(Fill::new(mtm, Paint::Nothing), 0)),
+            screen: Surface::new(Fill::new(mtm, Paint::Nothing), 0),
             foot: Surface::new(foot, FOOT_TAG),
             in_setup: Cell::new(None),
             // An empty one: macOS then puts the title bar's buttons inside the sidebar, away
@@ -582,8 +565,8 @@ impl Ui {
         }
         self.window.center();
         self.window.makeKeyAndOrderFront(None);
-        // No number ready to be typed over by accident; Tab starts at the sidebar.
-        self.window.makeFirstResponder(None);
+        // No number ready to be typed over by accident.
+        self.leave_page();
         // The user just asked for this window. The newer `activate` only asks the app in
         // front to step back, and a process started from another one often stays behind.
         #[allow(deprecated)]
@@ -617,35 +600,61 @@ impl Ui {
         }
         let section = self.section.get();
         let View { page, status } = view(&facts, section);
-        let placed = place(&page, WIDTH - PAGE_X, &self.kit.rulers);
+        let placed = place(&page, WIDTH - SIDEBAR, &self.kit.rulers);
         let (new_page, settled) = self.turn_to(Showing::Page(section), facts.answers);
         if new_page {
             self.title.setStringValue(&NSString::from_str(page.title));
         }
         let height = self.fit(HEAD + placed.height);
-        self.draw_sidebar(status, height);
+        self.sidebar.show(status);
         self.lay_out_page(height, placed.height);
         let on_top = matches!(
             placed.pieces.first(),
             Some((_, Piece::Text(Style::Problem, _)))
         );
-        self.page.draw(&self.kit, placed, settled);
+        self.page().draw(&self.kit, placed, settled);
         if new_page || (on_top && settled) {
-            self.page.view.scrollPoint(NSPoint::new(0.0, 0.0));
+            self.page().view.scrollPoint(NSPoint::new(0.0, 0.0));
+        }
+    }
+
+    /// What the page's part of the window shows now.
+    fn page(&self) -> &Surface {
+        match self.shown.get() {
+            Some((Showing::Page(section), _)) => {
+                let at = Section::ALL.iter().position(|s| *s == section);
+                at.and_then(|i| self.pages.get(i)).unwrap_or(&self.screen)
+            }
+            _ => &self.screen,
         }
     }
 
     /// Notes what is drawn next; whether that is another page, and whether the user's changes
     /// were dealt with since the last time.
     fn turn_to(&self, now: Showing, answers: u32) -> (bool, bool) {
-        let shown = self.shown.replace(Some((now, answers)));
-        let new_page = shown.is_none_or(|(s, _)| s != now);
+        let new_page = self.shown.get().is_none_or(|(s, _)| s != now);
         if new_page {
-            // Ends typing in a field now (its number is saved), not while it is removed.
-            self.window.makeFirstResponder(None);
-            self.page.clear();
+            // Ends typing in a field now, while its page is still the one shown: its number is
+            // saved.
+            self.leave_page();
         }
-        (new_page, shown.is_none_or(|(_, a)| a != answers))
+        let shown = self.shown.replace(Some((now, answers)));
+        if new_page {
+            if !matches!(now, Showing::Page(_)) {
+                self.screen.clear();
+            }
+            self.scroll.setDocumentView(Some(&self.page().view));
+        }
+        // A page shown again may hold what was typed there before.
+        let settled = new_page || shown.is_none_or(|(_, a)| a != answers);
+        (new_page, settled)
+    }
+
+    /// Takes the keyboard out of the page: to the sidebar, where there is one.
+    fn leave_page(&self) {
+        let table = (self.in_setup.get() == Some(false)).then_some(&**self.sidebar.table);
+        self.window
+            .makeFirstResponder(table.map(|t| t as &NSResponder));
     }
 
     /// Gives the window the shape for setup (and uninstalling) or for the settings.
@@ -653,9 +662,9 @@ impl Ui {
         if self.in_setup.replace(Some(setup)) == Some(setup) {
             return;
         }
-        for v in [&self.sidebar as &NSView, &self.title, &self.edge] {
-            v.setHidden(setup);
-        }
+        self.sidebar.item.setCollapsed(setup);
+        self.title.setHidden(setup);
+        self.edge.setHidden(setup);
         self.foot.view.setHidden(!setup);
         self.foot.clear();
         let (width, height, title) = if setup {
@@ -663,7 +672,7 @@ impl Ui {
             (SETUP_WIDTH, SETUP_HEIGHT, NSWindowTitleVisibility::Visible)
         } else {
             self.window.setToolbar(Some(&self.toolbar));
-            (WIDTH, MIN_HEIGHT, NSWindowTitleVisibility::Hidden)
+            (WIDTH, self.most(), NSWindowTitleVisibility::Hidden)
         };
         self.window.setTitleVisibility(title);
         // Around the same middle, with the title bar where it is.
@@ -684,20 +693,20 @@ impl Ui {
         self.scroll
             .setFrame(ns_rect(0.0, SETUP_TOP, SETUP_WIDTH, room));
         let page = ns_rect(0.0, 0.0, SETUP_WIDTH, placed.height.max(room));
-        self.page.view.setFrame(page);
+        self.page().view.setFrame(page);
         self.edge
             .setFrame(ns_rect(0.0, height - FOOT, SETUP_WIDTH, 1.0));
         self.edge.setHidden(placed.height <= room);
         self.foot
             .view
             .setFrame(ns_rect(0.0, height - FOOT, SETUP_WIDTH, FOOT));
-        self.page.draw(&self.kit, placed, settled);
+        self.page().draw(&self.kit, placed, settled);
         let foot = place_foot(&screen.foot, SETUP_WIDTH, rulers);
         self.foot.draw(&self.kit, foot, settled);
         if new_page {
-            self.page.view.scrollPoint(NSPoint::new(0.0, 0.0));
+            self.page().view.scrollPoint(NSPoint::new(0.0, 0.0));
             self.typed.set(0);
-            if let Some(field) = self.page.try_box() {
+            if let Some(field) = self.page().try_box() {
                 self.window.makeFirstResponder(Some(&field));
             }
         }
@@ -706,7 +715,7 @@ impl Ui {
     /// The text in the box for the first dictation changed. Its length is looked at and
     /// nothing else: several letters at once were pasted, not typed.
     fn typed(&self) {
-        let Some(field) = self.page.try_box() else {
+        let Some(field) = self.page().try_box() else {
             return;
         };
         let now = field.stringValue().length();
@@ -716,15 +725,20 @@ impl Ui {
         }
     }
 
+    /// The height of the window with the settings: less on a small screen.
+    fn most(&self) -> f64 {
+        let screen = self.window.screen().map(|s| s.visibleFrame().size.height);
+        screen.map_or(MAX_HEIGHT, |h| MAX_HEIGHT.min(h))
+    }
+
     /// Makes the window high enough for `wanted`, up to a limit; the height it has then. It
-    /// never shrinks, so pages do not jump.
+    /// never shrinks.
     fn fit(&self, wanted: f64) -> f64 {
         let frame = self.window.frame();
         let most = if self.options.whole {
             f64::MAX
         } else {
-            let screen = self.window.screen().map(|s| s.visibleFrame().size.height);
-            screen.map_or(MAX_HEIGHT, |h| MAX_HEIGHT.min(h))
+            self.most()
         };
         let height = wanted.min(most).max(frame.size.height);
         let more = height - frame.size.height;
@@ -740,46 +754,17 @@ impl Ui {
     }
 
     fn lay_out_page(&self, height: f64, needed: f64) {
-        let width = WIDTH - PAGE_X;
-        let (x, y) = (PAGE_X + TITLE.0 - LABEL_INSET, TITLE.1);
+        let width = WIDTH - SIDEBAR;
+        let (x, y) = (TITLE.0 - LABEL_INSET, TITLE.1);
         self.title
             .setFrame(ns_rect(x, y, width - 2.0 * TITLE.0, 25.0));
         let room = height - HEAD;
-        self.scroll.setFrame(ns_rect(PAGE_X, HEAD, width, room));
-        self.page
+        self.scroll.setFrame(ns_rect(0.0, HEAD, width, room));
+        self.page()
             .view
             .setFrame(ns_rect(0.0, 0.0, width, needed.max(room)));
-        self.edge.setFrame(ns_rect(PAGE_X, HEAD, width, 1.0));
+        self.edge.setFrame(ns_rect(0.0, HEAD, width, 1.0));
         self.edge.setHidden(needed <= room);
-    }
-
-    fn draw_sidebar(&self, status: Status, height: f64) {
-        let h = height - 2.0 * SIDEBAR.y;
-        self.sidebar
-            .setFrame(ns_rect(SIDEBAR.x, SIDEBAR.y, SIDEBAR.w, h));
-        for (item, section) in self.sections.iter().zip(Section::ALL) {
-            let chosen = section == self.section.get();
-            item.selection.setHidden(!chosen);
-            item.button.setState(chosen.into());
-            let colour = if chosen {
-                NSColor::whiteColor()
-            } else {
-                NSColor::labelColor()
-            };
-            item.label.setTextColor(Some(&colour));
-        }
-        self.line
-            .setFrame(ns_rect(9.0, h - 56.0, SIDEBAR.w - 18.0, 1.0));
-        self.dot.setFrame(ns_rect(17.0, h - 41.0, 8.0, 8.0));
-        self.dot.paint(Paint::Dot(status.running));
-        for (label, (text, y)) in self
-            .status
-            .iter()
-            .zip([(status.title, 45.0), (status.detail, 30.0)])
-        {
-            set_text(label, text);
-            label.setFrame(ns_rect(32.0, h - y, SIDEBAR.w - 44.0, 14.0));
-        }
     }
 
     /// A control was used.
@@ -800,16 +785,7 @@ impl Ui {
             if let Some(Click::Press(Press::Answer(yes))) = click {
                 self.answer(yes);
             }
-        } else if tag >= SECTION_TAG {
-            let index = (tag - SECTION_TAG) as usize;
-            let by_key = self.sections.get(index).is_some_and(|item| {
-                let sender: *const NSControl = &***item.button;
-                self.window
-                    .firstResponder()
-                    .is_some_and(|r| Retained::as_ptr(&r).cast() == sender)
-            });
-            self.choose(index, by_key);
-        } else if let Some(click) = self.page.click(tag) {
+        } else if let Some(click) = self.page().click(tag) {
             self.act(click);
         }
     }
@@ -858,6 +834,9 @@ impl Ui {
             let job = then(answer).unwrap_or(Job::Refresh);
             with_ui(|ui| ui.send(job));
         });
+        alert
+            .window()
+            .setPreventsApplicationTerminationWhenModal(false);
         alert.beginSheetModalForWindow_completionHandler(&self.window, Some(&answered));
     }
 
@@ -889,6 +868,8 @@ impl Ui {
         };
         let size = (width, placed.height);
         let window = new_window(mtm, size, NSWindowStyleMask::Titled);
+        // Quit in the menu bar closes the window with its sheet.
+        window.setPreventsApplicationTerminationWhenModal(false);
         let content = Fill::new(mtm, Paint::Sheet);
         window.setContentView(Some(&content));
         let surface = Surface::new(content, SHEET_TAG);
@@ -932,21 +913,28 @@ impl Ui {
         }
     }
 
-    /// Chooses the section at `index` (past either end does nothing), and moves the
-    /// keyboard there if `focus`.
-    fn choose(&self, index: usize, focus: bool) {
-        let (Some(section), Some(item)) = (Section::ALL.get(index), self.sections.get(index))
-        else {
+    /// Another row of the sidebar was chosen.
+    fn chosen(&self) {
+        let index = usize::try_from(self.sidebar.table.selectedRow());
+        let Some(section) = index.ok().and_then(|i| Section::ALL.get(i)) else {
             return;
         };
-        if self.section.replace(*section) != *section {
-            self.draw();
-            // A problem on the page left behind is over.
+        if self.section.replace(*section) == *section {
+            return;
+        }
+        self.draw();
+        // A problem on the page left behind is over. Without one, asking utter again would
+        // only draw the new page twice.
+        let problem = |f: &Rc<Facts>| f.problem.is_some();
+        if self.facts.borrow().as_ref().is_some_and(problem) {
             self.send(Job::Refresh);
         }
-        if focus {
-            self.window.makeFirstResponder(Some(&item.button));
-        }
+    }
+
+    /// The window came in sight, or went out of it.
+    fn sight_changed(&self) {
+        let visible = NSWindowOcclusionState::Visible;
+        self.send(Job::Watch(self.window.occlusionState().contains(visible)));
     }
 
     /// Before the process ends: takes a number still being typed, and waits for the last
@@ -986,33 +974,94 @@ impl Ui {
     }
 }
 
-fn new_sidebar_item(kit: &Kit, sidebar: &Fill, i: usize, section: Section) -> SidebarItem {
-    let mtm = kit.mtm;
-    let y = 50.0 + 38.0 * i as f64;
-    let selection = Fill::new(mtm, Paint::Selection);
-    selection.setFrame(ns_rect(9.0, y, SIDEBAR.w - 18.0, 36.0));
-    sidebar.addSubview(&selection);
+impl Sidebar {
+    fn new(kit: &Kit, page: Section) -> Sidebar {
+        let mtm = kit.mtm;
+        let view = Fill::new(mtm, Paint::Nothing);
+        // Any size will do: its parts keep to its top and its bottom.
+        view.setFrame(ns_rect(0.0, 0.0, SIDEBAR, MAX_HEIGHT));
+
+        let table = NSTableView::new(mtm);
+        table.setStyle(NSTableViewStyle::SourceList);
+        table.setHeaderView(None);
+        table.setRowSizeStyle(NSTableViewRowSizeStyle::Custom);
+        table.setRowHeight(ROW);
+        table.setIntercellSpacing(NSSize::new(0.0, 2.0));
+        table.setAllowsEmptySelection(false);
+        table.setBackgroundColor(&NSColor::clearColor());
+        let name = NSString::from_str("sections");
+        table.addTableColumn(&NSTableColumn::initWithIdentifier(
+            NSTableColumn::alloc(mtm),
+            &name,
+        ));
+        set_spoken_name(&table, "Pages");
+        fill_table(&table, &kit.target);
+        let at = Section::ALL.iter().position(|s| *s == page).unwrap_or(0);
+        table.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(at), false);
+
+        let list = NSScrollView::new(mtm);
+        list.setDrawsBackground(false);
+        list.setAutomaticallyAdjustsContentInsets(false);
+        list.setVerticalScrollElasticity(NSScrollElasticity::None);
+        list.setHorizontalScrollElasticity(NSScrollElasticity::None);
+        list.setDocumentView(Some(&table));
+        let rows = Section::ALL.len() as f64 * (ROW + 2.0) + 20.0;
+        list.setFrame(ns_rect(0.0, LIST_TOP, SIDEBAR, rows));
+        list.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        view.addSubview(&list);
+
+        let dot = Fill::new(mtm, Paint::Dot(false));
+        let status = [0.3, 0.0]
+            .map(|weight| new_label(mtm, "", &NSFont::systemFontOfSize_weight(11.0, weight)));
+        status[1].setTextColor(Some(&NSColor::secondaryLabelColor()));
+        let line = Fill::new(mtm, Paint::Line);
+        let text = SIDEBAR - 56.0;
+        for (v, x, up, w, h) in [
+            (&line as &NSView, 17.0, 64.0, SIDEBAR - 34.0, 1.0),
+            (&dot, 25.0, 49.0, 8.0, 8.0),
+            (&status[0], 40.0, 53.0, text, 14.0),
+            (&status[1], 40.0, 38.0, text, 14.0),
+        ] {
+            v.setFrame(ns_rect(x, MAX_HEIGHT - up, w, h));
+            v.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
+            view.addSubview(v);
+        }
+
+        let pane = NSViewController::new(mtm);
+        pane.setView(&view);
+        let item = NSSplitViewItem::sidebarWithViewController(&pane);
+        item.setMinimumThickness(SIDEBAR);
+        item.setMaximumThickness(SIDEBAR);
+        // By the user, that is: setup has no sidebar.
+        item.setCanCollapse(false);
+        Sidebar {
+            item,
+            table,
+            dot,
+            status,
+        }
+    }
+
+    fn show(&self, status: Status) {
+        self.dot.paint(Paint::Dot(status.running));
+        set_text(&self.status[0], status.title);
+        set_text(&self.status[1], status.detail);
+    }
+}
+
+/// A row of the sidebar.
+fn new_row(mtm: MainThreadMarker, section: Section) -> Retained<NSTableCellView> {
+    let cell = NSTableCellView::new(mtm);
     let (symbol, tint) = section.tile();
     let tile = new_tile(mtm, symbol, tint);
-    tile.setFrame(ns_rect(17.0, y + 6.0, 24.0, 24.0));
-    sidebar.addSubview(&tile);
+    tile.setFrame(ns_rect(2.0, (ROW - 24.0) / 2.0, 24.0, 24.0));
+    cell.addSubview(&tile);
     let font = NSFont::systemFontOfSize_weight(13.0, 0.23);
     let label = new_label(mtm, section.title(), &font);
-    label.setFrame(ns_rect(48.0, y + 10.0, 150.0, 17.0));
-    sidebar.addSubview(&label);
-    // Invisible, on top: a real button, so clicks, keys and VoiceOver work.
-    let button = SidebarButton::new(mtm);
-    button.setTransparent(true);
-    button.setTitle(&NSString::from_str(section.title()));
-    button.setTag(SECTION_TAG + i as isize);
-    wire(&button, &kit.target);
-    button.setFrame(selection.frame());
-    sidebar.addSubview(&button);
-    SidebarItem {
-        button,
-        selection,
-        label,
-    }
+    label.setFrame(ns_rect(33.0, (ROW - 17.0) / 2.0, 140.0, 17.0));
+    cell.addSubview(&label);
+    set_label(&cell, &label);
+    cell
 }
 
 impl Kit {
@@ -1547,8 +1596,6 @@ enum Paint {
     Nothing,
     Window,
     Sheet,
-    Sidebar,
-    Selection,
     Group,
     CodeBox,
     Line,
@@ -1560,6 +1607,24 @@ enum Paint {
     Frame,
     Tag(bool),
     Step(Dot),
+}
+
+impl Paint {
+    /// The colour and corner radius of the big plain ones. macOS fills those itself; drawing
+    /// them would keep a picture of each in memory, up to 10 MB for one as big as the window.
+    /// The system's colours are looked up here, each time, so they follow light and dark mode.
+    fn plain(self) -> Option<(Option<Retained<NSColor>>, f64)> {
+        Some(match self {
+            Paint::Nothing => (None, 0.0),
+            Paint::Window => (Some(NSColor::textBackgroundColor()), 0.0),
+            Paint::Sheet => (Some(NSColor::windowBackgroundColor()), 0.0),
+            Paint::Group => {
+                let colour = NSColor::labelColor().colorWithAlphaComponent(0.045);
+                (Some(colour), 12.0)
+            }
+            _ => return None,
+        })
+    }
 }
 
 type Rgb = (u8, u8, u8);
@@ -1579,41 +1644,14 @@ fn tint_colours(tint: Tint) -> (Rgb, Rgb) {
     }
 }
 
-fn selection_shape(bounds: NSRect) -> Retained<NSBezierPath> {
-    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, 10.0, 10.0)
-}
-
 /// Draws `paint` in `bounds` of the view being drawn. The system's colours are looked up
 /// here, each time, so they follow light and dark mode.
 fn draw(paint: Paint, bounds: NSRect) {
     let rounded =
         |radius| NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius);
     match paint {
-        Paint::Nothing => {}
-        Paint::Window => {
-            NSColor::textBackgroundColor().setFill();
-            NSBezierPath::fillRect(bounds);
-        }
-        Paint::Sheet => {
-            NSColor::windowBackgroundColor().setFill();
-            NSBezierPath::fillRect(bounds);
-        }
-        Paint::Sidebar => {
-            NSColor::labelColor()
-                .colorWithAlphaComponent(0.05)
-                .setFill();
-            rounded(17.0).fill();
-        }
-        Paint::Selection => {
-            NSColor::controlAccentColor().setFill();
-            selection_shape(bounds).fill();
-        }
-        Paint::Group => {
-            NSColor::labelColor()
-                .colorWithAlphaComponent(0.045)
-                .setFill();
-            rounded(12.0).fill();
-        }
+        // See `Paint::plain`.
+        Paint::Nothing | Paint::Window | Paint::Sheet | Paint::Group => {}
         Paint::CodeBox => {
             NSColor::textBackgroundColor().setFill();
             rounded(8.0).fill();
@@ -1654,7 +1692,10 @@ fn draw(paint: Paint, bounds: NSRect) {
             NSBezierPath::bezierPathWithOvalInRect(bounds).fill();
         }
         Paint::Frame => {
-            draw(Paint::Group, bounds);
+            NSColor::labelColor()
+                .colorWithAlphaComponent(0.045)
+                .setFill();
+            rounded(12.0).fill();
             NSColor::controlAccentColor()
                 .colorWithAlphaComponent(0.6)
                 .setStroke();
@@ -1704,7 +1745,7 @@ define_class!(
     // SAFETY: NSObjectProtocol has no rules of its own.
     unsafe impl NSObjectProtocol for Target {}
 
-    // SAFETY: the three methods have the signatures NSApplicationDelegate declares.
+    // SAFETY: the four methods have the signatures NSApplicationDelegate declares.
     unsafe impl NSApplicationDelegate for Target {
         // SAFETY: takes the application and returns a BOOL, as declared.
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
@@ -1721,6 +1762,12 @@ define_class!(
                     ui.window.deminiaturize(None);
                 }
             });
+        }
+
+        // SAFETY: takes the notification and returns nothing, as declared.
+        #[unsafe(method(applicationDidChangeOcclusionState:))]
+        fn sight_changed(&self, _note: &NSNotification) {
+            with_ui(Ui::sight_changed);
         }
 
         // SAFETY: takes the notification and returns nothing, as declared.
@@ -1741,6 +1788,44 @@ define_class!(
 
     // SAFETY: none of its methods is implemented, and all are optional.
     unsafe impl NSTextFieldDelegate for Target {}
+
+    // SAFETY: the one method has the signature NSTableViewDataSource declares.
+    unsafe impl NSTableViewDataSource for Target {
+        // SAFETY: takes the table and returns an NSInteger, as declared.
+        #[unsafe(method(numberOfRowsInTableView:))]
+        fn rows(&self, _table: &NSTableView) -> isize {
+            Section::ALL.len() as isize
+        }
+    }
+
+    // SAFETY: the three methods have the signatures NSTableViewDelegate declares.
+    unsafe impl NSTableViewDelegate for Target {
+        // SAFETY: takes the table, a column or nil and an NSInteger, and returns a view or
+        // nil, as declared.
+        #[unsafe(method_id(tableView:viewForTableColumn:row:))]
+        fn row(
+            &self,
+            _table: &NSTableView,
+            _column: Option<&NSTableColumn>,
+            row: isize,
+        ) -> Option<Retained<NSView>> {
+            let section = usize::try_from(row).ok().and_then(|i| Section::ALL.get(i));
+            section.map(|s| Retained::into_super(new_row(self.mtm(), *s)))
+        }
+
+        // SAFETY: takes the notification and returns nothing, as declared.
+        #[unsafe(method(tableViewSelectionIsChanging:))]
+        fn row_pressed(&self, _note: &NSNotification) {
+            // The page follows the mouse button going down, not coming up.
+            with_ui(Ui::chosen);
+        }
+
+        // SAFETY: takes the notification and returns nothing, as declared.
+        #[unsafe(method(tableViewSelectionDidChange:))]
+        fn row_chosen(&self, _note: &NSNotification) {
+            with_ui(Ui::chosen);
+        }
+    }
 
     impl Target {
         // SAFETY: an action method takes its sender and returns nothing. Only `wire` uses
@@ -1776,6 +1861,23 @@ define_class!(
             true
         }
 
+        // SAFETY: no arguments and a BOOL, as NSView declares it.
+        #[unsafe(method(wantsUpdateLayer))]
+        fn wants_update_layer(&self) -> bool {
+            self.ivars().get().plain().is_some()
+        }
+
+        // SAFETY: no arguments and nothing returned, as NSView declares it.
+        #[unsafe(method(updateLayer))]
+        fn update_layer(&self) {
+            if let (Some(layer), Some((colour, radius))) =
+                (self.layer(), self.ivars().get().plain())
+            {
+                layer.setBackgroundColor(colour.map(|c| c.CGColor()).as_deref());
+                layer.setCornerRadius(radius);
+            }
+        }
+
         // SAFETY: takes the rectangle and returns nothing, as NSView declares it.
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
@@ -1796,77 +1898,6 @@ impl Fill {
         if self.ivars().replace(paint) != paint {
             self.setNeedsDisplay(true);
         }
-    }
-}
-
-define_class!(
-    // SAFETY: NSButton may be subclassed; only key handling is overridden, and
-    // `SidebarButton` has no `Drop`.
-    #[unsafe(super(NSButton))]
-    #[thread_kind = MainThreadOnly]
-    #[name = "UtterWindowSidebarButton"]
-    /// A sidebar entry: the arrow keys move between them, as in a native sidebar.
-    struct SidebarButton;
-
-    impl SidebarButton {
-        // SAFETY: no arguments and a BOOL, as NSResponder declares it.
-        #[unsafe(method(acceptsFirstResponder))]
-        fn accepts_first_responder(&self) -> bool {
-            // By keyboard only: a mouse click would leave a focus ring behind.
-            NSApplication::sharedApplication(self.mtm())
-                .currentEvent()
-                .is_none_or(|e| e.r#type() != NSEventType::LeftMouseDown)
-        }
-
-        // SAFETY: no arguments and a BOOL, as NSView declares it.
-        #[unsafe(method(canBecomeKeyView))]
-        fn can_become_key_view(&self) -> bool {
-            // Tab stops once in the sidebar, at the chosen section.
-            self.state() == 1
-        }
-
-        // SAFETY: no arguments and a rectangle, as NSView declares it.
-        #[unsafe(method(focusRingMaskBounds))]
-        fn focus_ring_mask_bounds(&self) -> NSRect {
-            self.bounds()
-        }
-
-        // SAFETY: no arguments and nothing returned, as NSView declares it.
-        #[unsafe(method(drawFocusRingMask))]
-        fn draw_focus_ring_mask(&self) {
-            // An invisible button has no ring of its own; this is the selection's shape.
-            selection_shape(self.bounds()).fill();
-        }
-
-        // SAFETY: takes the event and returns nothing, as NSResponder declares it.
-        #[unsafe(method(keyDown:))]
-        fn key_down(&self, event: &NSEvent) {
-            let step = match event.keyCode() {
-                125 => 1,
-                126 => -1,
-                _ => {
-                    // SAFETY: NSButton's own keyDown: with the event it was given.
-                    let () = unsafe { msg_send![super(self), keyDown: event] };
-                    return;
-                }
-            };
-            if let Ok(index) = usize::try_from(self.tag() - SECTION_TAG + step) {
-                with_ui(|ui| ui.choose(index, true));
-            }
-        }
-    }
-);
-
-impl SidebarButton {
-    fn new(mtm: MainThreadMarker) -> Retained<SidebarButton> {
-        let this = SidebarButton::alloc(mtm).set_ivars(());
-        // SAFETY: NSView's designated initialiser, which NSButton shares, on an object just
-        // allocated.
-        let this: Retained<SidebarButton> =
-            unsafe { msg_send![super(this), initWithFrame: ns_rect(0.0, 0.0, 0.0, 0.0)] };
-        // VoiceOver says which one is chosen.
-        this.setButtonType(NSButtonType::Radio);
-        this
     }
 }
 
@@ -1934,6 +1965,23 @@ fn listen(field: &NSTextField, target: &Target) {
     // SAFETY: `target` implements the delegate's one method above as declared. The field
     // does not keep it alive; `Ui` does, until the process ends.
     unsafe { field.setDelegate(Some(ProtocolObject::from_ref(target))) };
+}
+
+/// Gives `table` its rows, and tells `target` which one is chosen.
+fn fill_table(table: &NSTableView, target: &Target) {
+    // SAFETY: `target` implements both protocols above as declared. The table does not keep
+    // it alive (both are weak); `Ui` does, until the process ends.
+    unsafe {
+        table.setDataSource(Some(ProtocolObject::from_ref(target)));
+        table.setDelegate(Some(ProtocolObject::from_ref(target)));
+    }
+}
+
+/// The text of a row, which macOS then draws in the right colour when the row is chosen.
+fn set_label(cell: &NSTableCellView, label: &NSTextField) {
+    // SAFETY: not retained by this property, but `label` is a subview of `cell`, which never
+    // removes it, so it lives as long.
+    unsafe { cell.setTextField(Some(label)) };
 }
 
 fn superview(view: &NSView) -> Option<Retained<NSView>> {
