@@ -46,6 +46,7 @@ use objc2_foundation::{
 use tray_icon::menu::{Menu, PredefinedMenuItem, Submenu};
 use utter_core::paths::UtterHome;
 
+use crate::window::Run;
 use crate::window::layout::{
     Dot, Face, HEAD, Piece, Placed, Rect, Ruler, Style, TITLE, place, place_sheet, spans,
 };
@@ -151,11 +152,11 @@ pub fn run(daemon: impl Daemon + 'static, options: Options) -> Result<(), String
         return Ok(());
     }
     // A Dock icon while the window is open; utter.app itself has none.
-    app.setActivationPolicy(if options.snapshot.is_some() {
+    let policy = if options.snapshot.is_some() {
         NSApplicationActivationPolicy::Prohibited
     } else {
         NSApplicationActivationPolicy::Regular
-    });
+    };
     if let Some(which) = options.appearance {
         set_appearance(&app, which);
     }
@@ -167,6 +168,8 @@ pub fn run(daemon: impl Daemon + 'static, options: Options) -> Result<(), String
     app.setDelegate(Some(ProtocolObject::from_ref(&*ui.kit.target)));
     hear_requests(&ui.kit.target);
     UI.with(|slot| slot.set(ui).map_err(|_| "the window is already open"))?;
+    // Last: other processes find the window by its Dock icon, and may ask it for a page.
+    app.setActivationPolicy(policy);
 
     std::thread::spawn(move || {
         serve(&waiting, &file, daemon, &mut show_in_finder, &mut |facts| {
@@ -938,10 +941,22 @@ impl Ui {
     }
 
     /// "About utter" in the menu, while the window is open: its row is chosen. Not during setup
-    /// or uninstalling, and not under a question.
+    /// or uninstalling, and not under a question. Before the first facts (`None`), it is the
+    /// page the window opens on.
     fn asked_for(&self, page: Section) {
-        if self.in_setup.get() == Some(false) && self.sheet.borrow().is_none() {
+        if self.in_setup.get() != Some(true) && self.window.attachedSheet().is_none() {
             self.sidebar.choose(page);
+        }
+    }
+
+    /// utter.app was opened while the window is open: utter runs from then on, as when the
+    /// window was not open.
+    fn opened_again(&self) {
+        let stopped = |f: &Rc<Facts>| {
+            f.state.run == Run::Stopped && f.state.setup.is_none() && f.state.removal.is_none()
+        };
+        if self.facts.borrow().as_ref().is_some_and(stopped) {
+            self.send(Job::Act(Action::Start));
         }
     }
 
@@ -1767,11 +1782,19 @@ define_class!(
     // SAFETY: NSObjectProtocol has no rules of its own.
     unsafe impl NSObjectProtocol for Target {}
 
-    // SAFETY: the four methods have the signatures NSApplicationDelegate declares.
+    // SAFETY: the five methods have the signatures NSApplicationDelegate declares.
     unsafe impl NSApplicationDelegate for Target {
         // SAFETY: takes the application and returns a BOOL, as declared.
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
         fn ends_with_the_window(&self, _app: &NSApplication) -> bool {
+            true
+        }
+
+        // SAFETY: takes the application and a BOOL, and returns a BOOL, as declared.
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn reopened(&self, _app: &NSApplication, _visible: bool) -> bool {
+            with_ui(Ui::opened_again);
+            // AppKit brings the window back from the Dock.
             true
         }
 

@@ -1,6 +1,6 @@
 //! How a start of the utter program turns into exactly one running utter. launchd's
 //! copy runs; every other normal start asks launchd to start that copy (`utter start`)
-//! and ends. Only `utter daemon --headless`, or a development home, runs in the foreground,
+//! and ends, or, when utter.app was opened, goes on as utter's window. Only `utter daemon --headless`, or a development home, runs in the foreground,
 //! still behind the one-copy lock.
 
 /// What is known about this start of the program.

@@ -404,7 +404,7 @@ fn every_screen() -> Vec<(Pretend, Facts)> {
         .collect()
 }
 
-/// Reopening utter.app would start utter, not this window. Nothing needs a restart here: each
+/// Reopening utter.app would only open this window again. Nothing needs a restart here: each
 /// look at the permissions is by a new utter.app.
 #[test]
 fn quit_and_reopen_is_left_for_later() {

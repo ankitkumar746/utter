@@ -142,7 +142,7 @@ While utter runs, its icon sits in the menu bar. Click it for:
   utter.app.
 
 There is only ever one utter. Opening utter.app (from Finder, Launchpad or Spotlight) opens
-utter's window, and starts utter if it is not running. At login, and with `utter start`,
+utter's window, and starts utter if it is set up but not running. At login, and with `utter start`,
 only the menu bar icon appears. Typing `utter daemon` does what `utter start` does. Only `utter daemon --headless` (for debugging) runs inside
 the terminal, without the icon, and only when no other utter is running. The icon never
 appears over SSH, or for a development home (`UTTER_HOME`).

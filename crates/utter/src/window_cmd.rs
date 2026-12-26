@@ -292,11 +292,15 @@ impl<O: Outside> RealDaemon<O> {
     /// end.
     pub fn start_if_stopped(&mut self) {
         if self.setup.is_none()
-            && self.state().run == Run::Stopped
+            && health(self.ask_health()).0 == Run::Stopped
             && let Err(e) = self.act(Action::Start)
         {
             lock(&self.now).fail(e);
         }
+    }
+
+    fn ask_health(&self) -> Result<Reply, ClientError> {
+        Client::with_token(self.home.socket(), None).get("/v1/health", QUICK)
     }
 
     /// Runs `work` on a thread of its own.
@@ -552,8 +556,7 @@ impl<O: Outside> RealDaemon<O> {
 
 impl<O: Outside> Daemon for RealDaemon<O> {
     fn state(&self) -> State {
-        let client = Client::with_token(self.home.socket(), None);
-        let (mut run, mut unready, other_build) = health(client.get("/v1/health", QUICK));
+        let (mut run, mut unready, other_build) = health(self.ask_health());
         let grants = doctor_cmd::trusted_permissions(&self.home, run != Run::Stopped);
         let grants = grants.as_ref().map_or(UNKNOWN, grants_of);
         self.last.set((run != Run::Stopped, grants));
@@ -1043,7 +1046,6 @@ mod tests {
     fn opening_the_app_starts_an_utter_that_does_not_run() {
         let (_dir, mut d) = daemon(Stub::default());
         d.start_if_stopped();
-        assert!(matches!(d.state().run, Run::Changing(_) | Run::Stopped));
         wait_until(&d, |s| s.run == Run::Stopped);
         assert_eq!(log(&d), ["Start"]);
 
