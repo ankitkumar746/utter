@@ -307,13 +307,15 @@ pub enum Row {
     Settings,
     /// "Open utter…": utter's window.
     Open,
+    /// "About utter": the window's About page.
+    About,
     /// "Quit utter".
     Quit,
 }
 
 /// The menu from top to bottom (user, 2026-12-22: Copy is a part of its own; 2026-12-25:
-/// "Open utter…" just above Quit).
-pub const ROWS: [Row; 10] = [
+/// "Open utter…" just above Quit; 2026-12-26: "About utter" after it).
+pub const ROWS: [Row; 11] = [
     Row::Status,
     Row::Dictation,
     Row::Line,
@@ -322,6 +324,7 @@ pub const ROWS: [Row; 10] = [
     Row::Settings,
     Row::Line,
     Row::Open,
+    Row::About,
     Row::Line,
     Row::Quit,
 ];
@@ -748,7 +751,7 @@ mod tests {
     }
 
     #[test]
-    fn the_menu_has_five_parts_and_open_is_just_above_quit() {
+    fn the_menu_has_five_parts_and_open_and_about_are_just_above_quit() {
         let parts: Vec<&[Row]> = ROWS.split(|r| *r == Row::Line).collect();
         assert_eq!(
             parts,
@@ -756,7 +759,7 @@ mod tests {
                 &[Row::Status, Row::Dictation][..],
                 &[Row::Copy],
                 &[Row::Settings],
-                &[Row::Open],
+                &[Row::Open, Row::About],
                 &[Row::Quit],
             ]
         );

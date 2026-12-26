@@ -54,9 +54,9 @@ enum Cmd {
         /// Light or dark, whatever the Mac uses.
         #[arg(long)]
         appearance: Option<WindowAppearance>,
-        /// The page to start on.
-        #[arg(long, default_value = "general")]
-        page: WindowPage,
+        /// The page to show.
+        #[arg(long)]
+        page: Option<WindowPage>,
         /// Only pretend, starting in this state (development). Needs `UTTER_HOME` set to a
         /// scratch folder: the settings in it are real; nothing else is.
         #[arg(long, num_args = 0..=1, default_missing_value = "running")]
@@ -402,19 +402,19 @@ fn main() -> ExitCode {
             use utter_app::macos::window::{Appearance, Options, SheetKind};
             use utter_app::window::{Section, trial::Pretend};
             let options = Options {
-                file: home.config_file(),
                 appearance: appearance.map(|a| match a {
                     WindowAppearance::Light => Appearance::Light,
                     WindowAppearance::Dark => Appearance::Dark,
                 }),
-                page: match page {
-                    WindowPage::General | WindowPage::Setup => Section::General,
-                    WindowPage::Dictation => Section::Dictation,
-                    WindowPage::Model => Section::Model,
-                    WindowPage::Privacy => Section::Privacy,
-                    WindowPage::About => Section::About,
-                    WindowPage::Advanced => Section::Advanced,
-                },
+                page: page.and_then(|page| match page {
+                    WindowPage::General => Some(Section::General),
+                    WindowPage::Dictation => Some(Section::Dictation),
+                    WindowPage::Model => Some(Section::Model),
+                    WindowPage::Privacy => Some(Section::Privacy),
+                    WindowPage::About => Some(Section::About),
+                    WindowPage::Advanced => Some(Section::Advanced),
+                    WindowPage::Setup => None,
+                }),
                 sheet: match (uninstall, paste_steps) {
                     (true, _) => Some(SheetKind::Uninstall),
                     (_, true) => Some(SheetKind::PasteSteps),
@@ -422,7 +422,7 @@ fn main() -> ExitCode {
                 },
                 whole,
                 snapshot,
-                started,
+                ..window_options(home, started)
             };
             let pretend = pretend.map(|p| match p {
                 WindowState::Running => Pretend::Running,
@@ -453,7 +453,7 @@ fn main() -> ExitCode {
                 WindowState::Removed => Pretend::Removed,
                 WindowState::RemovedPartly => Pretend::RemovedPartly,
             });
-            let setup = matches!(page, WindowPage::Setup);
+            let setup = matches!(page, Some(WindowPage::Setup));
             // Setup's page is a pretended state of its own.
             let pretend = pretend.map(|p| match p {
                 Pretend::Running if setup => Pretend::SetupWelcome,
@@ -554,25 +554,19 @@ fn main() -> ExitCode {
                 opened_as_app: opened_as_app(),
                 window_server: false,
             };
-            if utter_app::handover::decide(facts) == utter_app::handover::Start::AskLaunchd {
-                // Finder or System Settings opened utter.app: the same as `utter start`.
-                // Nobody sees this process's output, so a failure is a notification.
+            if utter_app::handover::decide(facts) == utter_app::handover::Start::OpenWindow {
+                // Finder or System Settings opened utter.app (while utter runs, macOS tells
+                // that one instead, see utter_app::macos::reopen). Nobody sees this process's
+                // output, so a failure is a notification.
                 let result = home().and_then(|home| {
-                    service::require_default_home(&home)?;
-                    if !home.root().exists() {
-                        return Err(cmd::CmdError(
-                            "utter is not set up yet; run `utter setup` in Terminal".into(),
-                        ));
-                    }
-                    let parts = service_parts()?;
-                    let (mut out, mut err) = (std::io::sink(), std::io::sink());
-                    parts.service(&home).start(&mut cmd::Out {
-                        out: &mut out,
-                        err: &mut err,
-                    })
+                    let options = window_options(&home, started);
+                    let mut daemon =
+                        window_cmd::RealDaemon::new(home.clone(), window_cmd::Mac, false);
+                    daemon.start_if_stopped();
+                    utter_app::macos::window::run(daemon, options).map_err(cmd::CmdError)
                 });
                 if let Err(cmd::CmdError(message)) = &result {
-                    let text = format!("utter could not start: {message}");
+                    let text = format!("utter could not open its window: {message}");
                     utter_daemon::notify::Notifier::Osascript.show(&text, None);
                 }
                 finish(result)
@@ -650,6 +644,22 @@ fn doctor_for(
             .ok()
             .map(|exe| utter_daemon::sandbox::Setup::new(exe, home.models_dir())),
     })
+}
+
+/// How the window opens when nothing special is asked for.
+fn window_options(
+    home: &utter_core::paths::UtterHome,
+    started: std::time::Instant,
+) -> utter_app::macos::window::Options {
+    utter_app::macos::window::Options {
+        file: home.config_file(),
+        appearance: None,
+        page: None,
+        sheet: None,
+        whole: false,
+        snapshot: None,
+        started,
+    }
 }
 
 /// `utter window`. With `pretend` it works on a scratch home only, so it can never change
@@ -1030,7 +1040,8 @@ fn run_daemon(launchd: bool, headless: bool) -> ExitCode {
             ExitCode::SUCCESS
         }
         Start::AskLaunchd => with_service(|svc, io| svc.start(io)),
-        Start::RunHeadless | Start::Usage => run_daemon_here(launchd, false),
+        // (`OpenWindow` and `Usage` are for no command at all.)
+        Start::RunHeadless | Start::OpenWindow | Start::Usage => run_daemon_here(launchd, false),
         Start::RunWithMenu => run_daemon_here(launchd, true),
     }
 }

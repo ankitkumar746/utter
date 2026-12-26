@@ -30,6 +30,8 @@ pub enum Start {
     RunHeadless,
     /// Do what `utter start` does, then end.
     AskLaunchd,
+    /// utter.app was opened: show utter's window, and start utter if it does not run.
+    OpenWindow,
     /// No command given: show the usage, as today.
     Usage,
 }
@@ -38,7 +40,7 @@ pub enum Start {
 pub fn decide(f: Facts) -> Start {
     if !f.daemon_cmd {
         return if f.opened_as_app && f.default_home {
-            Start::AskLaunchd
+            Start::OpenWindow
         } else {
             Start::Usage
         };
@@ -130,14 +132,14 @@ mod tests {
     }
 
     #[test]
-    fn opening_the_app_is_utter_start_and_a_bare_command_shows_usage() {
+    fn opening_the_app_opens_its_window_and_a_bare_command_shows_usage() {
         let finder = Facts {
             daemon_cmd: false,
             launchd_flag: false,
             opened_as_app: true,
             ..LAUNCHD
         };
-        assert_eq!(decide(finder), Start::AskLaunchd);
+        assert_eq!(decide(finder), Start::OpenWindow);
         assert_eq!(
             decide(Facts {
                 opened_as_app: false,

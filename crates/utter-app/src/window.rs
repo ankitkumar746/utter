@@ -102,6 +102,23 @@ impl Section {
         }
     }
 
+    /// Its word in `utter window --page`.
+    pub fn word(self) -> &'static str {
+        match self {
+            Section::General => "general",
+            Section::Dictation => "dictation",
+            Section::Model => "model",
+            Section::Privacy => "privacy",
+            Section::About => "about",
+            Section::Advanced => "advanced",
+        }
+    }
+
+    /// The section with this [`Section::word`].
+    pub fn from_word(word: &str) -> Option<Section> {
+        Section::ALL.into_iter().find(|s| s.word() == word)
+    }
+
     /// Its tile in the sidebar.
     pub fn tile(self) -> Tile {
         match self {

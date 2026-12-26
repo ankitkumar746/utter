@@ -996,6 +996,28 @@ fn install_sh_offers_setup_again_when_it_was_already_done() {
     assert!(text.contains("SETUP RUNS HERE"), "{text}");
 }
 
+#[test]
+fn install_sh_ends_with_the_version_that_is_now_installed() {
+    let last = |text: &str| text.trim_end().lines().last().unwrap_or("").to_owned();
+    let mac = Mac::new();
+    let text = mac.script("install.sh", &[], "y\n").ok();
+    assert_eq!(last(&text), "✓ utter 1.0.0 is now installed", "{text}");
+    // An update without setup.
+    let mac = Mac::new();
+    let app = mac.app("Applications", "0.9.0");
+    mac.set_up(&app);
+    let text = mac.script("install.sh", &[], "1\nn\n").ok();
+    assert_eq!(last(&text), "✓ utter 1.0.0 is now installed", "{text}");
+    // No tick when the setup failed, but what to do.
+    mac.fail("utter-setup");
+    let text = mac.script("install.sh", &[], "1\ny\n").failed();
+    assert!(!last(&text).contains('✓'), "{text}");
+    assert!(
+        last(&text).contains("utter 1.0.0 is now installed, but its setup"),
+        "{text}"
+    );
+}
+
 /// The version in the source folder the tests run in.
 const HERE: &str = env!("CARGO_PKG_VERSION");
 
@@ -1043,15 +1065,20 @@ fn install_sh_tells_other_code_with_the_same_version_apart() {
             Some("a1a1a1a1a1a1"),
             Some("older"),
             "but newer code",
-            "1) Update to",
+            "1) Update to the newer version",
         ),
         (
             Some(changed),
             Some("older"),
             "but newer code",
-            "1) Update to",
+            "1) Update to the newer version",
         ),
-        (None, None, "but newer code", "1) Update to"),
+        (
+            None,
+            None,
+            "but newer code",
+            "1) Update to the newer version",
+        ),
         (
             Some("b2b2b2b2b2b2"),
             Some("newer"),

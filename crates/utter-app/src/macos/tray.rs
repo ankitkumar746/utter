@@ -16,6 +16,7 @@ use crate::menu::{
     hide_line, needs_paste_window, setting_menus, view,
 };
 use crate::output::Pasteboard;
+use crate::window::Section;
 
 struct Ui {
     tray: TrayIcon,
@@ -81,12 +82,13 @@ pub(super) fn open_pane(pane: Pane) {
         .spawn();
 }
 
-/// Opens utter's window (one that is open comes to the front, see `window::run`).
-fn open_window() {
+/// Opens utter's window (one that is open comes to the front, see `window::run`), on `page`
+/// if one is asked for.
+pub(super) fn open_window(page: Option<Section>) {
     let Ok(exe) = std::env::current_exe().and_then(|exe| exe.canonicalize()) else {
         return;
     };
-    let mut open = crate::window::open::command(&exe);
+    let mut open = crate::window::open::command(&exe, page);
     // Waited for on a thread of its own, so that no ended process is left behind.
     let waiting = std::thread::Builder::new()
         .name("utter-open".into())
@@ -133,6 +135,7 @@ pub fn build(
     let fix = MenuItem::new("", true, None);
     let copy = MenuItem::new("Copy last transcript", shown.copy_enabled, None);
     let open = MenuItem::new("Open utter…", true, None);
+    let about = MenuItem::new("About utter", true, None);
     let quit = MenuItem::new("Quit utter", shown.quit_enabled, None);
     let settings: Vec<SettingUi> = setting_menus(first).map(SettingUi::new).into();
     let hide_shown = hide_line(first);
@@ -151,6 +154,7 @@ pub fn build(
                 .chain([&hide as _])
                 .collect(),
             Row::Open => vec![&open],
+            Row::About => vec![&about],
             Row::Quit => vec![&quit],
         };
         menu.append_items(&items)
@@ -164,7 +168,7 @@ pub fn build(
     tray.set_icon_templated(icon(shown.icon))
         .map_err(|e| format!("menu bar icon: {e}"))?;
     let (copy_id, quit_id, fix_id) = (copy.id().clone(), quit.id().clone(), fix.id().clone());
-    let open_id = open.id().clone();
+    let (open_id, about_id) = (open.id().clone(), about.id().clone());
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
         if e.id == quit_id {
             crate::macos::dictation::shutdown();
@@ -182,7 +186,9 @@ pub fn build(
                 }
             });
         } else if e.id == open_id {
-            open_window();
+            open_window(None);
+        } else if e.id == about_id {
+            open_window(Some(Section::About));
         } else if e.id == fix_id {
             let pane = UI.with(|ui| ui.borrow().as_ref().and_then(|ui| ui.fix_pane));
             if let Some(pane) = pane {

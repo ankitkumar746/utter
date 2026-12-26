@@ -39,8 +39,9 @@ use objc2_app_kit::{
     NSWindowTitleVisibility,
 };
 use objc2_foundation::{
-    NSAttributedString, NSData, NSDictionary, NSIndexSet, NSMutableAttributedString,
-    NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+    NSAttributedString, NSData, NSDictionary, NSDistributedNotificationCenter, NSIndexSet,
+    NSMutableAttributedString, NSNotification, NSNotificationSuspensionBehavior, NSObject,
+    NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
 };
 use tray_icon::menu::{Menu, PredefinedMenuItem, Submenu};
 use utter_core::paths::UtterHome;
@@ -120,8 +121,9 @@ pub struct Options {
     pub file: PathBuf,
     /// Light or dark; `None` follows the Mac.
     pub appearance: Option<Appearance>,
-    /// The page to start on.
-    pub page: Section,
+    /// The page to show, also in a window that is open already; `None`: General, or the one
+    /// that window shows.
+    pub page: Option<Section>,
     /// Opens this sheet at once (development).
     pub sheet: Option<SheetKind>,
     /// Makes the window as high as its page, so nothing has to scroll (development).
@@ -145,7 +147,7 @@ thread_local! {
 pub fn run(daemon: impl Daemon + 'static, options: Options) -> Result<(), String> {
     let mtm = MainThreadMarker::new().ok_or("not on the main thread")?;
     let app = NSApplication::sharedApplication(mtm);
-    if options.snapshot.is_none() && show_the_open_one(&app) {
+    if options.snapshot.is_none() && show_the_open_one(&app, options.page) {
         return Ok(());
     }
     // A Dock icon while the window is open; utter.app itself has none.
@@ -163,6 +165,7 @@ pub fn run(daemon: impl Daemon + 'static, options: Options) -> Result<(), String
     let file = options.file.clone();
     let ui = Ui::new(mtm, menu, jobs, saved, options);
     app.setDelegate(Some(ProtocolObject::from_ref(&*ui.kit.target)));
+    hear_requests(&ui.kit.target);
     UI.with(|slot| slot.set(ui).map_err(|_| "the window is already open"))?;
 
     std::thread::spawn(move || {
@@ -179,10 +182,13 @@ pub fn run(daemon: impl Daemon + 'static, options: Options) -> Result<(), String
 
 /// Brings a window that is open already to the front; whether there is one. This process has
 /// no Dock icon yet, so it does not find itself.
-fn show_the_open_one(app: &NSApplication) -> bool {
+fn show_the_open_one(app: &NSApplication, page: Option<Section>) -> bool {
     let Some(open) = super::window_process::open_ones().into_iter().next() else {
         return false;
     };
+    if let Some(page) = page {
+        ask_for(page);
+    }
     // macOS lets an app come forward when the active one makes way for it: this process was
     // just opened by the user, so it may become active, and hands that on.
     #[allow(deprecated)]
@@ -497,7 +503,7 @@ impl Ui {
         window.setTitle(&NSString::from_str("utter"));
         window.setBackgroundColor(Some(&NSColor::textBackgroundColor()));
         let content = Fill::new(mtm, Paint::Window);
-        let sidebar = Sidebar::new(&kit, options.page);
+        let sidebar = Sidebar::new(&kit, options.page.unwrap_or(Section::General));
         let panes = NSSplitViewController::new(mtm);
         panes.addSplitViewItem(&sidebar.item);
         let pane = NSViewController::new(mtm);
@@ -536,7 +542,7 @@ impl Ui {
             typed: Cell::new(0),
             sheet: RefCell::default(),
             closed_sheet: RefCell::default(),
-            section: Cell::new(options.page),
+            section: Cell::new(options.page.unwrap_or(Section::General)),
             shown: Cell::new(None),
             facts: RefCell::new(None),
             jobs: RefCell::new(Some(jobs)),
@@ -931,6 +937,14 @@ impl Ui {
         }
     }
 
+    /// "About utter" in the menu, while the window is open: its row is chosen. Not during setup
+    /// or uninstalling, and not under a question.
+    fn asked_for(&self, page: Section) {
+        if self.in_setup.get() == Some(false) && self.sheet.borrow().is_none() {
+            self.sidebar.choose(page);
+        }
+    }
+
     /// The window came in sight, or went out of it.
     fn sight_changed(&self) {
         // The app's own state: the event is about that one, and the window is all it shows.
@@ -999,9 +1013,6 @@ impl Sidebar {
         ));
         set_spoken_name(&table, "Pages");
         fill_table(&table, &kit.target);
-        let at = Section::ALL.iter().position(|s| *s == page).unwrap_or(0);
-        table.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(at), false);
-
         let list = NSScrollView::new(mtm);
         list.setDrawsBackground(false);
         list.setAutomaticallyAdjustsContentInsets(false);
@@ -1037,12 +1048,20 @@ impl Sidebar {
         item.setMaximumThickness(SIDEBAR);
         // By the user, that is: setup has no sidebar.
         item.setCanCollapse(false);
-        Sidebar {
+        let sidebar = Sidebar {
             item,
             table,
             dot,
             status,
-        }
+        };
+        sidebar.choose(page);
+        sidebar
+    }
+
+    fn choose(&self, page: Section) {
+        let at = Section::ALL.iter().position(|s| *s == page).unwrap_or(0);
+        let row = NSIndexSet::indexSetWithIndex(at);
+        (self.table).selectRowIndexes_byExtendingSelection(&row, false);
     }
 
     fn show(&self, status: Status) {
@@ -1831,6 +1850,16 @@ define_class!(
     }
 
     impl Target {
+        // SAFETY: takes the notification and returns nothing, as `hear_requests` needs.
+        #[unsafe(method(pageAskedFor:))]
+        fn page_asked_for(&self, note: &NSNotification) {
+            // Any program of this user can send one: it only ever picks one of the pages.
+            let word = note.object().and_then(|o| o.downcast::<NSString>().ok());
+            if let Some(page) = word.and_then(|w| Section::from_word(&w.to_string())) {
+                with_ui(|ui| ui.asked_for(page));
+            }
+        }
+
         // SAFETY: an action method takes its sender and returns nothing. Only `wire` uses
         // it, with an NSControl, so the sender is one.
         #[unsafe(method(clicked:))]
@@ -1845,6 +1874,43 @@ impl Target {
         let this = Target::alloc(mtm).set_ivars(());
         // SAFETY: NSObject's plain initialiser, on an object just allocated.
         unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// What a second `utter window --page` tells the window that is open, with the page's word.
+const PAGE_ASKED_FOR: &str = "local.utter.window.page";
+
+/// Asks the window that is open, in another process, for this page.
+fn ask_for(page: Section) {
+    let center = NSDistributedNotificationCenter::defaultCenter();
+    let (name, word) = (
+        NSString::from_str(PAGE_ASKED_FOR),
+        NSString::from_str(page.word()),
+    );
+    // SAFETY: two strings; there is no other information whose type could be wrong.
+    unsafe {
+        center.postNotificationName_object_userInfo_deliverImmediately(
+            &name,
+            Some(&word),
+            None,
+            true,
+        );
+    }
+}
+
+/// From now on, `target` hears [`ask_for`].
+fn hear_requests(target: &Target) {
+    let center = NSDistributedNotificationCenter::defaultCenter();
+    // SAFETY: `target` has the method, which takes a notification, and lives as long as the
+    // process: `UI` keeps it.
+    unsafe {
+        center.addObserver_selector_name_object_suspensionBehavior(
+            target,
+            sel!(pageAskedFor:),
+            Some(&NSString::from_str(PAGE_ASKED_FOR)),
+            None,
+            NSNotificationSuspensionBehavior::DeliverImmediately,
+        );
     }
 }
 

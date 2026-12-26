@@ -60,6 +60,7 @@ mod run {
         let mtm = objc2::MainThreadMarker::new().ok_or("not on the main thread")?;
         let app = NSApplication::sharedApplication(mtm);
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        crate::macos::reopen::listen(&app, mtm);
         // tray-icon builds the status item once the run loop is running.
         let dictation_rt = rt.clone();
         let MenuFiles {

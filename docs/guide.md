@@ -35,7 +35,7 @@ cd utter
    fails;
 4. signs utter. macOS opens a window that asks for the password you just chose. Then it puts
    `utter.app` in your Applications folder, and adds the `utter` command;
-5. starts `utter setup` (below).
+5. starts `utter setup` (below), and says at the end which version is now installed.
 
 If something stops it, solve what it says and run `./install.sh` again. What is already done
 is skipped.
@@ -136,18 +136,21 @@ While utter runs, its icon sits in the menu bar. Click it for:
   screenshots, recordings and screen sharing; unticked is the same as
   `indicator_in_screen_capture = true`. You still see it yourself either way. Some apps capture it even when hidden;
 - **Open utter…**: opens [utter's window](#utters-window);
-- **Quit utter**: stops utter, the same as `utter stop`, and closes its window. It starts again at your next
-  login (if login start is on), with `utter start`, or by opening utter.app.
+- **About utter**: opens the window on its About page: the version, updates and problems;
+- **Quit utter**: stops utter, the same as `utter stop`, and closes its window. It starts
+  again at your next login (if login start is on), with `utter start`, or by opening
+  utter.app.
 
-There is only ever one utter. Opening utter.app from Finder, or typing `utter daemon`,
-does what `utter start` does. Only `utter daemon --headless` (for debugging) runs inside
+There is only ever one utter. Opening utter.app (from Finder, Launchpad or Spotlight) opens
+utter's window, and starts utter if it is not running. At login, and with `utter start`,
+only the menu bar icon appears. Typing `utter daemon` does what `utter start` does. Only `utter daemon --headless` (for debugging) runs inside
 the terminal, without the icon, and only when no other utter is running. The icon never
 appears over SSH, or for a development home (`UTTER_HOME`).
 
 ## utter's window
 
-**Open utter…** in the menu, or `utter window`, opens a window with utter's settings
-and state, your models, permissions and last dictations. It is a separate, short-lived part
+**Open utter…** in the menu, opening utter.app, or `utter window`, opens a window with
+utter's settings and state, your models, permissions and last dictations. It is a separate, short-lived part
 of utter: dictation goes on without it, and closing it stops only a model download that it
 started. While it is open, utter has an icon in the Dock.
 

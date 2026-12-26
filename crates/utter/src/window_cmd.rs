@@ -288,6 +288,17 @@ impl<O: Outside> RealDaemon<O> {
         }
     }
 
+    /// utter.app was opened: starts utter if it does not run. Setup starts it itself, at its
+    /// end.
+    pub fn start_if_stopped(&mut self) {
+        if self.setup.is_none()
+            && self.state().run == Run::Stopped
+            && let Err(e) = self.act(Action::Start)
+        {
+            lock(&self.now).fail(e);
+        }
+    }
+
     /// Runs `work` on a thread of its own.
     fn spawn(
         &self,
@@ -1026,6 +1037,28 @@ mod tests {
             health(Err(ClientError::TimedOut)),
             (Run::Running { .. }, Some(Unready::Trouble(_)), None)
         ));
+    }
+
+    #[test]
+    fn opening_the_app_starts_an_utter_that_does_not_run() {
+        let (_dir, mut d) = daemon(Stub::default());
+        d.start_if_stopped();
+        assert!(matches!(d.state().run, Run::Changing(_) | Run::Stopped));
+        wait_until(&d, |s| s.run == Run::Stopped);
+        assert_eq!(log(&d), ["Start"]);
+
+        // One that runs is left alone.
+        let (_dir, mut d) = daemon(Stub::default());
+        answering(&d.home, ready(), serde_json::json!({}));
+        d.start_if_stopped();
+        assert!(d.threads.is_empty() && log(&d).is_empty());
+
+        // Setup starts it at its end.
+        let dir = tempfile::tempdir().expect("dir");
+        let home = UtterHome::at(dir.path().join("h"));
+        let mut d = RealDaemon::new(home, Stub::default(), false);
+        d.start_if_stopped();
+        assert!(d.threads.is_empty() && log(&d).is_empty());
     }
 
     #[test]

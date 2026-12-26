@@ -14,6 +14,7 @@ pub mod pasteboard;
 pub mod permits;
 pub mod post;
 pub mod presence;
+pub mod reopen;
 pub mod session;
 pub mod sounds;
 pub mod tray;

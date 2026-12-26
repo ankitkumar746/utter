@@ -1,13 +1,24 @@
-//! How the menu opens utter's window: as an app of its own.
+//! How the running utter opens its window: as an app of its own.
 
 use std::path::Path;
 use std::process::Command;
 
-/// Opens the window of the utter at `exe`.
+use super::Section;
+
+/// Opens the window of the utter at `exe`, on `page` if one is asked for (a window that is
+/// open already turns to it).
 ///
 /// utter.app is opened through macOS (`open -n`), not started as utter's child: the window
 /// may restart utter, and launchd ends a service's children with it.
-pub fn command(exe: &Path) -> Command {
+pub fn command(exe: &Path, page: Option<Section>) -> Command {
+    let mut command = window(exe);
+    if let Some(page) = page {
+        command.args(["--page", page.word()]);
+    }
+    command
+}
+
+fn window(exe: &Path) -> Command {
     let app = exe.ancestors().nth(3).filter(|app| {
         app.extension().is_some_and(|e| e == "app") && exe.starts_with(app.join("Contents/MacOS"))
     });
@@ -29,8 +40,8 @@ pub fn command(exe: &Path) -> Command {
 mod tests {
     use super::*;
 
-    fn words(exe: &str) -> Vec<String> {
-        let command = command(Path::new(exe));
+    fn words(exe: &str, page: Option<Section>) -> Vec<String> {
+        let command = command(Path::new(exe), page);
         [command.get_program()]
             .into_iter()
             .chain(command.get_args())
@@ -41,7 +52,7 @@ mod tests {
     #[test]
     fn the_app_is_opened_by_macos_as_a_second_copy() {
         assert_eq!(
-            words("/A b/utter.app/Contents/MacOS/utter"),
+            words("/A b/utter.app/Contents/MacOS/utter", None),
             [
                 "/usr/bin/open",
                 "-n",
@@ -56,7 +67,25 @@ mod tests {
     #[test]
     fn a_development_build_is_started_directly() {
         for exe in ["/src/target/release/utter", "/x.app/utter", "/utter"] {
-            assert_eq!(words(exe), [exe, "window"]);
+            assert_eq!(words(exe, None), [exe, "window"]);
+        }
+    }
+
+    #[test]
+    fn a_page_can_be_asked_for() {
+        let about = Some(Section::About);
+        let app = words("/utter.app/Contents/MacOS/utter", about);
+        assert_eq!(app[4..], ["--args", "window", "--page", "about"]);
+        assert_eq!(words("/utter", about)[1..], ["window", "--page", "about"]);
+    }
+
+    #[test]
+    fn a_page_is_found_again_by_its_word() {
+        for section in Section::ALL {
+            assert_eq!(Section::from_word(section.word()), Some(section));
+        }
+        for other in ["", "About", "setup", "about "] {
+            assert_eq!(Section::from_word(other), None);
         }
     }
 }

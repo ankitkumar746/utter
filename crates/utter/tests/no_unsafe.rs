@@ -18,6 +18,9 @@ const ALLOWED: &[&str] = &[
     // AppKit glue of `utter window`: clicks arrive through an Objective-C method. Runs only in
     // the window's own process, never beside the key listener and the microphone.
     "crates/utter-app/src/macos/window.rs",
+    // AppKit tells the running utter that utter.app was opened: one method that takes nothing
+    // from outside and opens the window.
+    "crates/utter-app/src/macos/reopen.rs",
     // AXIsProcessTrustedWithOptions: may utter press ⌘V in this app (macOS 27.3; user call).
     "crates/utter-app/src/macos/app_access.rs",
 ];
