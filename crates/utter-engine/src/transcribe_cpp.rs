@@ -286,7 +286,13 @@ impl Engine for TranscribeCpp {
             if heard.text.trim().is_empty()
                 && speech_in(loaded.vad.as_mut(), piece).is_some_and(|s| !s.is_empty())
             {
-                heard = hear_again(&mut loaded.session, piece, &run)?;
+                // A second try that fails or finds nothing takes nothing away.
+                let again = hear_again(&mut loaded.session, piece, &run);
+                if let Ok(again) = again
+                    && !again.text.trim().is_empty()
+                {
+                    heard = again;
+                }
             }
             incomplete |= heard.incomplete;
             detected = detected.or(heard.language);
