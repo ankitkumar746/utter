@@ -19,6 +19,14 @@ version; app authors want [integration.md](integration.md).
 ## Installing, updating, removing
 
 ```sh
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/ankitkumar746/utter/main/get.sh)"
+```
+
+[`get.sh`](../get.sh) downloads the newest release into `~/utter` (put `UTTER_SRC=<folder>`
+before the command for another folder) and starts `install.sh` there. It changes nothing
+else. You can also do it by hand:
+
+```sh
 git clone https://github.com/ankitkumar746/utter.git
 cd utter
 ./install.sh
@@ -96,7 +104,8 @@ Over SSH, setup asks nothing and tells you to run `utter setup` at the Mac.
 `utter setup --yes` answers every step except the licence: setup asks for that at a
 terminal, and without one tells you to run `utter models download <model>`.
 
-**Updating:** in the folder you cloned, run `git pull && ./install.sh`, and choose
+**Updating:** if you installed with the one-line command, run it again. If you cloned
+utter yourself, in the folder you cloned, run `git pull && ./install.sh`, and choose
 **Update**. It asks for the signing password, and restarts utter if it is running. If the update fails, the utter you
 had stays.
 
