@@ -105,6 +105,7 @@ uname) echo arm64 ;;
 getconf) # DARWIN_USER_CACHE_DIR
     if [[ -e "$T/getconf" ]]; then cat "$T/getconf"; else echo "$T/cache/"; fi ;;
 defaults) ;;
+open) echo "WINDOW OPENS HERE" ;;
 rm) # only where a test puts it: a removal that names $T/rm-fails fails
     if [[ "$*" == *"$(cat "$T/rm-fails")"* ]]; then
         echo "rm: told to fail" >&2
@@ -142,7 +143,7 @@ utter)
         --version) echo "utter $(tail -1 "$0" | cut -c3-)" ;;
         restart | "service refresh") point_here ;;
         stop) rm -f "$T/loaded" ;;
-        setup) echo "SETUP RUNS HERE" ;;
+        setup) echo "SETUP IN THE TERMINAL" ;;
     esac ;;
 esac
 exit 0
