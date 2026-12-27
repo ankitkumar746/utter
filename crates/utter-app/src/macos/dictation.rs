@@ -243,7 +243,12 @@ fn handle(event: Event) {
         let was_active = r.flow.key_active();
         r.flow.handle(&mut r.env, event, now);
         match r.env.keys.take_went() {
-            Some(Went::Sent) => r.other_app = None,
+            Some(Went::Sent(app)) => {
+                r.other_app = None;
+                if let Some(app) = app {
+                    r.offers.pasted(&app.id);
+                }
+            }
             Some(Went::NotIn(app)) => {
                 // Only to someone who chose some apps: the others copy on purpose.
                 if let Some(app) = &app

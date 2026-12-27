@@ -115,7 +115,11 @@ pub fn offer(name: &str, which: Offer, answered: impl FnOnce(Option<Answer>) + S
     window
         .arg("paste-offer")
         .arg(format!("--app={name}"))
-        .args((which == Offer::Last).then_some("--last"))
+        .args(match which {
+            Offer::First => None,
+            Offer::Last => Some("--last"),
+            Offer::Again => Some("--again"),
+        })
         .stdin(Stdio::piped())
         .stdout(Stdio::null());
     std::thread::spawn(move || {
