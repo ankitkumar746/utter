@@ -3,6 +3,7 @@
 use objc2::rc::Retained;
 use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication};
 use objc2_foundation::NSString;
+use std::time::{Duration, Instant};
 
 /// The windows of utter that are open. Of utter's processes only the one with the window has
 /// a Dock icon ("regular").
@@ -21,5 +22,14 @@ pub fn close() {
         if !open.terminate() {
             eprintln!("utter: the window could not be closed");
         }
+    }
+}
+
+/// [`close`], and waits a moment for the window to be gone.
+pub fn close_and_wait() {
+    close();
+    let until = Instant::now() + Duration::from_secs(5);
+    while !open_ones().is_empty() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
     }
 }

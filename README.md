@@ -48,9 +48,9 @@ cd utter
 ```
 
 The installer first says what it will do, and asks before it starts. It builds utter (the
-first time takes several minutes), puts it in your Applications folder, and starts the
-setup, which downloads the speech model and helps you allow utter in macOS. Building also
-downloads the libraries utter is built from.
+first time takes several minutes), puts it in your Applications folder, and opens its window
+for the setup, which downloads the speech model and helps you allow utter in macOS. Building
+also downloads the libraries utter is built from.
 
 It also asks you to choose a password, at least 8 characters long. Keep it: each update asks
 for it. [The guide](docs/guide.md#installing-updating-removing) says why, and explains each
@@ -109,7 +109,7 @@ Hold **Right Option** and speak; let go and utter types the text.
 - To type, utter pastes the text and puts your clipboard back half a second later.
   `utter config set dictation_output clipboard` only copies it instead.
 
-Dictation needs three macOS permissions, which `utter setup` asks for:
+Dictation needs three macOS permissions, which the setup asks for:
 
 | Permission | Why |
 |---|---|

@@ -46,7 +46,6 @@ use objc2_foundation::{
 use tray_icon::menu::{Menu, PredefinedMenuItem, Submenu};
 use utter_core::paths::UtterHome;
 
-use crate::window::Run;
 use crate::window::layout::{
     Dot, Face, HEAD, Piece, Placed, Rect, Ruler, Style, TITLE, place, place_sheet, spans,
 };
@@ -181,6 +180,17 @@ pub fn run(daemon: impl Daemon + 'static, options: Options) -> Result<(), String
     });
     app.run();
     Ok(())
+}
+
+/// Closes a window that is open already, so that a new one can start with setup.
+pub fn close_open() {
+    super::window_process::close_and_wait();
+}
+
+/// Brings the window of another process of utter to the front; whether there is one.
+pub fn show_open() -> bool {
+    MainThreadMarker::new()
+        .is_some_and(|mtm| show_the_open_one(&NSApplication::sharedApplication(mtm), None))
 }
 
 /// Brings a window that is open already to the front; whether there is one. This process has
@@ -366,7 +376,11 @@ impl Surface {
 
     /// Takes everything away.
     fn clear(&self) {
-        for old in self.drawn.take() {
+        // Busy only as in `draw`.
+        let Ok(mut drawn) = self.drawn.try_borrow_mut() else {
+            return;
+        };
+        for old in drawn.drain(..) {
             old.what.view().removeFromSuperview();
         }
     }
@@ -455,6 +469,7 @@ struct Ui {
     scroll: Retained<NSScrollView>,
     /// The pages, in the sidebar's order. Each keeps its controls once it was shown: building
     /// them again for every click is slower, and AppKit does not give all their memory back.
+    /// Only the one with recent dictations is emptied when it is left.
     pages: [Surface; Section::ALL.len()],
     /// The screens of setup and of uninstalling.
     screen: Surface,
@@ -630,12 +645,14 @@ impl Ui {
     /// What the page's part of the window shows now.
     fn page(&self) -> &Surface {
         match self.shown.get() {
-            Some((Showing::Page(section), _)) => {
-                let at = Section::ALL.iter().position(|s| *s == section);
-                at.and_then(|i| self.pages.get(i)).unwrap_or(&self.screen)
-            }
+            Some((Showing::Page(section), _)) => self.page_of(section),
             _ => &self.screen,
         }
+    }
+
+    fn page_of(&self, section: Section) -> &Surface {
+        let at = Section::ALL.iter().position(|s| *s == section);
+        at.and_then(|i| self.pages.get(i)).unwrap_or(&self.screen)
     }
 
     /// Notes what is drawn next; whether that is another page, and whether the user's changes
@@ -652,6 +669,10 @@ impl Ui {
             // Also when setup ends: the box for the first dictation holds its words.
             self.screen.clear();
             self.scroll.setDocumentView(Some(&self.page().view));
+            // The words of recent dictations do not stay in a page nobody sees.
+            if let Some((Showing::Page(Section::Privacy), _)) = shown {
+                self.page_of(Section::Privacy).clear();
+            }
         }
         // A page shown again may hold what was typed there before.
         let settled = new_page || shown.is_none_or(|(_, a)| a != answers);
@@ -949,15 +970,10 @@ impl Ui {
         }
     }
 
-    /// utter.app was opened while the window is open: utter runs from then on, as when the
-    /// window was not open.
+    /// utter.app was opened while the window is open. Whether utter runs is asked then: a
+    /// window out of sight does not know.
     fn opened_again(&self) {
-        let stopped = |f: &Rc<Facts>| {
-            f.state.run == Run::Stopped && f.state.setup.is_none() && f.state.removal.is_none()
-        };
-        if self.facts.borrow().as_ref().is_some_and(stopped) {
-            self.send(Job::Act(Action::Start));
-        }
+        self.send(Job::Opened);
     }
 
     /// The window came in sight, or went out of it.

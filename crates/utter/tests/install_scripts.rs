@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// The tools the scripts may run. `cargo` and `cmake` too: nothing is built here.
-const TOOLS: [&str; 13] = [
+const TOOLS: [&str; 14] = [
     "git",
     "launchctl",
     "lsregister",
@@ -21,6 +21,7 @@ const TOOLS: [&str; 13] = [
     "uname",
     "xcode-select",
     "cargo",
+    "open",
     "cmake",
 ];
 const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
@@ -35,6 +36,8 @@ struct Mac {
     shell: &'static str,
     /// CDPATH in the user's shell; the scripts are then started by a relative path.
     cdpath: Option<PathBuf>,
+    /// The user is connected over SSH.
+    ssh: bool,
 }
 
 /// How a run ended, and everything it printed.
@@ -71,6 +74,7 @@ impl Mac {
             dir,
             shell: "/bin/zsh",
             cdpath: None,
+            ssh: false,
         };
         for d in ["bin", "home", "Applications", "homebrew/bin", "fail"] {
             std::fs::create_dir_all(mac.at(d)).expect("folder");
@@ -143,7 +147,8 @@ impl Mac {
     }
     /// utter set up and starting at login from `app`.
     fn set_up(&self, app: &Path) {
-        self.write("home/.utter/config.toml", "");
+        self.write("home/.utter/config.toml", "model = \"some-model\"\n");
+        self.write("home/.utter/clients/cli.token", "");
         self.write(
             "home/Library/LaunchAgents/local.utter.plist",
             &format!("<string>{}</string>", entry_path(app)),
@@ -188,6 +193,9 @@ impl Mac {
         cmd.env_clear();
         if let Some(cdpath) = &self.cdpath {
             cmd.env("CDPATH", cdpath);
+        }
+        if self.ssh {
+            cmd.env("SSH_CONNECTION", "192.0.2.1 50000 192.0.2.2 22");
         }
         let mut child = cmd
             .env("UTTER_TEST_DIR", self.dir.path())
@@ -865,7 +873,7 @@ fn install_sh_goes_from_nothing_to_setup() {
         assert!(text.contains(said), "{said}: {text}");
     }
     assert!(there(&mac.at("Applications/utter.app")));
-    let setup = text.find("SETUP RUNS HERE").expect("setup");
+    let setup = text.find("WINDOW OPENS HERE").expect("setup");
     assert!(
         !text[..setup].contains("Next: utter setup"),
         "it is next anyway: {text}"
@@ -946,13 +954,10 @@ fn install_sh_gets_cmake_and_rust_after_asking() {
         "{calls}"
     );
     assert!(there(&mac.home(".local/bin/utter")), "{text}");
-    let setup = text.find("SETUP RUNS HERE").expect("setup");
-    // Before setup: Ctrl-C there ends the installer, too.
+    let setup = text.find("WINDOW OPENS HERE").expect("setup");
     let note = text.find("export PATH").expect("note");
     assert!(note < setup, "{text}");
     assert_eq!(text.matches("export PATH").count(), 1, "{text}");
-    let later = format!("{} setup", mac.home(".local/bin/utter").display());
-    assert!(text[..setup].contains(&later), "{text}");
 
     // Again: everything is there, so nothing is asked or installed twice.
     let text = mac.script("install.sh", &[], "1\n").ok();
@@ -962,7 +967,7 @@ fn install_sh_gets_cmake_and_rust_after_asking() {
         "{}",
         mac.calls()
     );
-    assert!(text.contains("SETUP RUNS HERE"), "{text}");
+    assert!(text.contains("WINDOW OPENS HERE"), "{text}");
 }
 
 #[test]
@@ -981,7 +986,7 @@ fn install_sh_says_how_to_go_on_after_a_failure() {
     mac.fail("cargo-build");
     let text = mac.script("install.sh", &[], "y\n").failed();
     assert!(text.contains("run ./install.sh again"), "{text}");
-    assert!(!text.contains("SETUP RUNS HERE"), "{text}");
+    assert!(!text.contains("WINDOW OPENS HERE"), "{text}");
 }
 
 #[test]
@@ -991,9 +996,9 @@ fn install_sh_offers_setup_again_when_it_was_already_done() {
     mac.set_up(&app);
     let text = mac.script("install.sh", &[], "1\nn\n").ok();
     assert_eq!(mac.version(&app).as_deref(), Some("1.0.0"), "{text}");
-    assert!(!text.contains("SETUP RUNS HERE"), "{text}");
+    assert!(!text.contains("WINDOW OPENS HERE"), "{text}");
     let text = mac.script("install.sh", &[], "1\ny\n").ok();
-    assert!(text.contains("SETUP RUNS HERE"), "{text}");
+    assert!(text.contains("WINDOW OPENS HERE"), "{text}");
 }
 
 #[test]
@@ -1008,7 +1013,8 @@ fn install_sh_ends_with_the_version_that_is_now_installed() {
     mac.set_up(&app);
     let text = mac.script("install.sh", &[], "1\nn\n").ok();
     assert_eq!(last(&text), "✓ utter 1.0.0 is now installed", "{text}");
-    // No tick when the setup failed, but what to do.
+    // No tick when the setup failed, but what to do. (In the Terminal: the window did not open.)
+    mac.fail("open");
     mac.fail("utter-setup");
     let text = mac.script("install.sh", &[], "1\ny\n").failed();
     assert!(!last(&text).contains('✓'), "{text}");
@@ -1016,6 +1022,46 @@ fn install_sh_ends_with_the_version_that_is_now_installed() {
         last(&text).contains("utter 1.0.0 is now installed, but its setup"),
         "{text}"
     );
+}
+
+/// Setup is in utter's window. In the Terminal only where no window can be shown.
+#[test]
+fn install_sh_ends_by_opening_the_window() {
+    let mac = Mac::new();
+    let text = mac.script("install.sh", &[], "y\n").ok();
+    let open = format!(
+        "open -n -a {} --args window --page setup",
+        mac.at("Applications/utter.app").display()
+    );
+    assert!(mac.calls().contains(&open), "{}", mac.calls());
+    assert!(!text.contains("SETUP IN THE TERMINAL"), "{text}");
+    // It opens by itself only for the setup.
+    let mac = Mac::new();
+    let app = mac.app("Applications", "0.9.0");
+    mac.set_up(&app);
+    mac.script("install.sh", &[], "1\nn\n").ok();
+    assert!(!mac.calls().contains("open -n"), "{}", mac.calls());
+    // Nor with "start at login" off, which leaves no login entry.
+    std::fs::remove_file(mac.home("Library/LaunchAgents/local.utter.plist")).expect("entry");
+    mac.script("install.sh", &[], "1\nn\n").ok();
+    assert!(!mac.calls().contains("open -n"), "{}", mac.calls());
+    // Without a model it was never finished.
+    mac.write("home/.utter/config.toml", "sounds = true\n");
+    mac.script("install.sh", &[], "1\n").ok();
+    assert!(mac.calls().contains("open -n"), "{}", mac.calls());
+
+    let mac = Mac::new();
+    mac.fail("open");
+    let text = mac.script("install.sh", &[], "y\n").ok();
+    assert!(text.contains("SETUP IN THE TERMINAL"), "{text}");
+    // Over SSH the window would open where nobody sees it.
+    let mut mac = Mac::new();
+    mac.ssh = true;
+    let text = mac.script("install.sh", &[], "y\n").ok();
+    let setup = text.find("SETUP IN THE TERMINAL").expect("setup");
+    // Said before it: Ctrl-C there ends the installer, too.
+    assert!(text[..setup].contains("utter setup"), "{text}");
+    assert!(!mac.calls().contains("open -n"), "{}", mac.calls());
 }
 
 /// The version in the source folder the tests run in.

@@ -2,9 +2,10 @@
 # Installs utter: ./install.sh in a terminal, in the folder you cloned. Safe to run again,
 # after an update or after it stopped: what is already done is skipped.
 #
-# It only calls scripts/signing-setup.sh, scripts/bundle.sh and `utter setup`, after checking
-# the build tools. Nothing here runs as root. get.sh, the one-line install, only
-# downloads this folder and starts this script.
+# It only calls scripts/signing-setup.sh and scripts/bundle.sh, after checking the build
+# tools, and then opens utter's window for the setup (or runs `utter setup`). Nothing here
+# runs as root. get.sh, the one-line install, only downloads this folder and starts this
+# script.
 set -euo pipefail
 umask 022
 # With CDPATH set, `cd` could go to another folder.
@@ -24,6 +25,7 @@ SECURITY=$(tool /usr/bin/security)
 SYSCTL=$(tool /usr/sbin/sysctl)
 UNAME=$(tool /usr/bin/uname)
 XCODE_SELECT=$(tool /usr/bin/xcode-select)
+OPEN=$(tool /usr/bin/open)
 BREW_PREFIX="${T:-/opt}/homebrew"
 BREW="$BREW_PREFIX/bin/brew"
 NAME="${UTTER_SIGN_IDENTITY:-utter-dev}"
@@ -146,7 +148,7 @@ Hold a key, speak, let go, and your words are typed where your cursor is.
     2  Make a signing identity (you choose a password for it)
     3  Build utter from this folder (several minutes the first time, about 1 GB of disk)
     4  Put utter in your Applications folder, and add the \`utter\` command
-    5  Set it up: macOS permissions, then the speech model
+    5  Open utter's window to set it up: macOS permissions, then the speech model
 
   ${BOLD}What macOS will ask you to allow${OFF}
     Microphone         to hear you while you dictate
@@ -227,16 +229,28 @@ APP=$(/bin/bash scripts/bundle.sh --where)
 # ---- 5. Setup ----
 
 trap - EXIT
-# Said before the setup: Ctrl-C there ends this script, too.
+# Said before the setup: Ctrl-C in the Terminal's one ends this script, too.
 note=$(/bin/bash scripts/bundle.sh --path-help)
 CMD=$(/bin/bash scripts/bundle.sh --command)
 if [[ -n "$note" ]]; then echo; echo "$note" | indent; fi
 step 5 "Setting up"
 code=0
-if [[ ! -d "$HOME/.utter" || ! -e "$HOME/Library/LaunchAgents/local.utter.plist" ]] ||
-    ask "${IN}utter is already set up. Go through the setup again?"; then
-    aside "If you stop here, go on later with: $CMD setup"
-    "$APP/Contents/MacOS/utter" setup || code=$?
+# As the window sees it: the `utter` command has its key, and a speech model was chosen.
+again=""
+if [[ -e "$HOME/.utter/clients/cli.token" ]] &&
+    grep -Eqs '^[[:space:]]*model[[:space:]]*=' "$HOME/.utter/config.toml"; then again=1; fi
+if [[ -z "$again" ]] || ask "${IN}utter is already set up. Go through the setup again?"; then
+    # In utter's window; in the Terminal over SSH, where nobody would see one, or if it does
+    # not open.
+    if [[ -z "${SSH_CONNECTION:-}" ]] && "$OPEN" -n -a "$APP" --args window --page setup; then
+        good "utter's window is open: go on there"
+        if [[ -z "$again" ]]; then
+            aside "If you close it, open utter from your Applications folder to go on."
+        fi
+    else
+        aside "If you stop here, go on later with: $CMD setup"
+        "$APP/Contents/MacOS/utter" setup || code=$?
+    fi
 fi
 VERSION=$(/bin/bash scripts/bundle.sh --installed | awk -F '\t' 'NR == 1 { print $1 }')
 if [[ $code -eq 0 ]]; then
