@@ -3,7 +3,8 @@
 # after an update or after it stopped: what is already done is skipped.
 #
 # It only calls scripts/signing-setup.sh, scripts/bundle.sh and `utter setup`, after checking
-# the build tools. Nothing here runs as root, and no download is piped into a shell.
+# the build tools. Nothing here runs as root. get.sh, the one-line install, only
+# downloads this folder and starts this script.
 set -euo pipefail
 umask 022
 # With CDPATH set, `cd` could go to another folder.

@@ -35,6 +35,13 @@ through a small private API.
 ## Install
 
 ```sh
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/ankitkumar746/utter/main/get.sh)"
+```
+
+This downloads the newest release into `~/utter` and starts the installer there. To look at
+the code first, or to choose the folder yourself, do the same by hand:
+
+```sh
 git clone https://github.com/ankitkumar746/utter.git
 cd utter
 ./install.sh
