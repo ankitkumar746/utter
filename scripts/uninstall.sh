@@ -5,6 +5,9 @@
 #
 #   scripts/uninstall.sh          asks (no terminal: removes nothing)
 #   scripts/uninstall.sh --yes    asks nothing, and keeps the signing keychain
+#   scripts/uninstall.sh --yes --delete-keychain
+#                                 asks nothing, and deletes it too, if it has utter's own name
+#                                 (utter's window, which has a box to tick for it)
 #
 # The utter program carries this file, so it must not need any other file of the repo.
 set -euo pipefail
@@ -38,10 +41,12 @@ SESSION_PLIST="$HOME/.utter/state/$ID.plist"
 KC="${UTTER_SIGN_KEYCHAIN:-$HOME/Library/Keychains/utter-signing.keychain-db}"
 
 YES=0
-case "$#:${1:-}" in
+DELETE_KC=0
+case "$#:$*" in
     0:) ;;
     1:--yes) YES=1 ;;
-    *) echo "utter uninstall: the only option is --yes (ask nothing, keep the signing keychain)" >&2; exit 2 ;;
+    "2:--yes --delete-keychain") YES=1 DELETE_KC=1 ;;
+    *) echo "utter uninstall: the options are --yes (ask nothing, keep the signing keychain) and --yes --delete-keychain" >&2; exit 2 ;;
 esac
 if [[ $EUID -eq 0 ]]; then
     echo "utter uninstall: run this as yourself, not with sudo" >&2
@@ -226,10 +231,19 @@ fi
 
 # 8. The signing keychain (only needed to install utter again). One with another file name
 # (UTTER_SIGN_KEYCHAIN) may hold more than utter's key: only the user deletes that.
+delete_keychain() { # whether the user wants that
+    [[ "${KC##*/}" == utter-signing.keychain-db ]] || return 1
+    [[ $DELETE_KC == 0 ]] || return 0
+    [[ $YES == 0 ]] && ask "Also delete utter's signing keychain, $KC? Only installing utter needs it."
+}
 if [[ -e "$KC" ]]; then
-    if [[ $YES == 0 && "${KC##*/}" == utter-signing.keychain-db ]] && ask "Also delete utter's signing keychain, $KC? Only installing utter needs it."; then
-        "$SECURITY" delete-keychain "$KC"
-        echo "Deleted the signing keychain."
+    if delete_keychain; then
+        if "$SECURITY" delete-keychain "$KC"; then
+            echo "Deleted the signing keychain."
+        else
+            echo "Could not delete utter's signing keychain. To try again: security delete-keychain \"$KC\""
+            LEFT=1
+        fi
     else
         echo "Kept utter's signing keychain. To delete it: security delete-keychain \"$KC\""
     fi

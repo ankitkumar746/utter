@@ -88,6 +88,9 @@ pub enum DownloadError {
     /// The address is neither https nor a plain local test address.
     #[error("downloads use https only")]
     BadTestBase,
+    /// The person stopped it.
+    #[error("the download was stopped")]
+    Stopped,
     /// Reading or writing files failed.
     #[error("{0}")]
     Io(#[from] io::Error),
@@ -110,6 +113,20 @@ pub fn fetch_from(
     url: &str,
     mut progress: impl FnMut(Step),
 ) -> Result<Done, DownloadError> {
+    fetch_while(home, entry, url, |step| {
+        progress(step);
+        true
+    })
+}
+
+/// [`fetch_from`] for as long as `go_on` says so at each step; a stopped download leaves
+/// nothing behind.
+pub fn fetch_while(
+    home: &UtterHome,
+    entry: &Entry,
+    url: &str,
+    mut go_on: impl FnMut(Step) -> bool,
+) -> Result<Done, DownloadError> {
     if !url.starts_with("https://") && !is_local(url) {
         return Err(DownloadError::BadTestBase);
     }
@@ -126,7 +143,9 @@ pub fn fetch_from(
         return Ok(Done::AlreadyVerified);
     }
     if dest.symlink_metadata().is_ok_and(|m| m.is_file()) {
-        let r = verified::hash_file(&dest, |n| progress(Step::Checking(n)))?;
+        let r = verified::hash_file(&dest, |n| {
+            go_on(Step::Checking(n));
+        })?;
         if r.sha256 == entry.sha256 && r.size == entry.size {
             records.set(r);
             verified::save(&records_path, &records)?;
@@ -138,10 +157,12 @@ pub fn fetch_from(
     let part = models.join(format!(".{}.{}.part", entry.file, std::process::id()));
     let guard = RemoveOnDrop(part.clone());
     let _ = std::fs::remove_file(&part);
-    run_curl(url, &part, entry.size, |n| {
-        progress(Step::Receiving(n));
-    })?;
-    let mut r = verified::hash_file(&part, |n| progress(Step::Verifying(n)))?;
+    run_curl(url, &part, entry.size, |n| go_on(Step::Receiving(n)))?;
+    let mut going = true;
+    let mut r = verified::hash_file(&part, |n| going = go_on(Step::Verifying(n)))?;
+    if !going {
+        return Err(DownloadError::Stopped);
+    }
     if r.size != entry.size {
         return Err(DownloadError::WrongSize {
             got: r.size,
@@ -210,7 +231,7 @@ pub fn record(home: &UtterHome, entry: &Entry) -> Option<FileRecord> {
 }
 
 /// Whether `url` is a plain local test address: `http://127.0.0.1:<port>/...`.
-fn is_local(url: &str) -> bool {
+pub(crate) fn is_local(url: &str) -> bool {
     url.strip_prefix("http://127.0.0.1:")
         .and_then(|rest| rest.split_once('/'))
         .is_some_and(|(port, _)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
@@ -308,21 +329,26 @@ fn curl_args(url: &str, part: &Path, size: u64) -> Vec<std::ffi::OsString> {
     args
 }
 
-/// Runs curl into `part`, reporting its size as it grows and ending it if it passes
-/// `size` (a backstop to curl's own `--max-filesize`).
+/// macOS's curl, without the environment settings in [`CURL_ENV_REMOVED`].
+pub(crate) fn curl() -> Command {
+    let mut command = Command::new(CURL);
+    for name in CURL_ENV_REMOVED {
+        command.env_remove(name);
+    }
+    command.stdin(Stdio::null());
+    command
+}
+
+/// Runs curl into `part`, reporting its size as it grows, and ending it when `go_on` says
+/// no or it passes `size` (a backstop to curl's own `--max-filesize`).
 fn run_curl(
     url: &str,
     part: &Path,
     size: u64,
-    mut progress: impl FnMut(u64),
+    mut go_on: impl FnMut(u64) -> bool,
 ) -> Result<(), DownloadError> {
-    let mut command = Command::new(CURL);
-    command.args(curl_args(url, part, size));
-    for name in CURL_ENV_REMOVED {
-        command.env_remove(name);
-    }
-    let mut child = command
-        .stdin(Stdio::null())
+    let mut child = curl()
+        .args(curl_args(url, part, size))
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()?;
@@ -331,13 +357,17 @@ fn run_curl(
             break status;
         }
         let got = part.metadata().map_or(0, |m| m.len());
-        progress(got);
-        if got > size {
+        let going = go_on(got);
+        if got > size || !going {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(DownloadError::WrongSize {
-                got,
-                expected: size,
+            return Err(if going {
+                DownloadError::WrongSize {
+                    got,
+                    expected: size,
+                }
+            } else {
+                DownloadError::Stopped
             });
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -355,7 +385,9 @@ fn run_curl(
             message
         }));
     }
-    progress(part.metadata().map_or(0, |m| m.len()));
+    if !go_on(part.metadata().map_or(0, |m| m.len())) {
+        return Err(DownloadError::Stopped);
+    }
     Ok(())
 }
 

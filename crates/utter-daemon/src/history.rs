@@ -247,19 +247,27 @@ fn is_own_dictation(stamp: Option<&Stamp>) -> bool {
     stamp.is_some_and(|s| s.schema == SCHEMA && s.source == Some(Source::Dictation))
 }
 
-/// The text of the newest dictation that has any, read from disk each time (never
-/// cached: saves are asynchronous and `utter history clear` is another process).
+/// The text of the dictation `id`, if it is kept and has any.
+pub fn dictation_text(dir: &Path, id: &TranscriptionId) -> Option<String> {
+    let found = stamp(&dir.join(format!("{id}.json")));
+    is_own_dictation(found.as_ref())
+        .then_some(found?.raw)
+        .filter(|text| !text.is_empty())
+}
+
+/// The newest `max` dictations that have a text, newest first, read from disk each time
+/// (never cached: saves are asynchronous and `utter history clear` is another process).
+pub fn recent_dictations(dir: &Path, max: usize) -> io::Result<Vec<(TranscriptionId, String)>> {
+    let ids = list(dir)?.into_iter().rev();
+    Ok(ids
+        .filter_map(|id| dictation_text(dir, &id).map(|text| (id, text)))
+        .take(max)
+        .collect())
+}
+
+/// The text of the newest dictation that has any.
 pub fn last_dictation_text(dir: &Path) -> io::Result<Option<String>> {
-    for id in list(dir)?.iter().rev() {
-        let found = stamp(&dir.join(format!("{id}.json")));
-        if is_own_dictation(found.as_ref())
-            && let Some(s) = found
-            && !s.raw.is_empty()
-        {
-            return Ok(Some(s.raw));
-        }
-    }
-    Ok(None)
+    Ok(recent_dictations(dir, 1)?.pop().map(|(_, text)| text))
 }
 
 /// Deletes every entry that is not one of utter's own dictations of this layout
@@ -870,6 +878,30 @@ mod tests {
             last_dictation_text(&s.dir).expect("read").as_deref(),
             Some("newest with text")
         );
+    }
+
+    #[test]
+    fn recent_dictations_are_the_newest_first() {
+        let s = setup();
+        private_dir(&s);
+        for n in 1..=4 {
+            put_json(&s.dir, &entry(n).id, &dictation_json(&format!("text {n}")));
+        }
+        put_json(&s.dir, &entry(5).id, r#"{"schema":1,"raw":"an app's"}"#);
+        let recent = recent_dictations(&s.dir, 2).expect("read");
+        assert_eq!(
+            recent,
+            [
+                (entry(4).id, "text 4".to_owned()),
+                (entry(3).id, "text 3".to_owned())
+            ]
+        );
+        assert_eq!(
+            dictation_text(&s.dir, &entry(1).id).as_deref(),
+            Some("text 1")
+        );
+        assert_eq!(dictation_text(&s.dir, &entry(5).id), None);
+        assert_eq!(dictation_text(&s.dir, &entry(9).id), None);
     }
 
     #[test]

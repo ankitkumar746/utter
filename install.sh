@@ -93,7 +93,7 @@ if [[ -n "$FOUND" ]]; then
             case "$(/bin/bash scripts/bundle.sh --code "$WHERE")" in
                 newer)
                     echo "This folder has the same version number, but newer code."
-                    first="Update to the newer code" ;;
+                    first="Update to the newer version" ;;
                 older)
                     echo "This folder has the same version number, but older code.$PULL"
                     first="Go back to this folder's older code (it may not understand newer settings)" ;;
@@ -233,11 +233,15 @@ CMD=$(/bin/bash scripts/bundle.sh --command)
 if [[ -n "$note" ]]; then echo; echo "$note" | indent; fi
 step 5 "Setting up"
 code=0
-if [[ -d "$HOME/.utter" && -e "$HOME/Library/LaunchAgents/local.utter.plist" ]] &&
-    ! ask "${IN}utter is already set up. Go through the setup again?"; then
-    good "utter is up to date"
-else
+if [[ ! -d "$HOME/.utter" || ! -e "$HOME/Library/LaunchAgents/local.utter.plist" ]] ||
+    ask "${IN}utter is already set up. Go through the setup again?"; then
     aside "If you stop here, go on later with: $CMD setup"
     "$APP/Contents/MacOS/utter" setup || code=$?
+fi
+VERSION=$(/bin/bash scripts/bundle.sh --installed | awk -F '\t' 'NR == 1 { print $1 }')
+if [[ $code -eq 0 ]]; then
+    printf '\n%s✓%s %sutter %s is now installed%s\n' "$GREEN" "$OFF" "$BOLD" "$VERSION" "$OFF"
+else
+    printf '\nutter %s is now installed, but its setup is not finished. Go on with: %s setup\n' "$VERSION" "$CMD"
 fi
 exit $code
