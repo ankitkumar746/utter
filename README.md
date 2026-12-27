@@ -150,7 +150,8 @@ app; [openapi.json](docs/openapi.json) describes it for tools.
 
 ## Update and uninstall
 
-To update, run this in the `utter` folder you cloned. It restarts utter if it is running:
+To update, run the install command again. If you cloned utter yourself, run this in that
+folder instead. Either way, utter restarts if it is running:
 
 ```sh
 git pull && ./install.sh

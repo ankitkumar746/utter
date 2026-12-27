@@ -40,28 +40,28 @@ main() {
         die "GitHub did not say which release of utter is the newest. Try again later."
 
     if [[ ! -e "$dir" ]]; then
-        echo "Downloading utter ${tag#v} into $dir"
-        "$git" -c advice.detachedHead=false clone -q --depth 1 --branch "$tag" "$repo" "$dir" ||
-            die "The download failed. Try again."
-    else
-        local origin=
-        if [[ -e "$dir/.git" ]]; then
-            origin=$("$git" -C "$dir" remote get-url origin 2>/dev/null) || true
-        fi
-        if [[ "${origin%.git}" != "$repo" ]]; then
-            die "$dir is already there, and it is not a download of utter. Nothing was changed.
-Move it away, or choose another folder by putting UTTER_SRC=<folder> before the command."
-        elif "$git" -C "$dir" symbolic-ref -q HEAD >/dev/null; then
-            die "You cloned utter into $dir yourself. To update it:
-  cd \"$dir\" && git pull && ./install.sh"
-        elif [[ -n "$("$git" -C "$dir" status --porcelain)" ]]; then
-            die "Files in $dir were changed. Nothing was updated, so that your changes stay."
-        fi
-        echo "Getting utter ${tag#v} into $dir"
-        { "$git" -C "$dir" fetch -q --depth 1 origin "refs/tags/$tag:refs/tags/$tag" &&
-            "$git" -C "$dir" checkout -q --detach "$tag"; } ||
-            die "The download failed. Try again."
+        "$git" init -q "$dir" && "$git" -C "$dir" remote add origin "$repo" ||
+            die "Could not make the folder $dir."
     fi
+    local origin=
+    if [[ -e "$dir/.git" ]]; then
+        origin=$("$git" -C "$dir" remote get-url origin 2>/dev/null) || true
+    fi
+    # Downloads made here are on no branch. An empty one is a download that failed.
+    if [[ "${origin%.git}" != "$repo" ]]; then
+        die "$dir is already there, and it is not a download of utter. Nothing was changed.
+Move it away, or choose another folder by putting UTTER_SRC=<folder> before the command."
+    elif "$git" -C "$dir" symbolic-ref -q HEAD >/dev/null &&
+        "$git" -C "$dir" rev-parse -q --verify HEAD >/dev/null; then
+        die "You cloned utter into $dir yourself. To update it:
+  cd \"$dir\" && git pull && ./install.sh"
+    elif [[ -n "$("$git" -C "$dir" status --porcelain)" ]]; then
+        die "Files in $dir were changed. Nothing was updated, so that your changes stay."
+    fi
+    echo "Downloading utter ${tag#v} into $dir"
+    { "$git" -C "$dir" fetch -q --depth 1 origin "refs/tags/$tag:refs/tags/$tag" &&
+        "$git" -C "$dir" checkout -q --detach "$tag"; } ||
+        die "The download failed. Try again."
     cd "$dir"
     exec ./install.sh
 }

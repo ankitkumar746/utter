@@ -60,7 +60,7 @@ impl Net {
         );
         self.git("repo", &["add", "-A"]);
         self.git("repo", &["commit", "-qm", tag]);
-        self.git("repo", &["tag", tag]);
+        self.git("repo", &["tag", "-m", tag, tag]);
         std::fs::write(self.at("newest"), tag).expect("newest");
     }
 
@@ -115,6 +115,17 @@ fn a_second_run_updates_to_the_newest_release() {
     assert!(text.contains("installer v1.1.0"), "{text}");
     let (ok, text) = net.run();
     assert!(ok && text.contains("installer v1.1.0"), "{text}");
+}
+
+#[test]
+fn a_failed_download_can_be_tried_again() {
+    let net = Net::new();
+    std::fs::rename(net.at("repo/.git"), net.at("repo/away")).expect("break");
+    let (ok, text) = net.run();
+    assert!(!ok && text.contains("The download failed"), "{text}");
+    std::fs::rename(net.at("repo/away"), net.at("repo/.git")).expect("mend");
+    let (ok, text) = net.run();
+    assert!(ok && text.contains("installer v1.0.0"), "{text}");
 }
 
 #[test]
