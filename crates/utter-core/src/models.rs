@@ -50,7 +50,7 @@ pub struct Entry {
     pub graphics_mb: u32,
     /// Engine versions it was tested with (`utter_engine::ENGINE_VERSION`).
     pub engines: &'static [&'static str],
-    /// Words wrong per thousand on the public golden clips (`just golden`; 14 is 1.4%),
+    /// Words wrong per thousand on the public golden clips (`just golden`; 13 is 1.3%),
     /// with the first engine in `engines`; `None` until measured. Measured 2026-12-07.
     pub words_wrong_per_mille: Option<u16>,
 }
@@ -94,7 +94,7 @@ pub const LIST: &[Entry] = &[
         memory_mb: 1000,
         graphics_mb: 740,
         engines: ENGINES,
-        words_wrong_per_mille: Some(14),
+        words_wrong_per_mille: Some(13),
     },
     Entry {
         id: "parakeet-unified-en-0.6b-Q4_K_M",

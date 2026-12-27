@@ -495,8 +495,8 @@ utter models remove <model>       # delete a model you no longer use (not the ac
 
 | Model | Download | Memory while loaded | Notes |
 |---|---|---|---|
-| `parakeet-unified-en-0.6b-Q8_0` (default) | 731 MB | about 1 GB | English; 1.4% of words wrong on the test clips |
-| `parakeet-unified-en-0.6b-Q4_K_M` | 477 MB | about 720 MB | English; smaller build; 1.3% of words wrong on the test clips (one word fewer: about the same) |
+| `parakeet-unified-en-0.6b-Q8_0` (default) | 731 MB | about 1 GB | English; 1.3% of words wrong on the test clips |
+| `parakeet-unified-en-0.6b-Q4_K_M` | 477 MB | about 720 MB | English; smaller build; 1.3% of words wrong on the test clips, the same |
 
 You can keep several models downloaded; one is active at a time. Switching waits for a
 transcription in progress, then unloads the old model; the next request loads the new
