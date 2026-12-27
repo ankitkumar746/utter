@@ -198,6 +198,9 @@ fn two_voices_taking_turns_lose_no_stretch_of_text() {
             );
         }
         assert!(listed * 10 < whole.len(), "trim {trim}: {:?}", t.gaps);
+        // This model stays silent once when nothing is trimmed (65 to 68 s). A newer model that
+        // does not needs another recording here.
+        assert!(trim || listed > 0, "the lost words are listed");
     }
 }
 

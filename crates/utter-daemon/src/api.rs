@@ -948,8 +948,8 @@ fn clean_lang(lang: &str) -> String {
     }
 }
 
-/// The worker's gaps that the contract allows: inside the recording, in order and apart. No
-/// more than an honest worker finds in the longest recording.
+/// The worker's gaps that the contract allows: inside the recording, in order and not
+/// overlapping. No more than an honest worker finds in the longest recording.
 fn clean_gaps(gaps: Vec<Gap>, audio_ms: u64) -> Vec<Gap> {
     const MOST: usize = 300;
     let mut end = 0;
@@ -1006,7 +1006,7 @@ fn method_not_allowed(app: &App, allow: &'static str) -> Resp {
 }
 
 #[cfg(test)]
-mod claim_tests {
+mod tests {
     use super::*;
 
     #[test]
@@ -1016,5 +1016,16 @@ mod claim_tests {
         assert!(Claim::take(&flag).is_none(), "one at a time");
         drop(first);
         assert!(Claim::take(&flag).is_some(), "freed when dropped");
+    }
+
+    #[test]
+    fn a_worker_cannot_send_more_gaps_than_a_recording_can_have() {
+        let many = (0..10_000).map(|i| Gap {
+            start_ms: 2 * i,
+            end_ms: 2 * i + 1,
+        });
+        let kept = clean_gaps(many.collect(), 300_000);
+        assert_eq!(kept.len(), 300);
+        assert_eq!(kept[299].end_ms, 599);
     }
 }

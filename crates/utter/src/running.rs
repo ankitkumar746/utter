@@ -316,13 +316,13 @@ pub struct TranscribeOpts {
 
 /// Tells the user where text may be missing in the reply; `None` when nothing seems to be.
 fn missing_text(reply: &serde_json::Value) -> Option<String> {
-    let clock = |ms: u64| format!("{}:{:02}", ms / 60_000, ms / 1_000 % 60);
+    let clock = |secs: u64| format!("{}:{:02}", secs / 60, secs % 60);
     let places: Vec<String> = reply["gaps"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|gap| Some((gap["start_ms"].as_u64()?, gap["end_ms"].as_u64()?)))
-        .map(|(start, end)| format!("{}–{}", clock(start), clock(end)))
+        .map(|(start, end)| format!("{}–{}", clock(start / 1_000), clock(end.div_ceil(1_000))))
         .collect();
     // Where the engine stopped early there may be some text.
     let stopped = reply["incomplete"] == true;
@@ -815,7 +815,7 @@ mod tests {
             (json!(null), ""),
             (
                 json!([gap(41_200, 46_300)]),
-                "No text for 0:41–0:46, although there is speech.\n",
+                "No text for 0:41–0:47, although there is speech.\n",
             ),
             (
                 json!([
@@ -823,7 +823,7 @@ mod tests {
                     gap(128_000, 131_500),
                     gap(250_750, 254_000)
                 ]),
-                "No text for 0:41–0:46, 2:08–2:11 and 4:10–4:14, although there is speech.\n",
+                "No text for 0:41–0:47, 2:08–2:12 and 4:10–4:14, although there is speech.\n",
             ),
         ] {
             let body = json!({"text": "hello there", "incomplete": false, "gaps": gaps});
@@ -845,6 +845,10 @@ mod tests {
             (
                 json!([{"start_ms": 0, "end_ms": 30_000}]),
                 "Text may be missing at 0:00–0:30.\n",
+            ),
+            (
+                json!([{"start_ms": 12_100, "end_ms": 12_750}]),
+                "Text may be missing at 0:12–0:13.\n",
             ),
             (json!([]), "Text may be missing.\n"),
         ] {

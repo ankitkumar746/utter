@@ -225,10 +225,11 @@ A success is 200:
 - `gaps`: where text may be missing, in ms from the start of the recording and in order;
   `[]` when nothing seems to be missing. A stretch is listed when there is speech in it but
   the engine wrote nothing (needs the silence detector), or when the engine stopped early
-  somewhere in it (`incomplete` is then `true`, and there may be some text). Silent stretches
-  under 1 second are not listed, and those less than 1 second apart are one. It is a hint, not
-  a promise: other sounds can pass for speech, and words lost inside a passage that otherwise
-  has text are not noticed, even several seconds of them.
+  somewhere in it (`incomplete` is then `true`, and there may be some text). A stretch under
+  1 second is not listed, unless the engine stopped early in it. Stretches less than 1 second
+  apart are listed as one. It is a hint, not a promise: other sounds can pass for speech, and
+  words lost inside a passage that otherwise has text are not noticed, even several seconds
+  of them.
 
 Silence and noise give empty or near-empty text, not an error.
 

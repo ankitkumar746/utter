@@ -575,6 +575,22 @@ mod tests {
         assert_eq!(gaps(&[stopped], &all), [ms(0, 500)]);
     }
 
+    #[test]
+    fn a_gap_is_told_in_the_recordings_time_when_silence_was_cut_out() {
+        // 40 s of silence, then 5 s of speech without text.
+        let samples = vec![1.0_f32; 45 * S];
+        let (audio, _, places) = trim(&samples, &[(40 * S, 45 * S)], S);
+        let Ok((heard, missing)) = hear_all(
+            &audio,
+            |_| Ok::<_, ()>(says("")),
+            |piece| Some(vec![(S, piece.len().min(4 * S))]),
+        ) else {
+            panic!("heard");
+        };
+        assert_eq!(heard.text, "");
+        assert_eq!(gaps(&missing, &places), [ms(41_000, 44_000)]);
+    }
+
     /// 70 s that get louder all the way: cut at the earliest moment, and each piece's first
     /// sample tells where it starts.
     fn rising() -> (Vec<f32>, [usize; 2]) {
@@ -665,6 +681,29 @@ mod tests {
         };
         assert!(m.stopped);
         assert_eq!((m.from, m.to), (a, rising().1[1]));
+    }
+
+    #[test]
+    fn the_second_try_keeps_its_language_and_its_early_stop() {
+        let (heard, found, a) = hear_middle(|from, len| {
+            Ok(if len > 5 * S {
+                says("")
+            } else {
+                Heard {
+                    language: Some("xx".into()),
+                    incomplete: from == 0,
+                    ..says("x")
+                }
+            })
+        });
+        assert_eq!(heard.language.as_deref(), Some("xx"));
+        assert!(heard.incomplete);
+        let [m] = found[..] else {
+            panic!("{found:?}");
+        };
+        assert!(m.stopped);
+        assert_eq!(m.from, a);
+        assert!(m.to <= a + 5 * S, "only the short piece it stopped in");
     }
 
     #[test]
