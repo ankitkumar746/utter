@@ -982,7 +982,7 @@ fn paste_lines(chosen_apps: bool) -> Vec<Line> {
                  **Choose App…** and pick it in Applications.",
                 "Click **Choose Apps**. You do not need Override System Protections.",
                 "Add the apps you dictate into, such as Notes, Mail or your browser, and set each \
-                 one to **Always**. With **Ask First**, utter cannot paste reliably.",
+                 one to **Always**. With **Ask First**, utter can only copy your words.",
             ]),
             Line::Text(
                 "**What it allows:** in the apps you add, utter may press keys and click. utter \

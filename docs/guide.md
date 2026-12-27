@@ -285,8 +285,8 @@ for this, so `utter setup` opens the page:
 2. Click +, and pick utter under Recently Requested. If it is not there, click Choose
    App… and pick utter in Applications.
 3. Click **Choose Apps**. You do not need Override System Protections.
-4. Add the apps you dictate into, and set each one to **Always**. With Ask First, the
-   first paste can be lost, and pasting can stop working again later.
+4. Add the apps you dictate into, and set each one to **Always**. With Ask First,
+   utter cannot paste there: it only copies your words.
 
 Still not pasting? Quit System Settings, remove utter from the list, and add it again.
 

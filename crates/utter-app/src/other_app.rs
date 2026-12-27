@@ -2,7 +2,7 @@
 //! later, "Choose Apps"): when utter offers to add it, and what the offer says. The user's
 //! rules (2026-12-24): a small window the first time in each app; after "Not Now", once
 //! more on the third dictation there after that; then never again. When utter could paste in
-//! an app and no longer can ("Ask First" ends, or the user changed it), it asks again, twice
+//! an app and no longer can (the user set it to "Ask First", or took it off the list), it asks again, twice
 //! at most (2026-12-25). A ticked box ends it all at once.
 
 use std::collections::BTreeMap;
