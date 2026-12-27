@@ -87,12 +87,9 @@ impl Pasteboard for General {
 
     fn write_text(&mut self, text: &str, transient: bool) -> i64 {
         let pb = NSPasteboard::generalPasteboard();
-        if transient {
-            // Clear, and keep it off other devices (Universal Clipboard).
-            pb.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
-        } else {
-            pb.clearContents();
-        }
+        // Clear, and keep it off other devices (Universal Clipboard): what the user said stays
+        // on this Mac, also when it is only copied (user, 2026-12-25).
+        pb.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
         let item = NSPasteboardItem::new();
         item.setString_forType(&NSString::from_str(text), &NSString::from_str(TYPE_STRING));
         if transient {

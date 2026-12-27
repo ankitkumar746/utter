@@ -3,7 +3,7 @@
 use std::io::{BufRead, Write};
 
 use utter_core::config::{load_config, set_model};
-use utter_core::download::{self, Done, Step};
+use utter_core::download::{self, Done, DownloadError, Step};
 use utter_core::licences;
 use utter_core::models::{Entry, Kind};
 use utter_core::paths::UtterHome;
@@ -238,6 +238,20 @@ pub fn accept(home: &UtterHome, files: &[&Entry]) -> Result<(), CmdError> {
     Ok(())
 }
 
+/// Downloads one file (see [`Ctx::base`]) for as long as `go_on` says so.
+pub fn fetch(
+    home: &UtterHome,
+    base: Option<&str>,
+    e: &Entry,
+    go_on: impl FnMut(Step) -> bool,
+) -> Result<Done, DownloadError> {
+    let url = match base {
+        Some(base) => e.url().replacen("https://huggingface.co", base, 1),
+        None => e.url(),
+    };
+    download::fetch_while(home, e, &url, go_on)
+}
+
 /// `utter models download <id> [--yes]`: the model and the silence detector. The model
 /// must be named; without one, the error shows the default's full command.
 pub fn download(ctx: &mut Ctx<'_>, id: Option<&str>, yes: bool) -> Result<(), CmdError> {
@@ -306,17 +320,13 @@ fn accept_licences(ctx: &mut Ctx<'_>, files: &[&Entry], yes: bool) -> Result<(),
 /// Downloads one file. At a terminal it shows how far it is, as `label`, on one line that it
 /// does not end.
 pub fn fetch_one(ctx: &mut Ctx<'_>, e: &Entry, label: &str) -> Result<Done, CmdError> {
-    let url = match &ctx.base {
-        Some(base) => e.url().replacen("https://huggingface.co", base, 1),
-        None => e.url(),
-    };
     let total = mb(e.size);
     let interactive = ctx.interactive;
     let err = &mut *ctx.err;
     let mut last = u64::MAX;
-    let result = download::fetch_from(ctx.home, e, &url, |step| {
+    let result = fetch(ctx.home, ctx.base.as_deref(), e, |step| {
         if !interactive {
-            return;
+            return true;
         }
         let (what, n) = match step {
             Step::Checking(n) => ("checking", n),
@@ -329,6 +339,7 @@ pub fn fetch_one(ctx: &mut Ctx<'_>, e: &Entry, label: &str) -> Result<Done, CmdE
             let _ = write!(err, "\r{label}: {what} {now} of {total} MB   ");
             let _ = err.flush();
         }
+        true
     });
     Ok(result?)
 }

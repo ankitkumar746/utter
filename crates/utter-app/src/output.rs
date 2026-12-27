@@ -76,8 +76,8 @@ pub trait Pasteboard {
     fn change_count(&self) -> i64;
     /// Everything on it, up to `cap` bytes.
     fn snapshot(&self, cap: usize) -> Snapshot;
-    /// Replaces it with `text`; `transient` marks it for clipboard managers to skip and
-    /// keeps it off other devices. Returns the change count after the write.
+    /// Replaces it with `text`, kept on this Mac only; `transient` marks it for clipboard
+    /// managers to skip. Returns the change count after the write.
     fn write_text(&mut self, text: &str, transient: bool) -> i64;
     /// Puts saved items back, kept on this Mac only.
     fn restore(&mut self, items: &[Item]);

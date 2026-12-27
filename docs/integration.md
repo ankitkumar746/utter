@@ -377,7 +377,8 @@ waiting in line get 503 at once, and a running job has about 15 seconds to finis
 ## What utter protects, and what it does not
 
 - Only your macOS user can connect, and each app needs its own token. Recordings and
-  text never leave the Mac; utter's only network use is a model download the user starts.
+  text never leave the Mac; utter goes online only when the user asks: to download a model, or to look for a new
+  version.
 - utter does not protect against software already running as the same user (it can read
   token files and the recording history), or against the administrator (root).
 - utter's speech worker runs as the same user; if a crafted recording ever took it over,
