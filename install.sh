@@ -46,6 +46,14 @@ ask() {
     [[ "$a" == [yY] || "$a" == [yY][eE][sS] ]]
 }
 
+# In a folder made by get.sh, `git pull` does not work, and get.sh has the newest release.
+PULL=" To get the newest, run: git pull"
+AGAIN="run ./install.sh again"
+if grep -qs 'download = true' .git/config; then
+    PULL=""
+    AGAIN="run the install command again"
+fi
+
 [[ $# -eq 0 ]] || stop "install.sh takes no options. Run it as: ./install.sh"
 [[ $EUID -ne 0 ]] || stop "Run this as yourself, not with sudo."
 [[ -t 0 || -n "$T" ]] || stop "Run this in a terminal: it asks a few questions."
@@ -87,7 +95,7 @@ if [[ -n "$FOUND" ]]; then
                     echo "This folder has the same version number, but newer code."
                     first="Update to the newer code" ;;
                 older)
-                    echo "This folder has the same version number, but older code. To get the newest, run: git pull"
+                    echo "This folder has the same version number, but older code.$PULL"
                     first="Go back to this folder's older code (it may not understand newer settings)" ;;
                 other)
                     echo "This folder has the same version number, but different code."
@@ -100,7 +108,7 @@ if [[ -n "$FOUND" ]]; then
             first="Update to $HERE" ;;
         newer)
             echo "utter $HAVE is installed: $WHERE"
-            echo "It is newer than the $HERE in this folder. To get the newest version here, run: git pull"
+            echo "It is newer than the $HERE in this folder.$PULL"
             first="Reinstall: go back to the older $HERE (it may not understand newer settings)" ;;
         unknown)
             echo "utter $HAVE is installed: $WHERE"
@@ -160,7 +168,7 @@ fi
 
 # From here on, say how to go on when something stops it.
 trap 'code=$?; if [[ $code -ne 0 ]]; then
-    printf "\nThe install did not finish. When the problem above is solved, run ./install.sh again;\nwhat is already done is skipped.\n" >&2
+    printf "\nThe install did not finish. When the problem above is solved, %s;\nwhat is already done is skipped.\n" "$AGAIN" >&2
 fi' EXIT
 
 # ---- 1. Tools ----

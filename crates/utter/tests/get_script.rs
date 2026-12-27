@@ -164,9 +164,57 @@ fn changed_files_and_own_clones_are_left_alone() {
     let (ok, text) = net.run();
     assert!(!ok && text.contains("were changed"), "{text}");
     net.git("home/utter", &["checkout", "-q", "."]);
+    net.git("home/utter", &["commit", "-qm", "mine", "--allow-empty"]);
+    let (ok, text) = net.run();
+    assert!(!ok && text.contains("were changed"), "{text}");
     net.git("home/utter", &["switch", "-q", "-c", "mine"]);
     let (ok, text) = net.run();
     assert!(!ok && text.contains("git pull && ./install.sh"), "{text}");
+}
+
+#[test]
+fn an_own_clone_at_a_release_is_left_alone() {
+    let net = Net::new();
+    assert!(net.run().0);
+    let github = "git@github.com:ankitkumar746/utter.git";
+    net.git("home/utter", &["config", "--unset", "utter.download"]);
+    net.git("home/utter", &["remote", "set-url", "origin", github]);
+    net.release("v1.1.0");
+    let (ok, text) = net.run();
+    assert!(!ok && text.contains("You cloned utter"), "{text}");
+    let installer = std::fs::read_to_string(net.at("home/utter/install.sh")).expect("installer");
+    assert!(installer.contains("v1.0.0"), "{installer}");
+}
+
+/// Many people have GitHub's addresses turned into SSH ones in their git settings.
+#[test]
+fn rewritten_addresses_do_not_matter() {
+    let net = Net::new();
+    let repo = net.at("repo");
+    let away = net.at("");
+    std::fs::rename(&repo, net.at("moved")).expect("move");
+    std::fs::create_dir(&repo).expect("only its curl address is left");
+    let rewrite = format!(
+        "[url \"{}moved\"]\n\tinsteadOf = {}\n",
+        away.display(),
+        repo.display()
+    );
+    std::fs::write(net.at("home/.gitconfig"), rewrite).expect("git settings");
+    for _ in 0..2 {
+        let (ok, text) = net.run();
+        assert!(ok && text.contains("installer v1.0.0"), "{text}");
+    }
+}
+
+#[test]
+fn a_first_download_cut_off_while_writing_files_goes_on() {
+    let net = Net::new();
+    assert!(net.run().0);
+    // As git leaves it: files are there, but no version is checked out yet.
+    std::fs::write(net.at("home/utter/.git/HEAD"), "ref: refs/heads/main\n").expect("head");
+    std::fs::write(net.at("home/utter/install.sh"), "half").expect("half a file");
+    let (ok, text) = net.run();
+    assert!(ok && text.contains("installer v1.0.0"), "{text}");
 }
 
 #[test]

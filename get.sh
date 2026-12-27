@@ -7,7 +7,7 @@
 # installed, and every question about it, is in install.sh.
 set -euo pipefail
 umask 022
-unset CDPATH
+unset CDPATH GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 
 die() {
     printf '\n%s\n' "$*" >&2
@@ -26,6 +26,7 @@ main() {
     fi
     local dir="${UTTER_SRC:-$HOME/utter}"
 
+    [[ $EUID -ne 0 ]] || die "Run this as yourself, not with sudo."
     # Without the command line tools, macOS's git only opens a window that offers them.
     "$xcode_select" -p >/dev/null 2>&1 ||
         die "utter needs Apple's command line tools. Run this, wait until it is done, then try again:
@@ -39,28 +40,39 @@ main() {
     [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
         die "GitHub did not say which release of utter is the newest. Try again later."
 
+    # The mark tells a folder made here from a clone somebody made on their own.
     if [[ ! -e "$dir" ]]; then
-        "$git" init -q "$dir" && "$git" -C "$dir" remote add origin "$repo" ||
+        "$git" init -q "$dir" && "$git" -C "$dir" remote add origin "$repo" &&
+            "$git" -C "$dir" config utter.download true ||
             die "Could not make the folder $dir."
     fi
-    local origin=
+    local mark= origin= head=
     if [[ -e "$dir/.git" ]]; then
-        origin=$("$git" -C "$dir" remote get-url origin 2>/dev/null) || true
+        mark=$("$git" -C "$dir" config --local --get utter.download) || true
+        # As written there: `remote get-url` would apply the user's own rewriting of addresses.
+        origin=$("$git" -C "$dir" config --local --get remote.origin.url) || true
+        head=$("$git" -C "$dir" rev-parse -q --verify HEAD) || true
     fi
-    # Downloads made here are on no branch. An empty one is a download that failed.
-    if [[ "${origin%.git}" != "$repo" ]]; then
+    if [[ "$mark" != true && "$origin" != *[/:]ankitkumar746/utter && "$origin" != *[/:]ankitkumar746/utter.git ]]; then
         die "$dir is already there, and it is not a download of utter. Nothing was changed.
 Move it away, or choose another folder by putting UTTER_SRC=<folder> before the command."
-    elif "$git" -C "$dir" symbolic-ref -q HEAD >/dev/null &&
-        "$git" -C "$dir" rev-parse -q --verify HEAD >/dev/null; then
-        die "You cloned utter into $dir yourself. To update it:
+    elif [[ "$mark" != true ]] ||
+        { [[ -n "$head" ]] && "$git" -C "$dir" symbolic-ref -q HEAD >/dev/null; }; then
+        die "You cloned utter into $dir yourself, so nothing was changed there. To update it:
   cd \"$dir\" && git pull && ./install.sh"
-    elif [[ -n "$("$git" -C "$dir" status --porcelain)" ]]; then
-        die "Files in $dir were changed. Nothing was updated, so that your changes stay."
+    elif [[ -n "$head" ]] && {
+        [[ -n "$("$git" -C "$dir" status --porcelain)" ]] ||
+            ! "$git" -C "$dir" describe --tags --exact-match HEAD >/dev/null 2>&1
+    }; then
+        die "Files in $dir were changed. Nothing was updated, so that your changes stay.
+If you changed nothing, an update was cut off: move the folder away, then try again."
     fi
     echo "Downloading utter ${tag#v} into $dir"
+    # Without a HEAD, any files there are left from a first download that was cut off.
+    local force=
+    [[ -n "$head" ]] || force=-f
     { "$git" -C "$dir" fetch -q --depth 1 origin "refs/tags/$tag:refs/tags/$tag" &&
-        "$git" -C "$dir" checkout -q --detach "$tag"; } ||
+        "$git" -C "$dir" checkout -q $force --detach "$tag"; } ||
         die "The download failed. Try again."
     cd "$dir"
     exec ./install.sh
