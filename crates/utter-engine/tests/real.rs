@@ -133,6 +133,59 @@ fn real_engine_transcribes_on_metal() {
     assert!(!t.incomplete);
 }
 
+/// The samples of one of the public golden clips.
+fn clip(name: &str) -> Vec<i16> {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/golden/public");
+    let wav = std::fs::read(dir.join(name)).expect("golden clip");
+    let range = utter_core::wav::parse_wav_range(&wav).expect("wav").pcm;
+    wav[range]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| i16::from_le_bytes(*b))
+        .collect()
+}
+
+/// Where voices change, the model sometimes writes nothing for a whole piece (6 of the
+/// first 10 pieces of this recording). Such a piece must be heard again in shorter ones.
+#[test]
+#[ignore = "needs the installed model and the silence detector; run with `just test-model`"]
+fn two_voices_taking_turns_lose_no_stretch_of_text() {
+    const S: usize = 16_000;
+    let voices = [clip("4992-23283-long.wav"), clip("1995-1836-0004.wav")];
+    let mut at = [0, 0];
+    let mut turns = Vec::new();
+    for (i, secs) in [7, 4, 11, 3, 8, 6].into_iter().cycle().take(18).enumerate() {
+        let voice = &voices[i % 2];
+        let from = &mut at[i % 2];
+        if *from + secs * S > voice.len() {
+            *from = 0;
+        }
+        turns.push(&voice[*from..*from + secs * S]);
+        *from += secs * S;
+    }
+    let mut engine = TranscribeCpp::new();
+    load(&mut engine, &spec(vad_path()));
+    assert!(engine.has_silence_detector());
+    let mut whole = Vec::new();
+    let mut expected = 0;
+    for turn in turns {
+        let alone = engine.transcribe(turn, &opts(false)).expect("one turn");
+        expected += alone.raw.split_whitespace().count();
+        whole.extend_from_slice(turn);
+        whole.resize(whole.len() + S * 35 / 100, 0);
+    }
+    for trim in [true, false] {
+        let t = engine.transcribe(&whole, &opts(trim)).expect("whole");
+        let words = t.raw.split_whitespace().count();
+        assert!(
+            words * 100 >= expected * 85,
+            "trim {trim}: {words} of {expected} words"
+        );
+        assert!(!t.incomplete, "trim {trim}: every stretch has text");
+    }
+}
+
 #[test]
 #[ignore = "needs the installed model; run with `just test-model`"]
 fn silence_gives_empty_text() {

@@ -705,6 +705,8 @@ pub enum Job {
     Refresh,
     /// Whether the user can see the window (not while it is covered or in the Dock).
     Watch(bool),
+    /// utter.app was opened while the window is open: utter runs from then on.
+    Opened,
 }
 
 /// A value without the quotes TOML puts around words.
@@ -934,8 +936,18 @@ pub fn serve(
             Err(RecvTimeoutError::Disconnected) => return,
         };
         // Not something the user did to a control: it answers nothing.
-        while let Some(Job::Watch(now)) = next {
-            watched = now;
+        loop {
+            match next {
+                Some(Job::Watch(now)) => watched = now,
+                Some(Job::Opened) => {
+                    watched = true;
+                    if is_stopped(&daemon.state()) {
+                        next = Some(Job::Act(Action::Start));
+                        break;
+                    }
+                }
+                _ => break,
+            }
             next = jobs.try_recv().ok();
         }
         let (mut problem, mut answers) = (facts.problem.clone(), facts.answers);
@@ -971,6 +983,10 @@ pub fn serve(
                     watched = now;
                     Ok(())
                 }
+                Job::Opened if is_stopped(&daemon.state()) => {
+                    daemon.act(Action::Start).map_err(|text| (None, text))
+                }
+                Job::Opened => Ok(()),
             };
             if let Err((key, text)) = done {
                 // The first one: a later change that worked must not hide it.
@@ -989,6 +1005,11 @@ pub fn serve(
             show(facts.clone());
         }
     }
+}
+
+/// Whether opening utter.app should start utter. Setup starts it itself, at its end.
+fn is_stopped(state: &State) -> bool {
+    state.run == Run::Stopped && state.setup.is_none() && state.removal.is_none()
 }
 
 /// The app in the name of a wait setting.

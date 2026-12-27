@@ -561,16 +561,25 @@ fn main() -> ExitCode {
                 // Finder or System Settings opened utter.app (while utter runs, macOS tells
                 // that one instead, see utter_app::macos::reopen). Nobody sees this process's
                 // output, so a failure is a notification.
-                let result = home().and_then(|home| {
+                let no_window = |cmd::CmdError(e)| {
+                    cmd::CmdError(format!("utter could not open its window: {e}"))
+                };
+                let result = home().map_err(no_window).and_then(|home| {
                     let options = window_options(&home, started);
                     let mut daemon =
                         window_cmd::RealDaemon::new(home.clone(), window_cmd::Mac, false);
                     daemon.start_if_stopped();
-                    utter_app::macos::window::run(daemon, options).map_err(cmd::CmdError)
+                    if utter_app::macos::window::show_open() {
+                        // That window did not start utter, so it cannot say what went wrong.
+                        return daemon.last_failure().map_or(Ok(()), |text| {
+                            Err(cmd::CmdError(format!("utter could not start: {text}")))
+                        });
+                    }
+                    utter_app::macos::window::run(daemon, options)
+                        .map_err(|e| no_window(cmd::CmdError(e)))
                 });
-                if let Err(cmd::CmdError(message)) = &result {
-                    let text = format!("utter could not open its window: {message}");
-                    utter_daemon::notify::Notifier::Osascript.show(&text, None);
+                if let Err(cmd::CmdError(text)) = &result {
+                    utter_daemon::notify::Notifier::Osascript.show(text, None);
                 }
                 finish(result)
             } else {
@@ -676,6 +685,10 @@ fn open_window(
 ) -> Result<(), cmd::CmdError> {
     use utter_app::window::trial::TrialDaemon;
     let Some(pretend) = pretend else {
+        if setup {
+            // One that is open shows the settings, perhaps those of the version before.
+            utter_app::macos::window::close_open();
+        }
         let daemon = window_cmd::RealDaemon::new(home.clone(), window_cmd::Mac, setup);
         return utter_app::macos::window::run(daemon, options).map_err(cmd::CmdError);
     };
