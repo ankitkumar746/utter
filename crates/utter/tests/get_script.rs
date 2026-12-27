@@ -31,8 +31,12 @@ impl Net {
     }
 
     /// The folder's real path, as the scripts see it.
+    fn root(&self) -> PathBuf {
+        self.dir.path().canonicalize().expect("path")
+    }
+
     fn at(&self, path: &str) -> PathBuf {
-        self.dir.path().canonicalize().expect("path").join(path)
+        self.root().join(path)
     }
 
     fn script(&self, path: &str, body: &str) {
@@ -72,7 +76,7 @@ impl Net {
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", self.at("home"))
-            .env("UTTER_TEST_DIR", self.at(""))
+            .env("UTTER_TEST_DIR", self.root())
             .current_dir(self.at("home"));
         if let Some(folder) = folder {
             cmd.env("UTTER_SRC", folder);
