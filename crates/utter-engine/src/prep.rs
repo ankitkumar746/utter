@@ -47,17 +47,39 @@ pub const PIECE_MAX: usize = 30 * 16_000;
 /// moment between 20 and 30 seconds into each piece, never leaving less than 10
 /// seconds for the last one. Empty when it fits in one piece.
 pub fn cuts(audio: &[f32]) -> Vec<usize> {
-    const MIN: usize = 20 * 16_000;
-    const LAST: usize = 10 * 16_000;
+    quiet_cuts(audio, 20 * 16_000, PIECE_MAX, 10 * 16_000)
+}
+
+/// Where to cut a piece that had speech but gave no text, to hear it again: into pieces
+/// of 2.5 to 5 seconds, or in two when it is no longer than that. The model can stay
+/// silent for a whole piece when a second voice is in it; in short pieces it does not.
+/// Empty for under 2 seconds, where there is nothing to gain.
+pub fn short_cuts(audio: &[f32]) -> Vec<usize> {
+    const MAX: usize = 5 * 16_000;
+    let len = audio.len();
+    if len < 2 * 16_000 {
+        Vec::new()
+    } else if len <= MAX {
+        quiet_cuts(audio, len / 4, len - len / 4, len / 4)
+    } else {
+        quiet_cuts(audio, MAX / 2, MAX, MAX / 4)
+    }
+}
+
+/// Cuts `audio` at its quietest moment between `min` and `max` samples into each piece,
+/// never leaving less than `least_last` for the last one. Empty when it is no longer
+/// than `max`. Needs `min` plus 100 ms to fit within `max` and within what is left after
+/// `least_last`.
+fn quiet_cuts(audio: &[f32], min: usize, max: usize, least_last: usize) -> Vec<usize> {
     /// Loudness is compared over 100 ms, every 25 ms.
     const WINDOW: usize = 1_600;
     const STEP: usize = 400;
     let mut out = Vec::new();
     let mut start = 0;
-    while audio.len() - start > PIECE_MAX {
-        let first = start + MIN;
-        let last = ((start + PIECE_MAX).min(audio.len() - LAST) - WINDOW).max(first);
-        // Running sums of squares over the 10 seconds searched, so each window's
+    while audio.len() - start > max {
+        let first = start + min;
+        let last = ((start + max).min(audio.len() - least_last) - WINDOW).max(first);
+        // Running sums of squares over the stretch searched, so each window's
         // loudness is one subtraction.
         let mut energy = Vec::with_capacity(last + WINDOW - first + 1);
         energy.push(0.0_f64);
@@ -78,7 +100,7 @@ pub fn cuts(audio: &[f32]) -> Vec<usize> {
             .take_while(|&w| loudness(w) <= quietest);
         let from = stretch.next().unwrap_or(first);
         let to = stretch.last().unwrap_or(from);
-        start = ((from + to) / 2 + WINDOW / 2).min(audio.len() - LAST);
+        start = ((from + to) / 2 + WINDOW / 2).min(audio.len() - least_last);
         out.push(start);
     }
     out
@@ -209,6 +231,35 @@ mod tests {
                 "{secs} s: {lengths:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_second_try_is_in_pieces_of_at_most_five_seconds() {
+        for secs in [2.0, 2.7, 4.0, 5.0, 5.1, 6.3, 10.0, 29.9, 30.0] {
+            let audio = speech(secs, &[]);
+            let mut edges = vec![0];
+            edges.extend(short_cuts(&audio));
+            edges.push(audio.len());
+            let lengths: Vec<usize> = edges.windows(2).map(|w| w[1] - w[0]).collect();
+            assert!(lengths.len() > 1, "{secs} s must be cut");
+            assert!(
+                lengths.iter().all(|l| (S / 2..=5 * S).contains(l)),
+                "{secs} s: {lengths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_second_try_cuts_in_the_pauses() {
+        let audio = speech(9.0, &[(3.8, 4.2)]);
+        let found = short_cuts(&audio);
+        assert!((found[0] as f64 / S as f64 - 4.0).abs() < 0.1, "{found:?}");
+    }
+
+    #[test]
+    fn too_short_for_a_second_try() {
+        assert!(short_cuts(&speech(1.9, &[])).is_empty());
+        assert!(short_cuts(&[]).is_empty());
     }
 
     #[test]
