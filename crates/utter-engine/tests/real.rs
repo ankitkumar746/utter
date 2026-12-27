@@ -183,6 +183,7 @@ fn two_voices_taking_turns_lose_no_stretch_of_text() {
             "trim {trim}: {words} of {expected} words"
         );
         assert!(!t.incomplete, "trim {trim}: every stretch has text");
+        assert!(t.gaps.is_empty(), "trim {trim}: {:?}", t.gaps);
     }
 }
 

@@ -205,7 +205,8 @@ A success is 200:
 {"id": "01M8MYTE34SA05AQSX5CVGARA5", "raw": "the text", "text": "the text",
  "model": "parakeet-unified-en-0.6b-Q8_0", "lang": "en", "ms": 812,
  "audio_ms": 14230, "hints_used": false,
- "trimmed": true, "speech_ms": 11040, "incomplete": false}
+ "trimmed": true, "speech_ms": 11040, "incomplete": false,
+ "gaps": [{"start_ms": 6200, "end_ms": 9100}]}
 ```
 
 - `id`: unique and opaque; it names this transcription in utter's log.
@@ -221,6 +222,11 @@ A success is 200:
   means utter found no speech, and `text` is empty.
 - `incomplete`: `true` when the engine stopped early (for example it found itself
   repeating). `text` is what it had so far; you may want to tell the user.
+- `gaps`: where text may be missing, in ms from the start of the recording and in order;
+  `[]` when nothing seems to be missing. A stretch is listed when there is speech in it but
+  the engine wrote nothing (needs the silence detector), or when the engine stopped early
+  somewhere in it. Under 1 second is not listed. It is a hint, not a promise: other sounds
+  can pass for speech, and single lost words are not noticed.
 
 Silence and noise give empty or near-empty text, not an error.
 
@@ -409,3 +415,4 @@ waiting in line get 503 at once, and a running job has about 15 seconds to finis
   health's `busy` now means "a job is running" (it used to mean "a request now would get
   429"); status gains your `wait_ms`. `utter cancel` and utter stopping answer waiting
   requests 503. New: the client checklist, "When utter is stopped", and `openapi.json`.
+- 2026-12-27: `gaps` in replies: where text may be missing.

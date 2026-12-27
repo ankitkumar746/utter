@@ -1448,6 +1448,7 @@ mod tests {
                 hints_used: false,
                 speech_ms: None,
                 incomplete: false,
+                gaps: Vec::new(),
             })
         }
         fn live(

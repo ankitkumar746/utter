@@ -175,7 +175,7 @@
       },
       "Transcription": {
         "type": "object",
-        "required": ["id", "raw", "text", "model", "lang", "ms", "audio_ms", "hints_used", "trimmed", "speech_ms", "incomplete"],
+        "required": ["id", "raw", "text", "model", "lang", "ms", "audio_ms", "hints_used", "trimmed", "speech_ms", "incomplete", "gaps"],
         "properties": {
           "id": { "type": "string", "description": "Unique and opaque; names this transcription in utter's log." },
           "raw": { "type": "string", "description": "The engine's own output." },
@@ -187,7 +187,16 @@
           "hints_used": { "type": "boolean" },
           "trimmed": { "type": "boolean", "description": "Whether silence was trimmed." },
           "speech_ms": { "type": ["integer", "null"], "description": "Audio left after trimming; null when not trimmed; 0 = no speech found." },
-          "incomplete": { "type": "boolean", "description": "The engine stopped early; `text` is what it had." }
+          "incomplete": { "type": "boolean", "description": "The engine stopped early; `text` is what it had." },
+          "gaps": {
+            "type": "array",
+            "description": "Where text may be missing, in order; empty when nothing seems to be missing.",
+            "items": {
+              "type": "object",
+              "required": ["start_ms", "end_ms"],
+              "properties": { "start_ms": { "type": "integer" }, "end_ms": { "type": "integer" } }
+            }
+          }
         }
       },
       "Warm": {

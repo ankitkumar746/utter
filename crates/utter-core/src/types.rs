@@ -90,6 +90,15 @@ impl fmt::Debug for JobOptions {
     }
 }
 
+/// A stretch of a recording where text may be missing, in ms from its start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gap {
+    /// Where it starts.
+    pub start_ms: u64,
+    /// Where it ends.
+    pub end_ms: u64,
+}
+
 /// The engine's output for one recording.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transcript {
@@ -106,6 +115,9 @@ pub struct Transcript {
     /// The engine stopped early and `raw` is only the part it got.
     #[serde(default)]
     pub incomplete: bool,
+    /// Where text may be missing: speech without a word, or the engine stopped early.
+    #[serde(default)]
+    pub gaps: Vec<Gap>,
 }
 
 impl fmt::Debug for Transcript {
@@ -119,6 +131,7 @@ impl fmt::Debug for Transcript {
             .field("hints_used", &self.hints_used)
             .field("speech_ms", &self.speech_ms)
             .field("incomplete", &self.incomplete)
+            .field("gaps", &self.gaps.len())
             .finish()
     }
 }

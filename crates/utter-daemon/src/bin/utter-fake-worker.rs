@@ -141,6 +141,10 @@ impl Engine for FakeEngine {
                 9 => {
                     return Ok(Transcript {
                         incomplete: true,
+                        gaps: vec![utter_core::types::Gap {
+                            start_ms: 41_200,
+                            end_ms: 46_300,
+                        }],
                         ..text("the first part only".into())
                     });
                 }

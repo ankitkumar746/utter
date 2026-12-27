@@ -343,7 +343,9 @@ utter transcribe recording.wav --json     # the full reply
 ```
 
 The file must be a WAV, 16 kHz, mono, 16-bit, at most 10 MB (about 5 minutes).
-`--lang` and `--no-trim` change one request. utter never keeps recordings sent by
+`--lang` and `--no-trim` change one request. When there is speech without any text, a line
+after the text says where, for example `No text for 0:41–0:46, although there is speech.`
+utter never keeps recordings sent by
 `utter transcribe` or other apps (`--no-keep` is still accepted and changes nothing).
 
 ## Settings

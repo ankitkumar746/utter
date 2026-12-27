@@ -584,6 +584,7 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
                 "trimmed": speech_ms.is_some(),
                 "speech_ms": speech_ms,
                 "incomplete": done.transcript.incomplete,
+                "gaps": done.transcript.gaps,
             });
             // Requests from apps are never kept: history holds only utter's own
             // dictations. `keep` is still accepted (contract v1) and has no effect.
