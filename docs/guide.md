@@ -364,6 +364,12 @@ The file must be a WAV, 16 kHz, mono, 16-bit, at most 10 MB (about 5 minutes).
 `--lang` and `--no-trim` change one request. utter never keeps recordings sent by
 `utter transcribe` or other apps (`--no-keep` is still accepted and changes nothing).
 
+When utter hears speech but gets no text for it, a line after the text says where:
+`No text for 0:41–0:46, although there is speech.` If the speech model stopped early, it says
+`Text may be missing at 0:00–0:30.` The line is not part of the text: it stays in the Terminal
+when you save the text with `> notes.txt`. Words lost in the middle of a passage that has text
+are not noticed.
+
 ## Settings
 
 ```sh
@@ -495,8 +501,8 @@ utter models remove <model>       # delete a model you no longer use (not the ac
 
 | Model | Download | Memory while loaded | Notes |
 |---|---|---|---|
-| `parakeet-unified-en-0.6b-Q8_0` (default) | 731 MB | about 1 GB | English; 1.4% of words wrong on the test clips |
-| `parakeet-unified-en-0.6b-Q4_K_M` | 477 MB | about 720 MB | English; smaller build; 1.3% of words wrong on the test clips (one word fewer: about the same) |
+| `parakeet-unified-en-0.6b-Q8_0` (default) | 731 MB | about 1 GB | English; 1.3% of words wrong on the test clips |
+| `parakeet-unified-en-0.6b-Q4_K_M` | 477 MB | about 720 MB | English; smaller build; 1.3% of words wrong on the test clips, the same |
 
 You can keep several models downloaded; one is active at a time. Switching waits for a
 transcription in progress, then unloads the old model; the next request loads the new

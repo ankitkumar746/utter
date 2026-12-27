@@ -182,7 +182,25 @@ fn two_voices_taking_turns_lose_no_stretch_of_text() {
             words * 100 >= expected * 85,
             "trim {trim}: {words} of {expected} words"
         );
-        assert!(!t.incomplete, "trim {trim}: every stretch has text");
+        assert!(!t.incomplete, "trim {trim}: the engine never stopped early");
+        // A short piece can stay without text the second time too. It is then listed, and
+        // there really are words in it.
+        let mut listed = 0;
+        for gap in &t.gaps {
+            let [from, to] = [gap.start_ms, gap.end_ms].map(|ms| ms as usize * S / 1000);
+            listed += to - from;
+            let alone = engine
+                .transcribe(&whole[from..to], &opts(false))
+                .expect("a gap");
+            assert!(
+                !alone.raw.trim().is_empty(),
+                "trim {trim}: no words in {gap:?}"
+            );
+        }
+        assert!(listed * 10 < whole.len(), "trim {trim}: {:?}", t.gaps);
+        // This model stays silent once when nothing is trimmed (65 to 68 s). A newer model that
+        // does not needs another recording here.
+        assert!(trim || listed > 0, "the lost words are listed");
     }
 }
 

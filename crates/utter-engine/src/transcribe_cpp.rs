@@ -9,7 +9,7 @@ use transcribe_cpp::{
     StreamExtension, StreamOptions, TimestampKind, VadOptions, VadSession,
 };
 
-use crate::prep::{cuts, join_pieces, pick_language, reply_language, short_cuts, trim};
+use crate::prep::{Heard, Places, gaps, hear_all, pick_language, reply_language, trim};
 use crate::{
     Engine, EngineError, EngineInfo, JobOptions, LiveEnd, LiveInput, LiveIo, LoadSpec, Transcript,
     WorkerText,
@@ -45,15 +45,6 @@ struct Loaded {
     backend: String,
 }
 
-/// What the model wrote for one piece of audio.
-#[derive(Default)]
-struct Heard {
-    text: String,
-    language: Option<String>,
-    /// The engine stopped early; `text` is what it had.
-    incomplete: bool,
-}
-
 /// Runs the model once over `piece`.
 fn hear(session: &mut Session, piece: &[f32], run: &RunOptions) -> Result<Heard, EngineError> {
     let (result, incomplete) = match session.run(piece, run) {
@@ -76,30 +67,6 @@ fn hear(session: &mut Session, piece: &[f32], run: &RunOptions) -> Result<Heard,
         language: result.language,
         incomplete,
     })
-}
-
-/// Hears a piece that gave no text again, in short pieces.
-fn hear_again(
-    session: &mut Session,
-    piece: &[f32],
-    run: &RunOptions,
-) -> Result<Heard, EngineError> {
-    let mut all = Heard::default();
-    let mut texts = Vec::new();
-    let mut edges = vec![0];
-    edges.extend(short_cuts(piece));
-    edges.push(piece.len());
-    if edges.len() == 2 {
-        return Ok(all);
-    }
-    for edge in edges.windows(2) {
-        let short = hear(session, &piece[edge[0]..edge[1]], run)?;
-        all.incomplete |= short.incomplete;
-        all.language = all.language.or(short.language);
-        texts.push(short.text);
-    }
-    all.text = join_pieces(&texts);
-    Ok(all)
 }
 
 /// The stretches of speech in `audio`, in samples; `None` without a silence detector or
@@ -240,13 +207,15 @@ impl Engine for TranscribeCpp {
         let language = pick_language(opts.lang.as_deref(), &loaded.languages);
 
         let mut speech_ms = None;
+        let mut places = Places::whole(pcm.len());
         let mut audio = pcm;
         if opts.trim_silence
             && let Some(segments) = speech_in(loaded.vad.as_mut(), &audio)
         {
-            let (trimmed, speech) = trim(&audio, &segments, MAX_GAP_MS * PER_MS);
+            let (trimmed, speech, kept) = trim(&audio, &segments, MAX_GAP_MS * PER_MS);
             speech_ms = Some((speech / PER_MS) as u64);
             audio = trimmed;
+            places = kept;
         }
         if speech_ms == Some(0) || audio.is_empty() {
             return Ok(Transcript {
@@ -255,6 +224,7 @@ impl Engine for TranscribeCpp {
                 hints_used: false,
                 speech_ms: speech_ms.or(Some(0)),
                 incomplete: false,
+                gaps: Vec::new(),
             });
         }
 
@@ -270,40 +240,24 @@ impl Engine for TranscribeCpp {
             timestamps: TimestampKind::None,
             ..RunOptions::default()
         };
-        // A long recording goes in pieces cut at pauses, which keeps the engine's working
-        // memory to that of 30 seconds (a 5-minute pass at once needs 1.2 GB more).
-        let mut edges = vec![0];
-        edges.extend(cuts(&audio));
-        edges.push(audio.len());
-        let mut texts = Vec::with_capacity(edges.len() - 1);
-        let mut detected = None;
-        let mut incomplete = false;
-        for edge in edges.windows(2) {
-            let piece = &audio[edge[0]..edge[1]];
-            let mut heard = hear(&mut loaded.session, piece, &run)?;
-            // Speech without a word: hear it again in short pieces. Only where the silence
-            // detector finds speech, as the model can make up words for short noise.
-            if heard.text.trim().is_empty()
-                && speech_in(loaded.vad.as_mut(), piece).is_some_and(|s| !s.is_empty())
-            {
-                // A second try that fails or finds nothing takes nothing away.
-                let again = hear_again(&mut loaded.session, piece, &run);
-                if let Ok(again) = again
-                    && !again.text.trim().is_empty()
-                {
-                    heard = again;
-                }
-            }
-            incomplete |= heard.incomplete;
-            detected = detected.or(heard.language);
-            texts.push(heard.text);
-        }
+        let session = &mut loaded.session;
+        let vad = &mut loaded.vad;
+        let (heard, missing) = hear_all(
+            &audio,
+            |piece| hear(session, piece, &run),
+            |piece| speech_in(vad.as_mut(), piece),
+        )?;
         Ok(Transcript {
-            raw: join_pieces(&texts),
-            lang: reply_language(detected.as_deref(), language.as_deref(), &loaded.languages),
+            raw: heard.text,
+            lang: reply_language(
+                heard.language.as_deref(),
+                language.as_deref(),
+                &loaded.languages,
+            ),
             hints_used,
             speech_ms,
-            incomplete,
+            incomplete: heard.incomplete,
+            gaps: gaps(&missing, &places),
         })
     }
 
@@ -367,6 +321,7 @@ impl Engine for TranscribeCpp {
                         hints_used: false,
                         speech_ms: None,
                         incomplete: false,
+                        gaps: Vec::new(),
                     }));
                 }
                 LiveInput::Cancel => {

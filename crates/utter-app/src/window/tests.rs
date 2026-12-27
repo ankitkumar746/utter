@@ -436,7 +436,7 @@ fn a_model_is_used_downloaded_or_removed() {
     // It cannot be chosen before it is here.
     assert!(!small.enabled);
     assert!(
-        words(&v).contains("English · 731 MB on disk · about 1 GB of memory while in use · 1.4%")
+        words(&v).contains("English · 731 MB on disk · about 1 GB of memory while in use · 1.3%")
     );
     assert!(
         words(&v)

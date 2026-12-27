@@ -1070,6 +1070,7 @@ async fn reply_says_untrimmed_without_a_silence_detector_and_logs_it() {
     assert_eq!(r.body["trimmed"], false, "{}", r.body);
     assert!(r.body["speech_ms"].is_null(), "{}", r.body);
     assert_eq!(r.body["incomplete"], false, "{}", r.body);
+    assert_eq!(r.body["gaps"], serde_json::json!([]), "{}", r.body);
     assert!(log_text(&env).contains("silence_trim_unavailable"));
 }
 
@@ -1142,6 +1143,12 @@ async fn incomplete_text_is_returned_and_flagged() {
     assert_eq!(r.status, 200, "{r:?}");
     assert_eq!(r.body["incomplete"], true, "{}", r.body);
     assert!(r.body["text"].as_str().is_some_and(|t| !t.is_empty()));
+    assert_eq!(
+        r.body["gaps"],
+        serde_json::json!([{"start_ms": 20, "end_ms": 50}, {"start_ms": 50, "end_ms": 100}]),
+        "{}",
+        r.body
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
