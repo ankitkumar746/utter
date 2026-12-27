@@ -1,0 +1,61 @@
+# Everything `just check` does that needs neither the speech model nor a real Mac session.
+# The rest (`just check-mac`) runs on the maintainer's Mac before a release or a change to
+# the engine. Free for a public repository.
+name: check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# A pull request from a stranger runs this too: it may read the code and nothing else, and
+# there are no secrets here.
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+
+jobs:
+  mac:
+    # macOS 27 on Apple silicon. One job, not two: GitHub is often short of Macs, and a job
+    # that gets none within 15 minutes is cancelled ("not acquired by Runner"; run it again).
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      # Actions are pinned to a commit: a tag can be moved.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: mac-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - run: brew install --quiet cmake just
+      - run: just fmt-check
+      - run: just lint
+      - run: just test
+
+  dependencies:
+    # Only reads the dependency tree (for macOS, see deny.toml and about.toml), so it does not
+    # wait for one of GitHub's few Macs.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Homebrew is there but not on PATH.
+      - run: echo /home/linuxbrew/.linuxbrew/bin >> "$GITHUB_PATH"
+      - run: brew install --quiet just cargo-deny cargo-about
+      - run: cargo fetch --locked
+      - run: just deny
+      - run: just notices-check
