@@ -352,7 +352,7 @@ fn words(which: Perm, chosen_apps: bool) -> Words {
         Perm::Accessibility if chosen_apps => Words {
             name: "Paste for you",
             why: "So your words land where your cursor is. Without it, utter copies them\nand you press ⌘V.",
-            steps: "The page is called System & App Protection Override.\n1. Click + and pick utter under Recently Requested.\n   Not there? Click Choose App… and pick it in Applications.\n2. Click Choose Apps. You do not need Override System Protections.\n3. Add the apps you dictate into, and set each one to Always.".into(),
+            steps: "The page is called System & App Protection Override.\n1. Click + and pick utter under Recently Requested.\n   Not there? Click Choose App… and pick it in Applications.\n2. Click Choose Apps. You do not need Override System Protections.\n3. Add the apps you dictate into, and set each one to Always.\n   With Ask First, utter cannot paste reliably.".into(),
             go: "open System Settings",
             done: "your apps are added",
             pane: Pane::Accessibility,

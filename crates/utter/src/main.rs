@@ -1361,6 +1361,25 @@ fn self_test_clips() -> utter_daemon::selftest::Clips {
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
+
+    /// The words the daemon starts the small window with (see utter_app::macos::ask::offer).
+    #[test]
+    fn the_paste_offer_takes_what_the_daemon_passes() {
+        let parse = |more: &[&str]| {
+            let words = ["utter", "paste-offer", "--app=Notes"];
+            match super::Cli::try_parse_from(words.iter().chain(more)).map(|cli| cli.command) {
+                Ok(Some(super::Cmd::PasteOffer { app, last, again })) => Some((app, last, again)),
+                _ => None,
+            }
+        };
+        let notes = || "Notes".to_owned();
+        assert_eq!(parse(&[]), Some((notes(), false, false)));
+        assert_eq!(parse(&["--last"]), Some((notes(), true, false)));
+        assert_eq!(parse(&["--again"]), Some((notes(), false, true)));
+        assert_eq!(parse(&["--last", "--again"]), None);
+    }
+
     /// An engine update must come with a model list tested against it.
     #[test]
     fn every_listed_model_was_tested_with_this_engine() {

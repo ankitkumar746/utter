@@ -137,7 +137,7 @@ struct Seen {
     since: u8,
     /// The box was ticked.
     never: bool,
-    /// utter could paste there the last time.
+    /// utter could paste there since the last [`Offer::Again`].
     worked: bool,
     /// Offers shown because it stopped working.
     again: u8,
@@ -283,8 +283,29 @@ mod tests {
         assert!((0..9).all(|_| o.dictated("textedit", true).is_none()));
         o.pasted("textedit");
         assert_eq!(o.dictated("textedit", true), Some(Offer::Again));
+        // A restart does not start the count again.
+        let mut o = Offers::load(dir.path());
         o.pasted("textedit");
         assert!((0..9).all(|_| o.dictated("textedit", true).is_none()));
+    }
+
+    #[test]
+    fn a_dictation_that_changes_nothing_writes_nothing() {
+        let (dir, mut o) = offers();
+        let file = dir.path().join(FILE);
+        o.pasted("notes");
+        std::fs::remove_file(&file).expect("saved the first time");
+        o.pasted("notes");
+        assert!(!file.exists(), "it still works");
+        for _ in 0..2 {
+            assert_eq!(o.dictated("notes", true), Some(Offer::Again));
+            o.pasted("notes");
+        }
+        o.dictated("notes", true);
+        std::fs::remove_file(&file).expect("saved");
+        o.pasted("notes");
+        o.dictated("notes", true);
+        assert!(!file.exists(), "no more windows to come");
     }
 
     #[test]

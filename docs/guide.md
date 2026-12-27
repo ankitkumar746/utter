@@ -299,7 +299,7 @@ most twice for each app. The usual reason is that the app is in the list but set
 set it to **Always**.
 
 To know when to ask, utter keeps a list in `~/.utter/state/paste-offers.json`: the app's ID,
-whether pasting worked there, two counts and your answer, never any text.
+whether pasting worked there, how often it asked, and your answer, never any text.
 
 A change in System Settings works at once, without a restart. One case it cannot see: with a floating window such as Spotlight open over an app
 you chose, macOS can drop the paste without telling utter. *Copy last transcript* in the
