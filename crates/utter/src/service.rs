@@ -172,7 +172,7 @@ impl Service<'_> {
     }
 
     /// Whether utter starts at login.
-    fn login_on(&self) -> bool {
+    pub fn login_on(&self) -> bool {
         self.plist.symlink_metadata().is_ok()
     }
 
@@ -219,6 +219,15 @@ impl Service<'_> {
             ));
         }
         Ok(())
+    }
+
+    /// Refuses to uninstall when an utter runs that the script cannot stop.
+    pub fn refuse_uninstall(&self) -> Result<(), CmdError> {
+        match self.loaded()? {
+            // With a process: the login service's own, which the script stops.
+            Some(Some(_)) => Ok(()),
+            Some(None) | None => self.refuse_hand_started(),
+        }
     }
 
     /// `utter service refresh` (run by `scripts/bundle.sh`): when the login service is
@@ -1037,6 +1046,23 @@ mod tests {
             "{:?}",
             fake.calls()
         );
+    }
+
+    #[test]
+    fn uninstalling_is_refused_only_while_a_hand_started_utter_runs() {
+        let s = setup();
+        service(&s, &Fake::new(None))
+            .refuse_uninstall()
+            .expect("no utter runs");
+        let utter = crate::client::tests::fake_utter(|_| {
+            crate::client::tests::json_reply(200, &serde_json::json!({"state": "ready"}))
+        });
+        std::fs::rename(&utter.socket, s.home.socket()).expect("socket into the home");
+        let r = service(&s, &Fake::new(None)).refuse_uninstall();
+        assert!(r.is_err_and(|e| e.0.contains("started by hand")));
+        service(&s, &Fake::new(Some(Some(7))))
+            .refuse_uninstall()
+            .expect("the script stops the login service's utter");
     }
 
     #[test]

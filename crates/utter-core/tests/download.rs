@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use utter_core::download::{Done, DownloadError, fetch_from, is_verified, remove};
+use utter_core::download::{
+    Done, DownloadError, Step, fetch_from, fetch_while, is_verified, remove,
+};
 use utter_core::models::{Entry, Kind};
 use utter_core::paths::UtterHome;
 
@@ -97,6 +99,11 @@ fn server() -> Server {
                     while s.write_all(&chunk).is_ok() {
                         sent.fetch_add(chunk.len() as u64, Ordering::SeqCst);
                     }
+                }
+                "stuck" => {
+                    ok(&mut s, &BODY[..10], Some(BODY.len()));
+                    // Until curl is gone.
+                    let _ = s.read(&mut buf);
                 }
                 "redirect-ftp" => {
                     let _ = s.write_all(
@@ -299,6 +306,28 @@ fn an_endless_download_is_cut_at_the_listed_size() {
     std::thread::sleep(Duration::from_millis(200));
     let sent = srv.endless_sent.load(Ordering::SeqCst);
     assert!(sent < 32 << 20, "the server was cut off: {sent} bytes");
+    assert!(leftovers(&home).is_empty(), "{:?}", leftovers(&home));
+}
+
+#[test]
+fn a_stopped_download_ends_at_once_and_leaves_nothing() {
+    let srv = server();
+    let (_d, home) = home();
+    let e = entry("stuck", leak(sha(BODY)));
+    let started = Instant::now();
+    let r = fetch_while(&home, &e, &url(&srv, &e), |step| {
+        !matches!(step, Step::Receiving(_))
+    });
+    assert!(matches!(r, Err(DownloadError::Stopped)), "{r:?}");
+    assert!(started.elapsed() < Duration::from_secs(20));
+    assert!(leftovers(&home).is_empty(), "{:?}", leftovers(&home));
+    // And one that had all its bytes already.
+    let e = entry("good", leak(sha(BODY)));
+    let r = fetch_while(&home, &e, &url(&srv, &e), |step| {
+        !matches!(step, Step::Verifying(_))
+    });
+    assert!(matches!(r, Err(DownloadError::Stopped)), "{r:?}");
+    assert!(!is_verified(&home, &e));
     assert!(leftovers(&home).is_empty(), "{:?}", leftovers(&home));
 }
 

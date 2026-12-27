@@ -59,6 +59,15 @@ impl TranscriptionId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// When it was made, in milliseconds since 1970.
+    pub fn unix_ms(&self) -> u64 {
+        // The first ten characters, five bits each; every one is in the alphabet.
+        self.0.bytes().take(10).fold(0, |ms, c| {
+            let bits = ALPHABET.iter().position(|a| *a == c).unwrap_or(0);
+            ms << 5 | bits as u64
+        })
+    }
 }
 
 impl fmt::Display for TranscriptionId {
@@ -99,6 +108,13 @@ impl<'de> Deserialize<'de> for TranscriptionId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_id_tells_when_it_was_made() {
+        for ms in [0, 1, 1_766_500_000_123, TIME_MASK] {
+            assert_eq!(id_from_parts(ms, [0xff; 10]).unix_ms(), ms);
+        }
+    }
 
     #[test]
     fn id_is_26_crockford_chars() {

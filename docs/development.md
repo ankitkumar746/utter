@@ -66,8 +66,9 @@ tool in a script must go through its `tool` function.
 The daemon runs on its own thread; the main thread runs AppKit (`NSApplication`,
 accessory app) for the menu bar icon. `utter_app::handover::decide` picks how a start
 ends in exactly one utter: launchd's copy (`daemon --launchd`) runs, with the menu only
-for the default home and a window server; a typed `utter daemon` or opening utter.app
-does what `utter start` does; `--headless` or `UTTER_HOME` runs headless in the foreground.
+for the default home and a window server; a typed `utter daemon`
+does what `utter start` does; opening utter.app opens the window, which starts utter if it is
+stopped (a running utter is told by macOS and opens the window, `macos/reopen.rs`); `--headless` or `UTTER_HOME` runs headless in the foreground.
 Every test runs headless (tests use their own `UTTER_HOME`).
 
 - The daemon sends the menu its state through `control_with_app()`: nothing until it
