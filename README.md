@@ -23,6 +23,8 @@ through a small private API.
 - No prebuilt download: you build it from source (one command, below).
 - `utter transcribe` takes WAV files (16 kHz, mono, 16-bit, up to about 5 minutes); other
   formats need converting first.
+- Best with one person near the mic. Recordings of meetings come out with many more
+  mistakes, most of all when the mic is far away or people talk at once.
 
 ## Requirements
 
