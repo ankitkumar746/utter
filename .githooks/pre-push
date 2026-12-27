@@ -1,7 +1,7 @@
 #!/bin/sh
-# Runs the local checks before anything is pushed. There is no CI service, so this is
-# the gate. Skip only in an emergency, with `git push --no-verify`.
+# Catches what would only waste a run on GitHub, which does the real checks on the pull
+# request (.github/workflows/check.yml).
 set -e
 if [ -f "$HOME/.cargo/env" ]; then . "$HOME/.cargo/env"; fi
-echo "pre-push: running just check"
-just check
+echo "pre-push: checking the formatting"
+just fmt-check
