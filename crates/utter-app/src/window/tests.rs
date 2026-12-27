@@ -1082,6 +1082,9 @@ fn a_late_failure_is_shown_until_the_next_click() {
 fn opening_the_app_again_starts_an_utter_that_stopped_unseen() {
     let (_, acts, _) = served("", vec![Job::Watch(false), Job::Opened]);
     assert_eq!(acts, [Action::Start]);
+    // Also right after a click.
+    let (_, acts, _) = served("", vec![Job::Refresh, Job::Opened]);
+    assert_eq!(acts, [Action::Start]);
 
     /// `Spy`, in another state.
     struct In(State, Spy);

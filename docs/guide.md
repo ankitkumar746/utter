@@ -36,7 +36,7 @@ cd utter
 4. signs utter. macOS opens a window that asks for the password you just chose. Then it puts
    `utter.app` in your Applications folder, and adds the `utter` command;
 5. opens utter's window, which goes through the setup, and says which version is now
-   installed. If you close the window, open utter from your Applications folder to go on.
+   installed. If you close the window early, open utter from your Applications folder to go on.
    Over SSH, or if the window does not open, it runs `utter setup` (below) instead.
 
 If something stops it, solve what it says and run `./install.sh` again. What is already done

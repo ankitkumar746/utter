@@ -182,6 +182,11 @@ pub fn run(daemon: impl Daemon + 'static, options: Options) -> Result<(), String
     Ok(())
 }
 
+/// Closes a window that is open already, so that a new one can start with setup.
+pub fn close_open() {
+    super::window_process::close_and_wait();
+}
+
 /// Brings the window of another process of utter to the front; whether there is one.
 pub fn show_open() -> bool {
     MainThreadMarker::new()
@@ -464,6 +469,7 @@ struct Ui {
     scroll: Retained<NSScrollView>,
     /// The pages, in the sidebar's order. Each keeps its controls once it was shown: building
     /// them again for every click is slower, and AppKit does not give all their memory back.
+    /// Only the one with recent dictations is emptied when it is left.
     pages: [Surface; Section::ALL.len()],
     /// The screens of setup and of uninstalling.
     screen: Surface,

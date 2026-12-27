@@ -102,7 +102,7 @@ Hold **Right Option** and speak; let go and utter types the text.
 - To type, utter pastes the text and puts your clipboard back half a second later.
   `utter config set dictation_output clipboard` only copies it instead.
 
-Dictation needs three macOS permissions, which `utter setup` asks for:
+Dictation needs three macOS permissions, which the setup asks for:
 
 | Permission | Why |
 |---|---|

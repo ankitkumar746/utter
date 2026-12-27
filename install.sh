@@ -226,13 +226,18 @@ CMD=$(/bin/bash scripts/bundle.sh --command)
 if [[ -n "$note" ]]; then echo; echo "$note" | indent; fi
 step 5 "Setting up"
 code=0
-if [[ ! -d "$HOME/.utter" || ! -e "$HOME/Library/LaunchAgents/local.utter.plist" ]] ||
-    ask "${IN}utter is already set up. Go through the setup again?"; then
+# As the window sees it: the `utter` command has its key, and a speech model was chosen.
+again=""
+if [[ -e "$HOME/.utter/clients/cli.token" ]] &&
+    grep -Eqs '^[[:space:]]*model[[:space:]]*=' "$HOME/.utter/config.toml"; then again=1; fi
+if [[ -z "$again" ]] || ask "${IN}utter is already set up. Go through the setup again?"; then
     # In utter's window; in the Terminal over SSH, where nobody would see one, or if it does
     # not open.
     if [[ -z "${SSH_CONNECTION:-}" ]] && "$OPEN" -n -a "$APP" --args window --page setup; then
         good "utter's window is open: go on there"
-        aside "If you close it, open utter from your Applications folder to go on."
+        if [[ -z "$again" ]]; then
+            aside "If you close it, open utter from your Applications folder to go on."
+        fi
     else
         aside "If you stop here, go on later with: $CMD setup"
         "$APP/Contents/MacOS/utter" setup || code=$?

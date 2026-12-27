@@ -147,7 +147,8 @@ impl Mac {
     }
     /// utter set up and starting at login from `app`.
     fn set_up(&self, app: &Path) {
-        self.write("home/.utter/config.toml", "");
+        self.write("home/.utter/config.toml", "model = \"some-model\"\n");
+        self.write("home/.utter/clients/cli.token", "");
         self.write(
             "home/Library/LaunchAgents/local.utter.plist",
             &format!("<string>{}</string>", entry_path(app)),
@@ -1040,6 +1041,14 @@ fn install_sh_ends_by_opening_the_window() {
     mac.set_up(&app);
     mac.script("install.sh", &[], "1\nn\n").ok();
     assert!(!mac.calls().contains("open -n"), "{}", mac.calls());
+    // Nor with "start at login" off, which leaves no login entry.
+    std::fs::remove_file(mac.home("Library/LaunchAgents/local.utter.plist")).expect("entry");
+    mac.script("install.sh", &[], "1\nn\n").ok();
+    assert!(!mac.calls().contains("open -n"), "{}", mac.calls());
+    // Without a model it was never finished.
+    mac.write("home/.utter/config.toml", "sounds = true\n");
+    mac.script("install.sh", &[], "1\n").ok();
+    assert!(mac.calls().contains("open -n"), "{}", mac.calls());
 
     let mac = Mac::new();
     mac.fail("open");

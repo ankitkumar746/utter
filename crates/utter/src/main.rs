@@ -682,6 +682,10 @@ fn open_window(
 ) -> Result<(), cmd::CmdError> {
     use utter_app::window::trial::TrialDaemon;
     let Some(pretend) = pretend else {
+        if setup {
+            // One that is open shows the settings, perhaps those of the version before.
+            utter_app::macos::window::close_open();
+        }
         let daemon = window_cmd::RealDaemon::new(home.clone(), window_cmd::Mac, setup);
         return utter_app::macos::window::run(daemon, options).map_err(cmd::CmdError);
     };
