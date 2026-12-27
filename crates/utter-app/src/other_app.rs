@@ -1,8 +1,9 @@
 //! Dictating into an app the user has not allowed utter to paste in (macOS 27.3 and
 //! later, "Choose Apps"): when utter offers to add it, and what the offer says. The user's
 //! rules (2026-12-24): a small window the first time in each app; after "Not Now", once
-//! more on the third dictation there after that; then never again. A ticked box ends it
-//! at once.
+//! more on the third dictation there after that; then never again. When utter could paste in
+//! an app and no longer can ("Ask First" ends, or the user changed it), it asks again, twice
+//! at most (2026-12-25). A ticked box ends it all at once.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -21,6 +22,8 @@ const MAX_ID: usize = 255;
 const MAX_NAME: usize = 32;
 /// Dictations into the app after the first offer until the last one.
 const MORE: u8 = 3;
+/// Offers for an app that stopped working, at most.
+const AGAIN: u8 = 2;
 /// utter's own bundle ID: it never offers to paste into itself.
 const OWN_ID: &str = "local.utter";
 
@@ -58,13 +61,15 @@ pub fn short_name(name: &str) -> String {
     }
 }
 
-/// Which of the two offers.
+/// Which offer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Offer {
     /// The first dictation into the app.
     First,
     /// The user keeps dictating into it.
     Last,
+    /// utter could paste in it before, and now it cannot.
+    Again,
 }
 
 /// What the window says.
@@ -85,10 +90,12 @@ impl Offer {
             title: match self {
                 Offer::First => format!("Let utter paste in {name} too?"),
                 Offer::Last => format!("You often dictate into {name}. Let utter paste there?"),
+                Offer::Again => format!("utter can no longer paste in {name}. Allow it again?"),
             },
             text: format!(
                 "Your words are copied: press ⌘V to paste them.\n\nTo let utter paste for \
-                 you, open System Settings and add {name} to utter\u{2019}s apps, set to Always."
+                 you, open System Settings and add {name} to utter\u{2019}s apps. Already \
+                 listed? Set it to Always."
             ),
             never: format!("Don\u{2019}t ask again for {name}"),
         }
@@ -122,6 +129,7 @@ impl Answer {
 
 /// What is remembered about one app.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 struct Seen {
     /// Offers shown.
     offers: u8,
@@ -129,6 +137,10 @@ struct Seen {
     since: u8,
     /// The box was ticked.
     never: bool,
+    /// utter could paste there the last time.
+    worked: bool,
+    /// Offers shown because it stopped working.
+    again: u8,
 }
 
 /// Every app offered so far.
@@ -165,7 +177,18 @@ impl Offers {
             return Some(Offer::First);
         };
         // Not counted while a window is open: "after Not Now" starts at the answer.
-        if seen.never || seen.offers > 1 || !free {
+        if seen.never || !free {
+            return None;
+        }
+        if seen.worked && seen.again < AGAIN {
+            seen.worked = false;
+            seen.again += 1;
+            // The user knows the window by now: only this kind from here on.
+            seen.offers = 2;
+            self.save();
+            return Some(Offer::Again);
+        }
+        if seen.offers > 1 {
             return None;
         }
         seen.since = seen.since.saturating_add(1);
@@ -177,10 +200,26 @@ impl Offers {
         last.then_some(Offer::Last)
     }
 
+    /// utter pasted in the app `id`, which the user chose. Saved only when that is new.
+    pub fn pasted(&mut self, id: &str) {
+        if !self.apps.contains_key(id) && self.apps.len() >= MAX_APPS {
+            return;
+        }
+        let seen = self.apps.entry(id.to_owned()).or_default();
+        if !seen.worked {
+            seen.worked = true;
+            self.save();
+        }
+    }
+
     /// The window for this offer could not be shown: it does not count.
     pub fn not_shown(&mut self, id: &str, which: Offer) {
         match (which, self.apps.get_mut(id)) {
             (Offer::Last, Some(seen)) => seen.offers = 1,
+            (Offer::Again, Some(seen)) => {
+                seen.worked = true;
+                seen.again = seen.again.saturating_sub(1);
+            }
             _ => {
                 self.apps.remove(id);
             }
@@ -229,6 +268,63 @@ mod tests {
         want[3] = Some(Offer::Last);
         assert_eq!(got, want);
         assert_eq!(o.dictated("mail", true), Some(Offer::First), "per app");
+    }
+
+    #[test]
+    fn an_app_that_worked_is_asked_about_again_when_it_stops_twice_at_most() {
+        let (dir, mut o) = offers();
+        // Set up in System Settings before the first dictation there: never offered.
+        o.pasted("textedit");
+        o.pasted("textedit");
+        // A restart in between changes nothing.
+        let mut o = Offers::load(dir.path());
+        assert_eq!(o.dictated("textedit", true), Some(Offer::Again));
+        // Not Now: quiet until it works and stops once more.
+        assert!((0..9).all(|_| o.dictated("textedit", true).is_none()));
+        o.pasted("textedit");
+        assert_eq!(o.dictated("textedit", true), Some(Offer::Again));
+        o.pasted("textedit");
+        assert!((0..9).all(|_| o.dictated("textedit", true).is_none()));
+    }
+
+    #[test]
+    fn an_app_offered_before_is_asked_about_when_it_stops_working() {
+        let (_dir, mut o) = offers();
+        assert_eq!(o.dictated("notes", true), Some(Offer::First));
+        o.pasted("notes");
+        // Not while another window is open; then it still comes.
+        assert_eq!(o.dictated("notes", false), None);
+        assert_eq!(o.dictated("notes", true), Some(Offer::Again));
+        // Its window never showed: it comes again, and does not count.
+        o.not_shown("notes", Offer::Again);
+        assert_eq!(o.dictated("notes", true), Some(Offer::Again));
+        o.pasted("notes");
+        assert_eq!(o.dictated("notes", true), Some(Offer::Again));
+    }
+
+    #[test]
+    fn a_ticked_box_also_ends_it_for_an_app_that_worked() {
+        let (_dir, mut o) = offers();
+        o.dictated("notes", true);
+        o.never("notes");
+        o.pasted("notes");
+        assert!((0..9).all(|_| o.dictated("notes", true).is_none()));
+        o.pasted("mail");
+        assert_eq!(o.dictated("mail", true), Some(Offer::Again));
+        o.never("mail");
+        o.pasted("mail");
+        assert!((0..9).all(|_| o.dictated("mail", true).is_none()));
+    }
+
+    #[test]
+    fn a_list_from_before_this_version_is_read() {
+        let dir = tempfile::tempdir().expect("dir");
+        let old = r#"{"notes":{"offers":2,"since":3,"never":false}}"#;
+        std::fs::write(dir.path().join(FILE), old).expect("write");
+        let mut o = Offers::load(dir.path());
+        assert_eq!(o.dictated("notes", true), None);
+        o.pasted("notes");
+        assert_eq!(o.dictated("notes", true), Some(Offer::Again));
     }
 
     #[test]
@@ -295,6 +391,10 @@ mod tests {
             None,
             "or it would ask each time"
         );
+        for i in 0..MAX_APPS {
+            o.pasted(&id(i));
+        }
+        o.pasted("one.more");
         let o = Offers::load(dir.path());
         assert_eq!(o.apps.len(), MAX_APPS, "a full file can be read back");
     }
@@ -323,9 +423,20 @@ mod tests {
             last.title,
             "You often dictate into Notes. Let utter paste there?"
         );
-        for w in [first, last] {
+        let again = Offer::Again.words("Notes");
+        assert_eq!(
+            again.title,
+            "utter can no longer paste in Notes. Allow it again?"
+        );
+        for w in [first, last, again] {
             assert!(w.text.contains("press ⌘V"), "{}", w.text);
-            assert!(w.text.contains("Always"), "{}", w.text);
+            assert!(
+                w.text.contains(
+                    "add Notes to utter\u{2019}s apps. Already listed? Set it to Always."
+                ),
+                "{}",
+                w.text
+            );
         }
     }
 

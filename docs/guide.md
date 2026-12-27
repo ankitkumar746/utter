@@ -283,7 +283,7 @@ for this, so `utter setup` opens the page:
    App… and pick utter in Applications.
 3. Click **Choose Apps**. You do not need Override System Protections.
 4. Add the apps you dictate into, and set each one to **Always**. With Ask First, the
-   first paste can be lost.
+   first paste can be lost, and pasting can stop working again later.
 
 Still not pasting? Quit System Settings, remove utter from the list, and add it again.
 
@@ -292,8 +292,14 @@ whether to let utter paste there too. It never takes the keyboard, so you can pr
 once. After **Not Now** it asks once more, on your third dictation there after that, and
 then never again; tick **Don't ask again** to stop it right away. *Let utter paste in …* in
 the menu opens the same Settings page. Left alone, the window closes after 5 minutes. If you chose no app at all, there is only the menu
-line. To know when to ask, utter keeps a list in `~/.utter/state/paste-offers.json`: the
-app's ID, a count and your answer, never any text.
+line.
+
+If utter could paste in an app and no longer can, the same window comes back and says so, at
+most twice for each app. The usual reason is that the app is in the list but set to Ask First:
+set it to **Always**.
+
+To know when to ask, utter keeps a list in `~/.utter/state/paste-offers.json`: the app's ID,
+whether pasting worked there, two counts and your answer, never any text.
 
 A change in System Settings works at once, without a restart. One case it cannot see: with a floating window such as Spotlight open over an app
 you chose, macOS can drop the paste without telling utter. *Copy last transcript* in the
