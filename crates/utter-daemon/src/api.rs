@@ -15,7 +15,7 @@ use utter_core::ids::{TranscriptionId, new_id};
 use utter_core::limits::{MAX_AUDIO_MS, MAX_REQUEST_BYTES};
 use utter_core::logfile::{ErrorCode, LogEvent, LogLevel};
 use utter_core::options::parse_options;
-use utter_core::types::{JobOptions, RequestOptions};
+use utter_core::types::{Gap, JobOptions, RequestOptions};
 use utter_core::wav::{WavError, parse_wav_range};
 
 use crate::health::State;
@@ -584,7 +584,7 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
                 "trimmed": speech_ms.is_some(),
                 "speech_ms": speech_ms,
                 "incomplete": done.transcript.incomplete,
-                "gaps": done.transcript.gaps,
+                "gaps": clean_gaps(done.transcript.gaps, info.duration_ms),
             });
             // Requests from apps are never kept: history holds only utter's own
             // dictations. `keep` is still accepted (contract v1) and has no effect.
@@ -946,6 +946,23 @@ fn clean_lang(lang: &str) -> String {
     } else {
         "und".to_owned()
     }
+}
+
+/// The worker's gaps that the contract allows: inside the recording, in order and apart. No
+/// more than an honest worker finds in the longest recording.
+fn clean_gaps(gaps: Vec<Gap>, audio_ms: u64) -> Vec<Gap> {
+    const MOST: usize = 300;
+    let mut end = 0;
+    gaps.into_iter()
+        .filter(|gap| {
+            let ok = end <= gap.start_ms && gap.start_ms < gap.end_ms && gap.end_ms <= audio_ms;
+            if ok {
+                end = gap.end_ms;
+            }
+            ok
+        })
+        .take(MOST)
+        .collect()
 }
 
 fn respond(status: u16, body: &Value) -> Resp {

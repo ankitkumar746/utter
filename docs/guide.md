@@ -343,10 +343,14 @@ utter transcribe recording.wav --json     # the full reply
 ```
 
 The file must be a WAV, 16 kHz, mono, 16-bit, at most 10 MB (about 5 minutes).
-`--lang` and `--no-trim` change one request. When there is speech without any text, a line
-after the text says where, for example `No text for 0:41–0:46, although there is speech.`
-utter never keeps recordings sent by
+`--lang` and `--no-trim` change one request. utter never keeps recordings sent by
 `utter transcribe` or other apps (`--no-keep` is still accepted and changes nothing).
+
+When utter hears speech but gets no text for it, a line after the text says where:
+`No text for 0:41–0:46, although there is speech.` If the speech model stopped early, it says
+`Text may be missing at 0:00–0:30.` The line is not part of the text: it stays in the Terminal
+when you save the text with `> notes.txt`. Words lost in the middle of a passage that has text
+are not noticed.
 
 ## Settings
 

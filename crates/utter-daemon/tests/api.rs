@@ -1145,7 +1145,7 @@ async fn incomplete_text_is_returned_and_flagged() {
     assert!(r.body["text"].as_str().is_some_and(|t| !t.is_empty()));
     assert_eq!(
         r.body["gaps"],
-        serde_json::json!([{"start_ms": 41_200, "end_ms": 46_300}]),
+        serde_json::json!([{"start_ms": 20, "end_ms": 50}, {"start_ms": 50, "end_ms": 100}]),
         "{}",
         r.body
     );

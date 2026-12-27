@@ -141,10 +141,17 @@ impl Engine for FakeEngine {
                 9 => {
                     return Ok(Transcript {
                         incomplete: true,
-                        gaps: vec![utter_core::types::Gap {
-                            start_ms: 41_200,
-                            end_ms: 46_300,
-                        }],
+                        // Of a 100 ms recording. Only the second and the last make sense.
+                        gaps: [
+                            (9, 3),
+                            (20, 50),
+                            (40, 60),
+                            (70, 101),
+                            (0, u64::MAX),
+                            (50, 100),
+                        ]
+                        .map(|(start_ms, end_ms)| utter_core::types::Gap { start_ms, end_ms })
+                        .to_vec(),
                         ..text("the first part only".into())
                     });
                 }

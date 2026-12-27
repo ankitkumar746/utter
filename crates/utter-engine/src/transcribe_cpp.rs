@@ -9,9 +9,7 @@ use transcribe_cpp::{
     StreamExtension, StreamOptions, TimestampKind, VadOptions, VadSession,
 };
 
-use crate::prep::{
-    Places, cuts, gaps, join_pieces, pick_language, reply_language, short_cuts, trim, within,
-};
+use crate::prep::{Heard, Places, gaps, hear_all, pick_language, reply_language, trim};
 use crate::{
     Engine, EngineError, EngineInfo, JobOptions, LiveEnd, LiveInput, LiveIo, LoadSpec, Transcript,
     WorkerText,
@@ -47,17 +45,6 @@ struct Loaded {
     backend: String,
 }
 
-/// What the model wrote for one piece of audio.
-#[derive(Default)]
-struct Heard {
-    text: String,
-    language: Option<String>,
-    /// The engine stopped early; `text` is what it had.
-    incomplete: bool,
-    /// Where in the piece text may be missing, in samples.
-    missing: Vec<(usize, usize)>,
-}
-
 /// Runs the model once over `piece`.
 fn hear(session: &mut Session, piece: &[f32], run: &RunOptions) -> Result<Heard, EngineError> {
     let (result, incomplete) = match session.run(piece, run) {
@@ -79,43 +66,7 @@ fn hear(session: &mut Session, piece: &[f32], run: &RunOptions) -> Result<Heard,
         text: result.text,
         language: result.language,
         incomplete,
-        // Where it stopped is not known.
-        missing: if incomplete {
-            vec![(0, piece.len())]
-        } else {
-            Vec::new()
-        },
     })
-}
-
-/// Hears a piece with `speech` in it that gave no text again, in short pieces.
-fn hear_again(
-    session: &mut Session,
-    piece: &[f32],
-    speech: &[(usize, usize)],
-    run: &RunOptions,
-) -> Result<Heard, EngineError> {
-    let mut all = Heard::default();
-    let mut texts = Vec::new();
-    let mut edges = vec![0];
-    edges.extend(short_cuts(piece));
-    edges.push(piece.len());
-    if edges.len() == 2 {
-        return Ok(all);
-    }
-    for edge in edges.windows(2) {
-        let short = hear(session, &piece[edge[0]..edge[1]], run)?;
-        all.incomplete |= short.incomplete;
-        if short.incomplete {
-            all.missing.push((edge[0], edge[1]));
-        } else if short.text.trim().is_empty() {
-            all.missing.extend(within(speech, edge[0], edge[1]));
-        }
-        all.language = all.language.or(short.language);
-        texts.push(short.text);
-    }
-    all.text = join_pieces(&texts);
-    Ok(all)
 }
 
 /// The stretches of speech in `audio`, in samples; `None` without a silence detector or
@@ -289,41 +240,23 @@ impl Engine for TranscribeCpp {
             timestamps: TimestampKind::None,
             ..RunOptions::default()
         };
-        // A long recording goes in pieces cut at pauses, which keeps the engine's working
-        // memory to that of 30 seconds (a 5-minute pass at once needs 1.2 GB more).
-        let mut edges = vec![0];
-        edges.extend(cuts(&audio));
-        edges.push(audio.len());
-        let mut texts = Vec::with_capacity(edges.len() - 1);
-        let mut detected = None;
-        let mut incomplete = false;
-        let mut missing = Vec::new();
-        for edge in edges.windows(2) {
-            let piece = &audio[edge[0]..edge[1]];
-            let mut heard = hear(&mut loaded.session, piece, &run)?;
-            // Speech without a word: hear it again in short pieces. Only where the silence
-            // detector finds speech, as the model can make up words for short noise.
-            if heard.text.trim().is_empty()
-                && let Some(speech) = speech_in(loaded.vad.as_mut(), piece)
-                && !speech.is_empty()
-            {
-                // A second try that fails or finds nothing takes nothing away.
-                match hear_again(&mut loaded.session, piece, &speech, &run) {
-                    Ok(again) if !again.text.trim().is_empty() => heard = again,
-                    _ => heard.missing = speech,
-                }
-            }
-            missing.extend(heard.missing.iter().map(|m| (edge[0] + m.0, edge[0] + m.1)));
-            incomplete |= heard.incomplete;
-            detected = detected.or(heard.language);
-            texts.push(heard.text);
-        }
+        let session = &mut loaded.session;
+        let vad = &mut loaded.vad;
+        let (heard, missing) = hear_all(
+            &audio,
+            |piece| hear(session, piece, &run),
+            |piece| speech_in(vad.as_mut(), piece),
+        )?;
         Ok(Transcript {
-            raw: join_pieces(&texts),
-            lang: reply_language(detected.as_deref(), language.as_deref(), &loaded.languages),
+            raw: heard.text,
+            lang: reply_language(
+                heard.language.as_deref(),
+                language.as_deref(),
+                &loaded.languages,
+            ),
             hints_used,
             speech_ms,
-            incomplete,
+            incomplete: heard.incomplete,
             gaps: gaps(&missing, &places),
         })
     }

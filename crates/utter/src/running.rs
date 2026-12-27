@@ -314,23 +314,27 @@ pub struct TranscribeOpts {
     pub json: bool,
 }
 
-/// Tells the user where the reply's `gaps` are; `None` without any.
+/// Tells the user where text may be missing in the reply; `None` when nothing seems to be.
 fn missing_text(reply: &serde_json::Value) -> Option<String> {
     let clock = |ms: u64| format!("{}:{:02}", ms / 60_000, ms / 1_000 % 60);
     let places: Vec<String> = reply["gaps"]
-        .as_array()?
-        .iter()
+        .as_array()
+        .into_iter()
+        .flatten()
         .filter_map(|gap| Some((gap["start_ms"].as_u64()?, gap["end_ms"].as_u64()?)))
         .map(|(start, end)| format!("{}–{}", clock(start), clock(end)))
         .collect();
-    let (last, rest) = places.split_last()?;
+    // Where the engine stopped early there may be some text.
+    let stopped = reply["incomplete"] == true;
+    let Some((last, rest)) = places.split_last() else {
+        return stopped.then(|| "Text may be missing.".to_owned());
+    };
     let places = if rest.is_empty() {
         last.clone()
     } else {
         format!("{} and {last}", rest.join(", "))
     };
-    // Where the engine stopped early there may be some text.
-    Some(if reply["incomplete"] == true {
+    Some(if stopped {
         format!("Text may be missing at {places}.")
     } else {
         format!("No text for {places}, although there is speech.")
@@ -837,16 +841,23 @@ mod tests {
 
     #[test]
     fn transcribe_does_not_say_no_text_where_the_engine_stopped_early() {
-        let body = json!({"text": "hello there", "incomplete": true,
-            "gaps": [{"start_ms": 0, "end_ms": 30_000}]});
-        let f = fake_utter(move |_| json_reply(200, &body));
-        let dir = tempfile::tempdir().expect("dir");
-        let wav = dir.path().join("a.wav");
-        std::fs::write(&wav, b"RIFF....").expect("wav");
-        let c = Client::with_token(f.socket.clone(), Some("t".into()));
-        let (_, err, r) = run(|io| transcribe(&c, &wav, &TranscribeOpts::default(), io));
-        r.expect("transcribe");
-        assert_eq!(err, "Text may be missing at 0:00–0:30.\n");
+        for (gaps, said) in [
+            (
+                json!([{"start_ms": 0, "end_ms": 30_000}]),
+                "Text may be missing at 0:00–0:30.\n",
+            ),
+            (json!([]), "Text may be missing.\n"),
+        ] {
+            let body = json!({"text": "hello there", "incomplete": true, "gaps": gaps});
+            let f = fake_utter(move |_| json_reply(200, &body));
+            let dir = tempfile::tempdir().expect("dir");
+            let wav = dir.path().join("a.wav");
+            std::fs::write(&wav, b"RIFF....").expect("wav");
+            let c = Client::with_token(f.socket.clone(), Some("t".into()));
+            let (_, err, r) = run(|io| transcribe(&c, &wav, &TranscribeOpts::default(), io));
+            r.expect("transcribe");
+            assert_eq!(err, said);
+        }
     }
 
     #[test]
