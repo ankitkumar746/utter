@@ -23,6 +23,8 @@ through a small private API.
 - No prebuilt download: you build it from source (one command, below).
 - `utter transcribe` takes WAV files (16 kHz, mono, 16-bit, up to about 5 minutes); other
   formats need converting first.
+- Best with one person near the mic. Recordings of meetings come out with many more
+  mistakes, most of all when the mic is far away or people talk at once.
 
 ## Requirements
 
@@ -79,8 +81,9 @@ The first request loads the model (a few seconds); after that, replies are quick
 
 | Command | What it does |
 |---|---|
+| `utter window` | Opens utter's window: settings, models, permissions, last dictations |
 | `utter status` | Whether utter is running, its model, memory and speed |
-| `utter transcribe file.wav` | Prints a WAV file's text (`--json` for the full reply) |
+| `utter transcribe file.wav` | Prints a WAV file's text, and says where some may be missing (`--json` for the full reply) |
 | `utter config list` / `utter config set <setting> <value>` | Shows or changes settings |
 | `utter models list` | The speech models utter offers, and which one is active |
 | `utter clients add <app>` | Lets another app use utter, with its own token |
@@ -89,8 +92,12 @@ The first request loads the model (a few seconds); after that, replies are quick
 | `utter doctor` | Finds problems and says how to fix each |
 | `utter uninstall` | Removes utter and everything it stored; asks first |
 
-Every command has `--help`, and commands that print data take `--json`. While utter runs,
-its menu bar icon shows its state, copies your last dictation, and quits it.
+Every command has `--help`, and commands that print data take `--json`.
+
+You do not need the Terminal for everyday use. While utter runs, its menu bar icon shows its
+state, copies your last dictation, and quits it. **Open utter…** in that menu, or opening
+utter from your Applications folder, opens [its window](docs/guide.md#utters-window) with the
+settings, models, permissions and your last dictations.
 
 [The guide](docs/guide.md) covers each command, every setting, the menu, dictation's
 fine print and troubleshooting.
@@ -99,8 +106,8 @@ fine print and troubleshooting.
 
 Hold **Right Option** and speak; let go and utter types the text.
 
-- Prefer another key? Right Command, Fn or Left Option: pick it in the menu. For long
-  dictations, choose tap to start, tap to stop instead of holding.
+- Prefer another key? Right Command, Fn or Left Option: pick it in the menu or the window. For
+  long dictations, choose tap to start, tap to stop instead of holding.
 - Want to see your words while you speak? Turn on **Live words** in the menu (off by default).
 - A quick tap while in hold mode, or the key used in a shortcut (⌥←), does nothing.
 - Sounds say when it is listening, when it stops, and when something went wrong.
@@ -150,7 +157,8 @@ app; [openapi.json](docs/openapi.json) describes it for tools.
 
 ## Update and uninstall
 
-To update, run the install command again. If you cloned utter yourself, run this in that
+**Check for Updates** on the About page of utter's window tells you when there is a newer
+version. To update, run the install command again. If you cloned utter yourself, run this in that
 folder instead. Either way, utter restarts if it is running:
 
 ```sh
@@ -164,7 +172,8 @@ dictations):
 utter uninstall
 ```
 
-It lists what goes and asks first. You do not need the cloned folder for it.
+It lists what goes and asks first. You do not need the cloned folder for it. The About page
+of utter's window can do the same.
 
 ## Building and checking
 
