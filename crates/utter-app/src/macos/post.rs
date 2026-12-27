@@ -21,8 +21,8 @@ static ASKED: AtomicBool = AtomicBool::new(false);
 /// What became of a paste, for the menu and the offer to add the app.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Went {
-    /// ⌘V was sent.
-    Sent,
+    /// ⌘V was sent. With the app in front, if the user chose it ("Choose Apps").
+    Sent(Option<App>),
     /// utter may not press keys in this app (`None`: no app utter could offer to add).
     NotIn(Option<App>),
 }
@@ -40,8 +40,8 @@ impl Keys {
     }
 
     /// Where utter may press keys now. Asked for each paste: the user can change it any
-    /// time. Notes the app in front when the answer is no.
-    fn reach(&self) -> Reach {
+    /// time. With the app in front, unless the answer is everywhere.
+    fn reach() -> (Reach, Option<App>) {
         let mut front = None;
         let reach = Reach::of(objc2_core_graphics::CGPreflightPostEventAccess(), || {
             front = objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication();
@@ -50,25 +50,24 @@ impl Keys {
                 .and_then(|app| app.bundleIdentifier())
                 .is_some_and(|id| app_access::this_app(&id))
         });
-        if reach == Reach::No {
-            let app = front.and_then(|app| {
-                let name = app.localizedName().map(|n| n.to_string());
-                App::new(
-                    &app.bundleIdentifier()?.to_string(),
-                    &name.unwrap_or_default(),
-                )
-            });
-            self.went.replace(Some(Went::NotIn(app)));
-        }
-        reach
+        let app = front.and_then(|app| {
+            let name = app.localizedName().map(|n| n.to_string());
+            App::new(
+                &app.bundleIdentifier()?.to_string(),
+                &name.unwrap_or_default(),
+            )
+        });
+        (reach, app)
     }
 }
 
 impl Poster for Keys {
     fn may_post(&self) -> bool {
-        if self.reach() != Reach::No {
+        let (reach, app) = Self::reach();
+        if reach != Reach::No {
             return true;
         }
+        self.went.replace(Some(Went::NotIn(app)));
         // The first time typing is needed: macOS's prompt, once per run. This dictation
         // goes to the clipboard; the next ones are typed once access is given. Not when
         // the user chose some apps and this is not one of them.
@@ -99,14 +98,19 @@ impl Poster for Keys {
         }
         // Keys sent the usual way (HID) never reach an app allowed by "Choose Apps"; sent
         // to the login session they do (device test, 2026-12-24).
-        let to = match self.reach() {
+        let (reach, app) = Self::reach();
+        let to = match reach {
             Reach::Everywhere => CGEventTapLocation::HID,
             Reach::ThisApp => CGEventTapLocation::Session,
-            Reach::No => return Press::NotAllowed, // the user moved to another app just now
+            Reach::No => {
+                // The user moved to another app just now.
+                self.went.replace(Some(Went::NotIn(app)));
+                return Press::NotAllowed;
+            }
         };
         down.post(to);
         up.post(to);
-        self.went.replace(Some(Went::Sent));
+        self.went.replace(Some(Went::Sent(app)));
         Press::Sent
     }
 }
