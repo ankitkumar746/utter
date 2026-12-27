@@ -299,6 +299,19 @@ impl<O: Outside> RealDaemon<O> {
         }
     }
 
+    /// What went wrong, once everything that was started has ended: for a process that opens
+    /// no window to show it in.
+    pub fn last_failure(&mut self) -> Option<String> {
+        self.wait();
+        lock(&self.now).failed.take()
+    }
+
+    fn wait(&mut self) {
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+
     fn ask_health(&self) -> Result<Reply, ClientError> {
         Client::with_token(self.home.socket(), None).get("/v1/health", QUICK)
     }
@@ -664,9 +677,7 @@ impl<O: Outside> Daemon for RealDaemon<O> {
 impl<O: Outside> Drop for RealDaemon<O> {
     fn drop(&mut self) {
         self.stop_download.store(true, Ordering::Relaxed);
-        for thread in self.threads.drain(..) {
-            let _ = thread.join();
-        }
+        self.wait();
     }
 }
 
@@ -1054,6 +1065,15 @@ mod tests {
         answering(&d.home, ready(), serde_json::json!({}));
         d.start_if_stopped();
         assert!(d.threads.is_empty() && log(&d).is_empty());
+
+        // One that did not start is told, also when no window of this process shows it.
+        let (_dir, mut d) = daemon(Stub {
+            refuse: true,
+            ..Stub::default()
+        });
+        d.start_if_stopped();
+        assert!(d.last_failure().is_some());
+        assert!(d.last_failure().is_none(), "told once");
 
         // Setup starts it at its end.
         let dir = tempfile::tempdir().expect("dir");

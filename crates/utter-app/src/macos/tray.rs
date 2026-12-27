@@ -93,8 +93,10 @@ pub(super) fn open_window(page: Option<Section>) {
     let waiting = std::thread::Builder::new()
         .name("utter-open".into())
         .spawn(move || {
-            if let Err(e) = open.status() {
-                eprintln!("utter: could not open the window ({e})");
+            if let Err(text) = crate::window::open::finished(&mut open) {
+                eprintln!("{text}");
+                // The menu is closed by now, and nobody sees this process's output.
+                utter_daemon::notify::Notifier::Osascript.show(&text, None);
             }
         });
     if let Err(e) = waiting {

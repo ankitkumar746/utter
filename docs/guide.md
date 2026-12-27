@@ -35,7 +35,9 @@ cd utter
    fails;
 4. signs utter. macOS opens a window that asks for the password you just chose. Then it puts
    `utter.app` in your Applications folder, and adds the `utter` command;
-5. starts `utter setup` (below), and says at the end which version is now installed.
+5. opens utter's window, which goes through the setup, and says which version is now
+   installed. If you close the window, open utter from your Applications folder to go on.
+   Over SSH, or if the window does not open, it runs `utter setup` (below) instead.
 
 If something stops it, solve what it says and run `./install.sh` again. What is already done
 is skipped.
@@ -79,13 +81,14 @@ again.
   line to run so that `utter` is found. It never replaces another program called `utter`.
 - Older versions put the app in `~/Applications`. An update moves it, and leaves one copy.
 
-**What `utter setup` does.** It makes `~/.utter` (private to you) and a client token for the
-`utter` command itself. Then it goes through:
+**What the setup does.** The window and `utter setup` in the Terminal take the same steps.
+Setup makes `~/.utter` (private to you) and a client token for the `utter` command itself.
+Then it goes through:
 
 1. **Permissions**, one at a time: you switch utter on in System Settings for Input
    Monitoring, allow the microphone in macOS's window, and allow [pasting](#pasting) if you
-   want it. Press Return for each, or `s` to skip it. Setup checks that each one worked, and
-   asks at most three times.
+   want it. Each one can be skipped, and setup checks that it worked. In the Terminal, press
+   Return for each, or `s` to skip it; it asks at most three times.
 2. **Speech model.** One question: whether you accept the licences and want the download.
    utter then uses that model. A correct file already in `~/.utter/models` is used without
    downloading.

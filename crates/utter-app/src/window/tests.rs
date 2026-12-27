@@ -1077,6 +1077,42 @@ fn a_late_failure_is_shown_until_the_next_click() {
     assert_eq!(shown, [None, Some("the disk is full".into()), None]);
 }
 
+/// While nobody can see the window it does not ask utter, so what it knows may be old.
+#[test]
+fn opening_the_app_again_starts_an_utter_that_stopped_unseen() {
+    let (_, acts, _) = served("", vec![Job::Watch(false), Job::Opened]);
+    assert_eq!(acts, [Action::Start]);
+
+    /// `Spy`, in another state.
+    struct In(State, Spy);
+    impl Daemon for In {
+        fn state(&self) -> State {
+            self.0.clone()
+        }
+        fn act(&mut self, action: Action) -> Result<(), String> {
+            self.1.act(action)
+        }
+    }
+    let usual = TrialDaemon::default().state();
+    let stopped = |s: State| State {
+        run: Run::Stopped,
+        ..s
+    };
+    let setup = TrialDaemon::pretending(Pretend::SetupModel).state();
+    let removing = TrialDaemon::pretending(Pretend::Removing).state();
+    assert!(setup.setup.is_some() && removing.removal.is_some());
+    for state in [usual, stopped(setup), stopped(removing)] {
+        let dir = tempfile::tempdir().expect("dir");
+        let (tx, rx) = mpsc::channel();
+        tx.send(Job::Opened).expect("send");
+        drop(tx);
+        let spy = Spy::default();
+        let file = dir.path().join("config.toml");
+        serve(&rx, &file, In(state, spy.clone()), &mut |_| {}, &mut |_| {});
+        assert!(spy.0.lock().expect("lock").is_empty());
+    }
+}
+
 #[test]
 fn a_refused_action_is_shown() {
     let (shown, acts, _) = served("", vec![Job::Act(Action::Stop)]);

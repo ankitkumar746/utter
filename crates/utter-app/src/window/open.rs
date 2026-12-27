@@ -18,6 +18,18 @@ pub fn command(exe: &Path, page: Option<Section>) -> Command {
     command
 }
 
+/// Runs `open` to its end; `Err` tells the user that no window came.
+pub fn finished(open: &mut Command) -> Result<(), String> {
+    let why = match open.status() {
+        Ok(status) if status.success() => return Ok(()),
+        Ok(status) => status.to_string(),
+        Err(e) => e.to_string(),
+    };
+    Err(format!(
+        "utter could not open its window ({why}). Is utter.app still in your Applications folder?"
+    ))
+}
+
 fn window(exe: &Path) -> Command {
     let app = exe.ancestors().nth(3).filter(|app| {
         app.extension().is_some_and(|e| e == "app") && exe.starts_with(app.join("Contents/MacOS"))
@@ -68,6 +80,18 @@ mod tests {
     fn a_development_build_is_started_directly() {
         for exe in ["/src/target/release/utter", "/x.app/utter", "/utter"] {
             assert_eq!(words(exe, None), [exe, "window"]);
+        }
+    }
+
+    #[test]
+    fn a_window_that_did_not_open_is_noticed() {
+        assert_eq!(finished(&mut Command::new("/usr/bin/true")), Ok(()));
+        for program in ["/usr/bin/false", "/no/such/program"] {
+            let said = finished(&mut Command::new(program)).expect_err(program);
+            assert!(
+                said.starts_with("utter could not open its window"),
+                "{said}"
+            );
         }
     }
 
