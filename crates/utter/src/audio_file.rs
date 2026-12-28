@@ -258,11 +258,16 @@ impl Handle {
 }
 
 /// One sample from those of all channels: the mean of two. With more (a film's sound, mostly
-/// silent but for the voice in the middle), also half the sum, so the voice stays loud enough.
+/// silent but for the voice in the middle) the sum is divided by less, so the voice stays loud
+/// enough; by the square root, so the same voice on all of them hardly goes out of range.
 fn mix(frame: &[f32]) -> i16 {
-    let mean = frame.iter().sum::<f32>() / frame.len().min(2) as f32;
+    let by = match frame.len() {
+        few @ 0..=2 => few as f32,
+        many => (many as f32).sqrt(),
+    };
+    let mixed = frame.iter().sum::<f32>() / by;
     // `as` keeps what is out of range at the ends, and makes silence of not-a-number.
-    (mean * 32_768.0).round() as i16
+    (mixed * 32_768.0).round() as i16
 }
 
 #[cfg(test)]
@@ -392,7 +397,8 @@ mod tests {
 
     #[test]
     fn a_voice_on_one_of_six_channels_stays_loud() {
-        assert_eq!(mix(&[0.0, 0.0, 0.5, 0.0, 0.0, 0.0]), 8_192);
+        assert_eq!(mix(&[0.0, 0.0, 0.5, 0.0]), 8_192);
+        assert!(mix(&[0.4; 6]) < i16::MAX, "the same voice on all of them");
         assert_eq!(mix(&[0.9; 6]), i16::MAX);
     }
 

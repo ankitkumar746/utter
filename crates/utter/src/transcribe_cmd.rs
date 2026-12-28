@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use signal_hook::consts::SIGINT;
 use utter_core::wav::wav_bytes;
 use utter_engine::prep::{FIRST_CUT_NEEDS, first_cut};
 
@@ -524,25 +525,29 @@ fn missing_text(reply: &Value) -> Option<String> {
 /// keeps its model; a second one ends the program at once.
 pub fn stop_on_ctrl_c(notes: bool) -> std::io::Result<Arc<AtomicBool>> {
     let stop = Arc::new(AtomicBool::new(false));
-    let seen = stop.clone();
-    let signals = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .build()?;
-    std::thread::spawn(move || {
-        signals.block_on(async {
-            if tokio::signal::ctrl_c().await.is_err() {
-                return;
-            }
-            seen.store(true, Ordering::Relaxed);
-            if notes {
+    // In this order: the first looks at the flag before the second sets it.
+    signal_hook::flag::register_conditional_default(SIGINT, stop.clone())?;
+    signal_hook::flag::register(SIGINT, stop.clone())?;
+    if notes {
+        let mut signals = signal_hook::iterator::Signals::new([SIGINT])?;
+        std::thread::spawn(move || {
+            if signals.forever().next().is_some() {
                 eprintln!("\nStopping after this piece; Ctrl-C again stops at once.");
             }
-            if tokio::signal::ctrl_c().await.is_ok() {
-                std::process::exit(130);
-            }
         });
-    });
+    }
     Ok(stop)
+}
+
+/// Ends the program as Ctrl-C does, once its text is written: a shell goes on with a loop over
+/// many files unless the program itself was ended by the signal.
+pub fn end_by_ctrl_c(done: Result<(), CmdError>, io: &mut Out<'_>) -> Result<(), CmdError> {
+    if let Err(CmdError(why)) = &done {
+        writeln!(io.err, "utter: {why}")?;
+    }
+    io.out.flush()?;
+    signal_hook::low_level::emulate_default_handler(SIGINT)?;
+    done
 }
 
 #[cfg(test)]

@@ -561,7 +561,11 @@ fn main() -> ExitCode {
                 no_keep,
                 json,
             };
-            transcribe_cmd::transcribe(&client, &file, &opts, io)
+            let done = transcribe_cmd::transcribe(&client, &file, &opts, io);
+            if opts.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return transcribe_cmd::end_by_ctrl_c(done, io);
+            }
+            done
         }),
         None => {
             let facts = utter_app::handover::Facts {
