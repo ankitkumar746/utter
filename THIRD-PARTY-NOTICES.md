@@ -22,6 +22,15 @@ into the `utter` program for its self-test:
   utterances with 0.3 s of silence between them; transcripts kept as published.
 - Provided without warranties; see the licence.
 
+## LibriSpeech (file format test clips)
+
+`crates/utter/tests/audio/` holds 1.5 seconds of test-clean utterance 1995-1836-0004 in seven
+formats, used only by utter's tests (not built into the program).
+
+- Source and licence: as above (LibriSpeech ASR corpus, <https://www.openslr.org/12>, CC BY 4.0).
+- Changes: cut to 1.5 seconds; converted to AIFF, FLAC, M4A, MP3, MP4 (with a black picture), OGG
+  and Opus.
+
 ## LibriSpeech (golden test clips)
 
 `tests/golden/public/` holds 27 clips from the LibriSpeech ASR corpus, test-clean

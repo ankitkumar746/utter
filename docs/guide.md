@@ -356,11 +356,23 @@ again on the next request.
 ## Transcribing a file
 
 ```sh
-utter transcribe recording.wav            # prints the text
-utter transcribe recording.wav --json     # the full reply
+utter transcribe talk.m4a                 # prints the text
+utter transcribe talk.m4a -o notes.txt    # saves it in a new file
+utter transcribe talk.m4a --json          # the full reply
 ```
 
-The file must be a WAV, 16 kHz, mono, 16-bit, at most 10 MB (about 5 minutes).
+utter reads M4A, MP3, FLAC, OGG, Opus, WAV and AIFF files, and the sound of MP4 and MOV videos,
+of any length. It cannot read WebM, MKV or WMA. A stereo recording is mixed to one channel, so a
+voice on one side only is heard too.
+
+The file is read a piece at a time, up to 30 seconds each, cut where it is quiet. Nothing is
+written to disk but the text. The text appears as utter writes it, and Ctrl-C stops. You can
+dictate meanwhile: your dictation goes in between two pieces, and so do requests from other
+apps. 17 minutes of sound take about 50 seconds on a MacBook with an A18 Pro chip.
+
+`-o` never overwrites a file that has something in it. If the work stops on the way, the text so
+far is kept, and utter says how far it came.
+
 `--lang` and `--no-trim` change one request. utter never keeps recordings sent by
 `utter transcribe` or other apps (`--no-keep` is still accepted and changes nothing).
 
