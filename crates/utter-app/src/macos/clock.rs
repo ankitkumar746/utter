@@ -55,6 +55,8 @@ mod tests {
         let days = days_and_times(&[since, old]);
         assert!(days[0].contains(&time), "{} {time}", days[0]);
         assert!(days[1].contains("2001"), "{}", days[1]);
-        assert!(!days[0].contains("20"), "a word for today: {}", days[0]);
+        // Without the time: "Today at 7:20 AM" has a 20 that is no year.
+        let day = days[0].replace(&time, "");
+        assert!(!day.contains("20"), "a word for today: {}", days[0]);
     }
 }

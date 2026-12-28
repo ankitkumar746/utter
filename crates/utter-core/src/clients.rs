@@ -25,6 +25,13 @@ const TOKEN_SUFFIX: &str = ".token";
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ClientName(String);
 
+impl ClientName {
+    /// Whether this is the `utter` command's own token (also used by utter's window).
+    pub fn is_command(&self) -> bool {
+        self.0 == "cli"
+    }
+}
+
 /// The name utter's own dictations are kept and logged under (no token can use it).
 pub fn reserved() -> ClientName {
     ClientName(RESERVED.to_owned())

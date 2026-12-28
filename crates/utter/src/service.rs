@@ -18,6 +18,25 @@ pub const LABEL: &str = "local.utter";
 pub const START_WAIT: Duration = Duration::from_secs(15);
 /// How long `stop` waits for utter to go (the 15 s job grace, plus margin).
 const STOP_WAIT: Duration = Duration::from_secs(35);
+/// launchd's error file is cut when it is larger than this,
+const ERROR_FILE_MAX: u64 = 1 << 20;
+/// to its last part (all that `utter doctor` reads).
+const ERROR_FILE_KEPT: u64 = 64 << 10;
+
+/// Before utter runs under launchd: its error file, which launchd only ever adds to, is
+/// cut to its end when it has grown long.
+pub fn shorten_error_file(home: &UtterHome) {
+    // Only when this process adds to the file at its end, as launchd opens it.
+    let appends = rustix::fs::fcntl_getfl(std::io::stderr())
+        .is_ok_and(|flags| flags.contains(rustix::fs::OFlags::APPEND));
+    if appends {
+        let _ = utter_core::logfile::shorten(
+            &home.logs_dir().join("stderr.log"),
+            ERROR_FILE_MAX,
+            ERROR_FILE_KEPT,
+        );
+    }
+}
 
 /// Runs `launchctl`.
 pub trait Launchd {
