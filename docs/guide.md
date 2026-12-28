@@ -9,6 +9,7 @@ version; app authors want [integration.md](integration.md).
 - [Dictation](#dictation)
 - [Running utter](#running-utter)
 - [Transcribing a file](#transcribing-a-file)
+- [Your word list](#your-word-list)
 - [Settings](#settings)
 - [Apps](#apps)
 - [Kept recordings and the log](#kept-recordings-and-the-log)
@@ -163,10 +164,11 @@ appears over SSH, or for a development home (`UTTER_HOME`).
 
 **Open utter…** in the menu, opening utter.app, or `utter window`, opens a window with
 utter's settings and state, your models, permissions and last dictations. It is a separate, short-lived part
-of utter: dictation goes on without it, and closing it stops only a model download that it
-started. While it is open, utter has an icon in the Dock.
+of utter: dictation goes on without it, and closing it stops only a model download or a
+[recording](#in-the-window) that it started. While it is open, utter has an icon in the Dock.
 
 - **General** and **Dictation**: start at login, sounds, the capsule, the trigger key.
+- **Recordings**: [turns a sound or video file into text](#in-the-window).
 - **Words**: [your word list](#your-word-list).
 - **Model**: which model is used, and downloading one.
 - **Privacy & History**: the permissions, and your last dictations.
@@ -393,6 +395,25 @@ When utter hears speech but gets no text for it, a line after the text says wher
 `Text may be missing at 0:00–0:30.` The line is not part of the text: it stays in the Terminal
 when you save the text with `> notes.txt`. Words lost in the middle of a passage that has text
 are not noticed.
+
+### In the window
+
+The **Recordings** page of utter's window does the same without the Terminal. Drop a file on the
+window or click **Choose…**, then **Start**. The text appears on the page while utter works.
+
+- **Stop** ends after the piece utter is working on; **Resume** goes on from there. **Cancel**
+  gives up: nothing is saved, and the text so far stays on the page to copy.
+- **When done** says what happens with the finished text: save it to a file (as set at first), copy
+  it to the clipboard, or both.
+- A saved text gets the recording's name (`meeting.m4a` becomes `meeting.txt`) in the folder
+  **Documents/utter**, or another one that you choose. An existing file is never overwritten: the
+  new one gets a number.
+- The page takes one file at a time. Closing the window ends the work; utter asks first if a text
+  would be lost.
+- The Mac does not go to sleep by itself while a recording is worked on.
+
+The time it takes is a rough guess. utter keeps neither the recording nor its text in its own
+folder or in its history.
 
 ## Your word list
 
