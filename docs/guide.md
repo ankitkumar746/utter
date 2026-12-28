@@ -400,7 +400,8 @@ For names and terms utter keeps getting wrong. This is a beta: it is new and may
 
 In [the window](#utters-window), open **Words** and type the right word, such as `kubectl`. Then click
 the second field, hold your dictation key and say the word: utter writes there what it hears, such
-as "Cube control". You can also type that yourself. From then on you get `kubectl`.
+as "Cube control". (If the capsule says "Copied", press ⌘V: macOS lets utter paste only into [apps you
+chose](#pasting).) You can also type that yourself. From then on you get `kubectl`.
 
 The same in the Terminal, first what utter hears, then the right word:
 
