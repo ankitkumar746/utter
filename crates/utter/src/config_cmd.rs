@@ -22,7 +22,7 @@ fn setting(key: &str) -> Result<&'static config::Setting, CmdError> {
 }
 
 /// The settings now in force (defaults for what the file leaves out).
-fn current(home: &UtterHome) -> Result<Config, CmdError> {
+pub fn current(home: &UtterHome) -> Result<Config, CmdError> {
     let path = home.config_file();
     let text = config::read_settings_text(&path)
         .map_err(|e| CmdError(format!("{}: {e}", path.display())))?;

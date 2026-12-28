@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use utter_core::models;
 
+use super::recording::{Order, Phase, Recording, Saved};
 use super::removal::{Removal, Rest};
 use super::setup::{Progress, Seen, Setup, Step, ThisMac};
 use super::{
@@ -73,6 +74,18 @@ pub enum Pretend {
     SetupTry,
     /// It worked.
     SetupWorked,
+    /// A recording was chosen.
+    RecordingReady,
+    /// It is being transcribed.
+    RecordingRunning,
+    /// It was stopped.
+    RecordingStopped,
+    /// It was given up.
+    RecordingCancelled,
+    /// It is done.
+    RecordingDone,
+    /// The same, but the text could not be saved.
+    RecordingNotSaved,
     /// Uninstalling goes on.
     Removing,
     /// utter was uninstalled.
@@ -99,6 +112,42 @@ impl Pretend {
         Pretend::SetupWorked,
     ];
 }
+
+/// A pretended recording of 42 minutes.
+fn recording(phase: Phase) -> Recording {
+    let text = [
+        "Good morning, everyone. Let us start with the plan for the spring release. The first \
+         point is the budget, and then we look at the open questions from last week.",
+        "The tests are nearly done. Two of them still need a second look, and I would like to \
+         have that settled before Thursday.",
+        "Thank you all. We meet again on Monday at ten.",
+    ];
+    let length = 42 * 60_000;
+    let (at_ms, paragraphs) = match phase {
+        Phase::Ready => (0, 0),
+        Phase::Done { .. } => (length, 3),
+        _ => (length * 30 / 100, 2),
+    };
+    Recording {
+        length_ms: Some(length),
+        at_ms,
+        phase,
+        text: text.into_iter().take(paragraphs).map(Into::into).collect(),
+        ..Recording::new("meeting.m4a".into())
+    }
+}
+
+fn saved() -> Option<Saved> {
+    Some(Saved {
+        path: "/Users/you/Documents/utter/meeting.txt".into(),
+        shown: "~/Documents/utter/meeting.txt".into(),
+    })
+}
+
+const RUNNING: Phase = Phase::Running {
+    waiting: false,
+    stopping: false,
+};
 
 /// The stand-in.
 #[derive(Debug)]
@@ -245,6 +294,7 @@ impl Default for TrialDaemon {
                 chosen_apps: true,
                 setup: None,
                 removal: None,
+                recording: None,
             },
             asked: None,
             checked: None,
@@ -291,6 +341,27 @@ impl TrialDaemon {
                     keys: Grant::NotAsked,
                     paste: Grant::NotAsked,
                 };
+            }
+            Pretend::RecordingReady => d.state.recording = Some(recording(Phase::Ready)),
+            Pretend::RecordingRunning => d.state.recording = Some(recording(RUNNING)),
+            Pretend::RecordingStopped => d.state.recording = Some(recording(Phase::Stopped)),
+            Pretend::RecordingCancelled => d.state.recording = Some(recording(Phase::Cancelled)),
+            Pretend::RecordingDone => {
+                let phase = Phase::Done {
+                    saved: saved(),
+                    cut: false,
+                };
+                d.state.recording = Some(recording(phase));
+            }
+            Pretend::RecordingNotSaved => {
+                let phase = Phase::Done {
+                    saved: None,
+                    cut: false,
+                };
+                d.state.recording = Some(Recording {
+                    trouble: Some("This is pretended: the disk is full.".into()),
+                    ..recording(phase)
+                });
             }
             // Until the window is closed.
             Pretend::Removing => d.state.removal = Some(Removal::Running),
@@ -458,6 +529,17 @@ impl Daemon for TrialDaemon {
         state
     }
 
+    fn open_recording(&mut self, file: PathBuf) -> Result<(), String> {
+        eprintln!("utter window (trial): a recording was chosen; it is not read");
+        self.settle();
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        self.state.recording = Some(Recording {
+            name: name.into_owned(),
+            ..recording(Phase::Ready)
+        });
+        Ok(())
+    }
+
     fn act(&mut self, action: Action) -> Result<(), String> {
         eprintln!("utter window (trial): {action:?} asked for; nothing done");
         self.settle();
@@ -512,6 +594,24 @@ impl Daemon for TrialDaemon {
             Action::CheckUp => self.checked = Some(Instant::now()),
             Action::Uninstall { keychain } => {
                 self.removing = Some((Instant::now(), rest(keychain)));
+            }
+            Action::Recording(order) => {
+                if let Some(r) = &mut state.recording {
+                    match order {
+                        Order::Go => *r = recording(RUNNING),
+                        Order::Stop => r.phase = Phase::Stopped,
+                        Order::Cancel => r.phase = Phase::Cancelled,
+                        Order::Copy => r.copied = true,
+                        Order::Show => {}
+                        Order::Save => {
+                            r.trouble = None;
+                            r.phase = Phase::Done {
+                                saved: saved(),
+                                cut: false,
+                            };
+                        }
+                    }
+                }
             }
             Action::Copy(_)
             | Action::CopyUpdateLines

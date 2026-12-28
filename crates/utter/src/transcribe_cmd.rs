@@ -64,6 +64,8 @@ pub struct Opts {
     pub no_trim: bool,
     /// `--no-keep`.
     pub no_keep: bool,
+    /// Wait for a busy or loading utter from the start, not only once the file is under way.
+    pub patient: bool,
     /// `--json`.
     pub json: bool,
     /// What to tell meanwhile.
@@ -165,7 +167,7 @@ fn write_text(
         _ => {}
     }
     let mut at_ms = 0;
-    let done = each_piece(client, sound, opts, |step| {
+    let done = each_piece(client, &mut Pieces::new(sound), opts, |step| {
         let (end_ms, reply) = match step {
             Step::Done { end_ms, reply } => (end_ms, reply),
             Step::Waiting => {
@@ -258,7 +260,7 @@ fn progress(err: &mut dyn Write, at_ms: u64, length_ms: Option<u64>) -> std::io:
 }
 
 /// What happens while a file is worked on.
-enum Step {
+pub enum Step {
     /// utter is busy with something else.
     Waiting,
     /// A piece is done, up to `end_ms` of the file.
@@ -266,33 +268,55 @@ enum Step {
 }
 
 /// Why the work on a file ended early.
-struct Stopped {
+pub struct Stopped {
     /// How much of the sound was done.
-    at_ms: u64,
-    why: CmdError,
+    pub at_ms: u64,
+    /// The reason, for people.
+    pub why: CmdError,
+    /// What kind of reason it is.
+    pub cause: Cause,
     /// utter's reply, when it was one that stopped it.
     reply: Value,
 }
 
+/// The kinds of reasons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cause {
+    /// [`Opts::stop`] was set.
+    Asked,
+    /// utter, or the way to it. The piece it was about is sent again if the work goes on.
+    Utter,
+    /// Nothing more can be read from the file.
+    File,
+}
+
 /// Sends `sound` piece by piece and hands over each piece's end and reply, whose times count
-/// from the start of the file.
-fn each_piece(
+/// from the start of the file. After it was stopped it can be called again with the same
+/// `pieces`: it goes on with the first one that is not done.
+pub fn each_piece(
     client: &Client,
-    sound: AudioFile,
+    pieces: &mut Pieces,
     opts: &Opts,
     mut on: impl FnMut(Step) -> Result<(), CmdError>,
 ) -> Result<(), Stopped> {
     let options = options(opts);
     let by_user = || opts.stop.load(Ordering::Relaxed);
-    let mut pieces = Pieces::new(sound);
-    let mut at_ms = 0;
-    while let Some(samples) = pieces.next() {
-        let stopped = |why: CmdError, reply: Value| Stopped { at_ms, why, reply };
-        let ctrl_c = || stopped(CmdError("you pressed Ctrl-C".into()), Value::Null);
+    while let Some(samples) = pieces.now() {
+        let wav = wav_bytes(samples);
+        let at_ms = pieces.done_ms();
+        let stopped = |why: CmdError, reply: Value| Stopped {
+            at_ms,
+            why,
+            cause: Cause::Utter,
+            reply,
+        };
+        let ctrl_c = || Stopped {
+            cause: Cause::Asked,
+            ..stopped(CmdError("you pressed Ctrl-C".into()), Value::Null)
+        };
         if by_user() {
             return Err(ctrl_c());
         }
-        let wav = wav_bytes(&samples);
         let mut loading_since = None;
         let mut reply = loop {
             let reply = client
@@ -300,7 +324,7 @@ fn each_piece(
                 .map_err(|e| stopped(e.into(), Value::Null))?;
             // Once a file is under way it is not given up because utter is busy or loads its
             // model again.
-            if at_ms == 0 || !passes_by_itself(&reply, &mut loading_since) {
+            if (at_ms == 0 && !opts.patient) || !passes_by_itself(&reply, &mut loading_since) {
                 break reply;
             }
             on(Step::Waiting).map_err(|e| stopped(e, Value::Null))?;
@@ -322,11 +346,11 @@ fn each_piece(
             return Err(stopped(CmdError(why.into()), Value::Null));
         }
         shift_gaps(&mut reply.body, at_ms);
-        let end_ms = pieces.sent_ms();
-        let reply = reply.body;
+        pieces.finish();
+        let (end_ms, reply) = (pieces.done_ms(), reply.body);
         on(Step::Done { end_ms, reply }).map_err(|e| stopped(e, Value::Null))?;
-        at_ms = end_ms;
     }
+    let at_ms = pieces.done_ms();
     let why = match (pieces.damaged, at_ms) {
         (true, 0) => "the file is damaged: utter found no sound in it",
         (true, _) => "the file is damaged or cut off from there on",
@@ -336,39 +360,59 @@ fn each_piece(
     Err(Stopped {
         at_ms,
         why: CmdError(why.into()),
+        cause: Cause::File,
         reply: Value::Null,
     })
 }
 
 /// A sound file in pieces, read as they are needed.
-struct Pieces {
+pub struct Pieces {
     sound: AudioFile,
-    /// Read and not yet given out.
+    /// Read and not yet in a piece.
     ahead: Vec<i16>,
-    sent: usize,
+    /// The piece to work on; empty: the next one is still to be made.
+    now: Vec<i16>,
+    /// Samples in the pieces before it.
+    done: usize,
     ended: bool,
     /// Reading ended with an error.
     damaged: bool,
 }
 
 impl Pieces {
-    fn new(sound: AudioFile) -> Pieces {
+    /// From the beginning of `sound`.
+    pub fn new(sound: AudioFile) -> Pieces {
         Pieces {
             sound,
             ahead: Vec::new(),
-            sent: 0,
+            now: Vec::new(),
+            done: 0,
             ended: false,
             damaged: false,
         }
     }
 
-    /// The sound given out so far, in milliseconds.
-    fn sent_ms(&self) -> u64 {
-        (self.sent * 1_000 / RATE) as u64
+    /// The sound of the pieces that are done, in milliseconds.
+    fn done_ms(&self) -> u64 {
+        (self.done * 1_000 / RATE) as u64
     }
 
-    /// The next piece; `None` at the end, or where the file is damaged.
-    fn next(&mut self) -> Option<Vec<i16>> {
+    /// The piece to work on is done.
+    fn finish(&mut self) {
+        self.done += self.now.len();
+        self.now.clear();
+    }
+
+    /// The piece to work on, the same one until it is done; `None` at the end, or where the
+    /// file is damaged.
+    fn now(&mut self) -> Option<&[i16]> {
+        if self.now.is_empty() {
+            self.cut();
+        }
+        (!self.now.is_empty()).then_some(&self.now)
+    }
+
+    fn cut(&mut self) {
         while !self.ended && self.ahead.len() < FIRST_CUT_NEEDS {
             match self.sound.read(&mut self.ahead) {
                 Ok(more) => self.ended = !more,
@@ -382,8 +426,7 @@ impl Pieces {
             .map(|&s| f32::from(s) / 32_768.0)
             .collect();
         let len = first_cut(&audio).unwrap_or(audio.len());
-        self.sent += len;
-        (len > 0).then(|| self.ahead.drain(..len).collect())
+        self.now = self.ahead.drain(..len).collect();
     }
 }
 
@@ -435,14 +478,15 @@ fn shift_gaps(reply: &mut Value, by_ms: u64) {
 
 /// The replies for all pieces, as one.
 #[derive(Default)]
-struct Whole {
+pub struct Whole {
     pieces: usize,
     /// The first reply, with what the others add.
     reply: Value,
 }
 
 impl Whole {
-    fn add(&mut self, reply: Value) {
+    /// Adds the next piece's.
+    pub fn add(&mut self, reply: Value) {
         self.pieces += 1;
         if self.pieces == 1 {
             self.reply = reply;
@@ -480,7 +524,8 @@ impl Whole {
         all["gaps"] = json!(gaps);
     }
 
-    fn reply(&self) -> Value {
+    /// All of them so far.
+    pub fn reply(&self) -> Value {
         if self.pieces == 0 {
             json!({})
         } else {
@@ -499,7 +544,7 @@ fn clock(secs: u64) -> String {
 }
 
 /// Tells the user where text may be missing in the reply; `None` when nothing seems to be.
-fn missing_text(reply: &Value) -> Option<String> {
+pub fn missing_text(reply: &Value) -> Option<String> {
     let places: Vec<String> = reply["gaps"]
         .as_array()
         .into_iter()
@@ -554,4 +599,4 @@ pub fn end_by_ctrl_c(done: Result<(), CmdError>, io: &mut Out<'_>) -> Result<(),
 }
 
 #[cfg(test)]
-mod tests;
+pub mod tests;

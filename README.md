@@ -74,6 +74,8 @@ utter transcribe tests/golden/public/1284-1181-0007.wav
 she poured into the dish a quantity from each of these bottles.
 ```
 
+Prefer no Terminal? Drop the file on the **Recordings** page of utter's window.
+
 The first request loads the model (a few seconds); after that, replies are quick.
 
 ## Using utter
@@ -82,7 +84,7 @@ The first request loads the model (a few seconds); after that, replies are quick
 
 | Command | What it does |
 |---|---|
-| `utter window` | Opens utter's window: settings, models, permissions, last dictations |
+| `utter window` | Opens utter's window: settings, models, permissions, last dictations, and turning recordings into text |
 | `utter status` | Whether utter is running, its model, memory and speed |
 | `utter transcribe talk.m4a` | Prints the text of a sound or video file of any length, and says where some may be missing (`-o notes.txt` saves it) |
 | `utter config list` / `utter config set <setting> <value>` | Shows or changes settings |
@@ -146,7 +148,7 @@ app; [openapi.json](docs/openapi.json) describes it for tools.
 
 ## Privacy and security
 
-- Recordings and text stay on your Mac; the log has times and lengths, never audio or text.
+- Recordings and text stay on your Mac, unless you save a text in a folder that iCloud copies; the log has times and lengths, never audio or text.
 - The microphone is open only while you dictate.
 - Only your macOS user can reach utter's socket, and each app needs a token you can revoke.
 - The speech worker runs in a macOS sandbox: no network, no access to your files, the

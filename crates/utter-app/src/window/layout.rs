@@ -1,6 +1,8 @@
 //! Where everything on a page goes: plain arithmetic, from the top left corner, in points.
 //! The sizes of texts and native controls come from a [`Ruler`].
 
+use std::sync::Arc;
+
 use super::setup::Tick;
 use super::{
     Action, Button, Control, Item, Link, Look, Mark, Number, Page, Press, Radio, Row, Sheet, Sub,
@@ -30,6 +32,8 @@ pub enum Style {
     Heading,
     /// A row's title.
     Body,
+    /// A recording's text, which can be selected.
+    Spoken,
     /// A row's title in bold.
     Strong,
     /// A row's title on one line, cut at the end.
@@ -74,10 +78,11 @@ pub enum Style {
 
 impl Style {
     /// Every style.
-    pub const ALL: [Style; 23] = [
+    pub const ALL: [Style; 24] = [
         Style::Title,
         Style::Heading,
         Style::Body,
+        Style::Spoken,
         Style::Strong,
         Style::OneLine,
         Style::Point,
@@ -291,6 +296,10 @@ const POINTS_PAD: f64 = 7.0;
 const POINT_GAP: f64 = 10.0;
 const CODE_PAD: (f64, f64) = (12.0, 8.0);
 const APP_ICON: f64 = 72.0;
+/// The bar's height, and the space above and below it.
+const BAR: (f64, f64) = (20.0, 6.0);
+/// The space between two paragraphs of a recording's text.
+const PARAGRAPH_GAP: f64 = 9.0;
 
 /// A field wide enough for its largest number.
 fn field(max: u32) -> (f64, f64) {
@@ -324,6 +333,13 @@ pub fn place(page: &Page, width: f64, ruler: &dyn Ruler) -> Placed {
                     y += BEFORE_HEADING;
                 }
                 y = p.points(points, y, room);
+            }
+            Item::Text(paragraphs) => {
+                if i > 0 {
+                    y += BEFORE_HEADING;
+                }
+                y += p.text(Style::Heading, "Text", LEFT + INSET, y, room - 2.0 * INSET);
+                y = p.paragraphs(paragraphs, y + AFTER_HEADING, room);
             }
             Item::App => y = p.app(y, room),
             Item::Note {
@@ -527,6 +543,21 @@ impl<'a> Placer<'a> {
         top + height.max(APP_ICON) + 2.0
     }
 
+    /// Puts a recording's text down, each paragraph as a text of its own: one text of many
+    /// pages would be one huge picture for macOS to keep. The y below it.
+    fn paragraphs(&mut self, paragraphs: &[Arc<str>], top: f64, width: f64) -> f64 {
+        let background = self.pieces.len();
+        let room = width - ROW_LEFT - ROW_RIGHT;
+        let mut y = top + ROW_PAD;
+        for (i, text) in paragraphs.iter().enumerate() {
+            if i > 0 {
+                y += PARAGRAPH_GAP;
+            }
+            y += self.text(Style::Spoken, text, self.left + ROW_LEFT, y, room);
+        }
+        self.background(background, top, width, y + ROW_PAD)
+    }
+
     /// Puts a group down; the y below it.
     fn group(&mut self, rows: &[Row], top: f64, width: f64) -> f64 {
         let background = self.pieces.len();
@@ -543,6 +574,11 @@ impl<'a> Placer<'a> {
 
     /// Puts a row down; its height.
     fn row(&mut self, row: &Row, y: f64, width: f64) -> f64 {
+        if let Control::Bar(percent) = row.control {
+            let size = (width - ROW_LEFT - ROW_RIGHT, BAR.0);
+            self.put(self.left + ROW_LEFT, y + BAR.1, size, Piece::Bar(percent));
+            return BAR.0 + 2.0 * BAR.1;
+        }
         let controls = self.controls(row);
         let widths = controls.iter().map(|((w, _), gap, _)| w + gap);
         let controls_width = widths.sum::<f64>();
@@ -640,7 +676,7 @@ impl<'a> Placer<'a> {
         };
         let sign = (SIGN, SIGN);
         match &row.control {
-            Control::Nothing => Vec::new(),
+            Control::Nothing | Control::Bar(_) => Vec::new(),
             Control::Buttons(buttons) => buttons
                 .iter()
                 .enumerate()

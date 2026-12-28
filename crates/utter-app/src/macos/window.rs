@@ -11,6 +11,8 @@
 #![allow(unsafe_code)]
 
 use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -26,22 +28,23 @@ use objc2::{
 use objc2_app_kit::{
     NSAccessibility, NSAlert, NSAlertFirstButtonReturn, NSAppearance, NSApplication,
     NSApplicationActivationOptions, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSApplicationOcclusionState, NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle,
-    NSBezierPath, NSBitmapImageFileType, NSButton, NSButtonType, NSCellImagePosition, NSColor,
-    NSColorSystemEffect, NSControl, NSControlSize, NSControlStateValueOn,
-    NSControlTextEditingDelegate, NSFont, NSFontAttributeName, NSForegroundColorAttributeName,
-    NSImage, NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSLineBreakMode,
-    NSPopUpButton, NSProgressIndicator, NSProgressIndicatorStyle, NSResponder, NSScrollElasticity,
-    NSScrollView, NSSplitViewController, NSSplitViewItem, NSStepper, NSSwitch, NSTableCellView,
-    NSTableColumn, NSTableView, NSTableViewDataSource, NSTableViewDelegate,
+    NSApplicationOcclusionState, NSApplicationTerminateReply, NSAutoresizingMaskOptions,
+    NSBackingStoreType, NSBezelStyle, NSBezierPath, NSBitmapImageFileType, NSButton, NSButtonType,
+    NSCellImagePosition, NSColor, NSColorSystemEffect, NSControl, NSControlSize,
+    NSControlStateValueOn, NSControlTextEditingDelegate, NSDragOperation, NSDraggingDestination,
+    NSDraggingInfo, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage,
+    NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSModalResponseOK,
+    NSOpenPanel, NSPopUpButton, NSProgressIndicator, NSProgressIndicatorStyle, NSResponder,
+    NSScrollElasticity, NSScrollView, NSSplitViewController, NSSplitViewItem, NSStepper, NSSwitch,
+    NSTableCellView, NSTableColumn, NSTableView, NSTableViewDataSource, NSTableViewDelegate,
     NSTableViewRowSizeStyle, NSTableViewStyle, NSTextAlignment, NSTextField, NSTextFieldDelegate,
-    NSToolbar, NSView, NSViewController, NSWindow, NSWindowOrderingMode, NSWindowStyleMask,
-    NSWindowTitleVisibility,
+    NSToolbar, NSView, NSViewController, NSWindow, NSWindowDelegate, NSWindowOrderingMode,
+    NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
-    NSAttributedString, NSData, NSDictionary, NSDistributedNotificationCenter, NSIndexSet,
+    NSArray, NSAttributedString, NSData, NSDictionary, NSDistributedNotificationCenter, NSIndexSet,
     NSMutableAttributedString, NSNotification, NSNotificationSuspensionBehavior, NSObject,
-    NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+    NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL,
 };
 use tray_icon::menu::{Menu, PredefinedMenuItem, Submenu};
 use utter_core::paths::UtterHome;
@@ -49,6 +52,7 @@ use utter_core::paths::UtterHome;
 use crate::window::layout::{
     Dot, Face, HEAD, Piece, Placed, Rect, Ruler, Style, TITLE, place, place_sheet, spans,
 };
+use crate::window::recording;
 use crate::window::removal;
 use crate::window::screen::{FOOT, place_as_sheet, place_foot, place_screen};
 use crate::window::setup::{self, Screen, Step};
@@ -86,6 +90,10 @@ const FOOT_TAG: isize = 4_000_000;
 const LAST_CHANGE: Duration = Duration::from_secs(60);
 /// Switches slide and the window becomes active before its picture is taken.
 const SETTLE: Duration = Duration::from_millis(1200);
+/// The value of `NSPasteboardTypeFileURL`, which is unsafe to read.
+const FILE_URL: &str = "public.file-url";
+/// The most sizes of texts that are remembered.
+const SIZES: usize = 5_000;
 
 /// Light or dark, instead of the Mac's own setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,6 +173,11 @@ pub fn run(daemon: impl Daemon + 'static, options: Options) -> Result<(), String
     let file = options.file.clone();
     let ui = Ui::new(mtm, menu, jobs, saved, options);
     app.setDelegate(Some(ProtocolObject::from_ref(&*ui.kit.target)));
+    // It is also asked about files that are dragged over the window.
+    ui.window
+        .setDelegate(Some(ProtocolObject::from_ref(&*ui.kit.target)));
+    let files = NSArray::from_retained_slice(&[NSString::from_str(FILE_URL)]);
+    ui.window.registerForDraggedTypes(&files);
     hear_requests(&ui.kit.target);
     UI.with(|slot| slot.set(ui).map_err(|_| "the window is already open"))?;
     // Last: other processes find the window by its Dock icon, and may ask it for a page.
@@ -495,6 +508,10 @@ struct Ui {
     saved: Receiver<()>,
     options: Options,
     open: Cell<bool>,
+    /// Whether to lose a recording's text is being asked, because the window should close.
+    asking: Cell<bool>,
+    /// The window may close: there is nothing to lose, or the user said so.
+    may_close: Cell<bool>,
 }
 
 impl Ui {
@@ -567,6 +584,8 @@ impl Ui {
             saved,
             options,
             open: Cell::new(false),
+            asking: Cell::new(false),
+            may_close: Cell::new(false),
         }
     }
 
@@ -824,6 +843,7 @@ impl Ui {
     fn act(&self, click: Click) {
         if click == Click::Press(Press::Quit) {
             // The process ends with it.
+            self.may_close.set(true);
             self.window.close();
             return;
         }
@@ -833,12 +853,19 @@ impl Ui {
             .as_ref()
             .and_then(|facts| question(&click, facts));
         match question {
-            None => self.send(job(click)),
+            None => self.go_on(click),
             Some(Question::Uninstall) => self.open_sheet(SheetKind::Uninstall),
             Some(Question::PasteSteps) => self.open_sheet(SheetKind::PasteSteps),
             Some(Question::Alert(a)) => {
                 self.ask(&new_alert(self.kit.mtm, &a), move |answer| {
-                    (answer == NSAlertFirstButtonReturn).then(|| job(click.clone()))
+                    if answer == NSAlertFirstButtonReturn {
+                        let click = click.clone();
+                        // After the question is gone: what follows may be a sheet too.
+                        DispatchQueue::main().exec_async(move || {
+                            with_ui(|ui| ui.go_on(click));
+                        });
+                    }
+                    None
                 });
             }
             Some(Question::PasteLive) => {
@@ -855,6 +882,111 @@ impl Ui {
                 });
             }
         }
+    }
+
+    /// Does what a click asks for: everything was asked.
+    fn go_on(&self, click: Click) {
+        match click {
+            Click::Press(Press::ChooseRecording) => self.choose_file(),
+            Click::Press(Press::ChooseFolder) => self.choose_folder(),
+            click => self.send(job(click)),
+        }
+    }
+
+    /// Asks for a recording. Files of every kind can be chosen: macOS does not know some that
+    /// utter reads.
+    fn choose_file(&self) {
+        let panel = NSOpenPanel::openPanel(self.kit.mtm);
+        panel.setMessage(Some(&NSString::from_str("Choose a recording or a video.")));
+        self.choose(&panel, Click::Recording);
+    }
+
+    /// Asks where the texts of recordings are saved, starting in the folder of now.
+    fn choose_folder(&self) {
+        let panel = NSOpenPanel::openPanel(self.kit.mtm);
+        panel.setCanChooseFiles(false);
+        panel.setCanChooseDirectories(true);
+        panel.setCanCreateDirectories(true);
+        let message = "Choose where utter saves the texts of recordings.";
+        panel.setMessage(Some(&NSString::from_str(message)));
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let folder = self.facts.borrow().as_ref().zip(home).map(|(facts, home)| {
+            let config = facts.settings.as_ref().ok();
+            config.map(|c| c.recordings_folder_in(&home))
+        });
+        if let Some(folder) = folder.flatten().filter(|f| f.is_dir()) {
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&folder.to_string_lossy()));
+            panel.setDirectoryURL(Some(&url));
+        }
+        self.choose(&panel, Click::Folder);
+    }
+
+    /// Shows `panel` on the window; `then` is what the chosen one means.
+    fn choose(&self, panel: &Retained<NSOpenPanel>, then: fn(PathBuf) -> Click) {
+        panel.setPrompt(Some(&NSString::from_str("Choose")));
+        panel.setPreventsApplicationTerminationWhenModal(false);
+        let shown = panel.clone();
+        let chosen = RcBlock::new(move |answer| {
+            if answer != NSModalResponseOK {
+                return;
+            }
+            if let Some(path) = shown.URL().and_then(|url| url.path()) {
+                let click = then(PathBuf::from(path.to_string()));
+                with_ui(|ui| ui.go_on(click));
+            }
+        });
+        panel.beginSheetModalForWindow_completionHandler(&self.window, &chosen);
+    }
+
+    /// Whether a file can be dropped now: on the page for it, unless another one is under way
+    /// or something is being asked.
+    fn takes_files(&self) -> bool {
+        let page = Some(Showing::Page(Section::Recordings));
+        self.shown.get().map(|(showing, _)| showing) == page
+            && self.window.attachedSheet().is_none()
+            && self.facts.borrow().as_ref().is_some_and(|facts| {
+                let now = facts.state.recording.as_ref();
+                now.is_none_or(recording::Recording::is_over)
+            })
+    }
+
+    /// Whether the window may close now. If the text of a recording would be lost, the user is
+    /// asked, and it closes after a yes.
+    fn closes(&self) -> bool {
+        if self.may_close.get() {
+            return true;
+        }
+        let question = self.facts.borrow().as_ref().and_then(|facts| {
+            // Uninstalling hides the page, and has asked.
+            let recording = facts.state.recording.as_ref();
+            recording::closing(recording.filter(|_| facts.state.removal.is_none()))
+        });
+        let Some(question) = question else {
+            return true;
+        };
+        if self.asking.replace(true) {
+            return false;
+        }
+        // Quit in the menu bar, while another app is in front.
+        #[allow(deprecated)]
+        NSApplication::sharedApplication(self.kit.mtm).activateIgnoringOtherApps(true);
+        if self.window.isMiniaturized() {
+            self.window.deminiaturize(None);
+        }
+        self.ask(&new_alert(self.kit.mtm, &question), |answer| {
+            with_ui(|ui| ui.asking.set(false));
+            if answer == NSAlertFirstButtonReturn {
+                DispatchQueue::main().exec_async(|| {
+                    with_ui(|ui| {
+                        ui.may_close.set(true);
+                        // The process ends with it.
+                        ui.window.close();
+                    });
+                });
+            }
+            None
+        });
+        false
     }
 
     /// Shows `alert` on the window; `then` turns the answer into work. Without any, the
@@ -1324,7 +1456,9 @@ fn font(style: Style) -> Retained<NSFont> {
         Style::Question => NSFont::systemFontOfSize_weight(15.0, 0.4),
         Style::Heading => NSFont::systemFontOfSize_weight(12.0, 0.3),
         Style::Strong => NSFont::systemFontOfSize_weight(13.0, 0.3),
-        Style::Body | Style::OneLine | Style::Point | Style::Unit => NSFont::systemFontOfSize(13.0),
+        Style::Body | Style::Spoken | Style::OneLine | Style::Point | Style::Unit => {
+            NSFont::systemFontOfSize(13.0)
+        }
         Style::Small | Style::Quiet | Style::Problem => NSFont::systemFontOfSize(11.5),
         Style::Good | Style::Warn => NSFont::systemFontOfSize_weight(12.0, 0.23),
         Style::Path => NSFont::monospacedSystemFontOfSize_weight(10.5, 0.0),
@@ -1344,6 +1478,7 @@ fn colour(style: Style) -> Retained<NSColor> {
         Style::Title
         | Style::Question
         | Style::Body
+        | Style::Spoken
         | Style::Strong
         | Style::OneLine
         | Style::Point
@@ -1377,6 +1512,7 @@ fn new_text(mtm: MainThreadMarker, style: Style) -> Retained<NSTextField> {
     if matches!(style, Style::Hero | Style::HeroText | Style::Centre) {
         label.setAlignment(NSTextAlignment::Center);
     }
+    label.setSelectable(style == Style::Spoken);
     match style {
         Style::Path => label.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle),
         Style::OneLine => label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail),
@@ -1582,6 +1718,8 @@ fn set_appearance(app: &NSApplication, which: Appearance) {
 struct Rulers {
     mtm: MainThreadMarker,
     texts: Vec<(Style, Retained<NSTextField>)>,
+    /// The sizes of a recording's paragraphs: hours of them are measured for every change.
+    sizes: RefCell<HashMap<u64, (f64, f64)>>,
     popup: Retained<NSPopUpButton>,
     switch: (f64, f64),
     stepper: (f64, f64),
@@ -1592,15 +1730,14 @@ impl Rulers {
         Rulers {
             mtm,
             texts: Style::ALL.map(|s| (s, new_text(mtm, s))).into(),
+            sizes: RefCell::default(),
             popup: new_popup(mtm),
             switch: visible_size(&NSSwitch::new(mtm)),
             stepper: visible_size(&NSStepper::new(mtm)),
         }
     }
-}
 
-impl Ruler for Rulers {
-    fn text(&self, style: Style, text: &str, room: f64) -> (f64, f64) {
+    fn measure(&self, style: Style, text: &str, room: f64) -> (f64, f64) {
         let Some(cell) = self
             .texts
             .iter()
@@ -1618,6 +1755,27 @@ impl Ruler for Rulers {
         };
         let size = cell.cellSizeForBounds(ns_rect(0.0, 0.0, room + 2.0 * LABEL_INSET, 1e5));
         ((size.width - 2.0 * LABEL_INSET).ceil(), size.height.ceil())
+    }
+}
+
+impl Ruler for Rulers {
+    fn text(&self, style: Style, text: &str, room: f64) -> (f64, f64) {
+        if style != Style::Spoken {
+            return self.measure(style, text, room);
+        }
+        let mut key = DefaultHasher::new();
+        (text, room.to_bits()).hash(&mut key);
+        let key = key.finish();
+        let known = self.sizes.borrow().get(&key).copied();
+        known.unwrap_or_else(|| {
+            let size = self.measure(style, text, room);
+            let mut sizes = self.sizes.borrow_mut();
+            if sizes.len() >= SIZES {
+                sizes.clear();
+            }
+            sizes.insert(key, size);
+            size
+        })
     }
 
     fn button(&self, b: &Button) -> (f64, f64) {
@@ -1786,6 +1944,15 @@ fn draw(paint: Paint, bounds: NSRect) {
     }
 }
 
+/// The one file that is being dragged; `None` for several, a folder or something else.
+fn dropped_file(info: &ProtocolObject<dyn NSDraggingInfo>) -> Option<PathBuf> {
+    let items = info.draggingPasteboard().pasteboardItems()?;
+    let item = items.firstObject().filter(|_| items.count() == 1)?;
+    let url = NSURL::URLWithString(&*item.stringForType(&NSString::from_str(FILE_URL))?)?;
+    let path = PathBuf::from(url.filePathURL()?.path()?.to_string());
+    path.is_file().then_some(path)
+}
+
 // From here on, everything that needs unsafe code.
 
 define_class!(
@@ -1798,12 +1965,22 @@ define_class!(
     // SAFETY: NSObjectProtocol has no rules of its own.
     unsafe impl NSObjectProtocol for Target {}
 
-    // SAFETY: the five methods have the signatures NSApplicationDelegate declares.
+    // SAFETY: the six methods have the signatures NSApplicationDelegate declares.
     unsafe impl NSApplicationDelegate for Target {
         // SAFETY: takes the application and returns a BOOL, as declared.
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
         fn ends_with_the_window(&self, _app: &NSApplication) -> bool {
             true
+        }
+
+        // SAFETY: takes the application and returns an NSApplicationTerminateReply, as declared.
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn may_end(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
+            if with_ui(Ui::closes).unwrap_or(true) {
+                NSApplicationTerminateReply::TerminateNow
+            } else {
+                NSApplicationTerminateReply::TerminateCancel
+            }
         }
 
         // SAFETY: takes the application and a BOOL, and returns a BOOL, as declared.
@@ -1835,6 +2012,45 @@ define_class!(
         #[unsafe(method(applicationWillTerminate:))]
         fn will_end(&self, _note: &NSNotification) {
             with_ui(Ui::finish);
+        }
+    }
+
+    // SAFETY: the one method has the signature NSWindowDelegate declares.
+    unsafe impl NSWindowDelegate for Target {
+        // SAFETY: takes the window and returns a BOOL, as declared.
+        #[unsafe(method(windowShouldClose:))]
+        fn may_close(&self, _window: &NSWindow) -> bool {
+            with_ui(Ui::closes).unwrap_or(true)
+        }
+    }
+
+    // SAFETY: the two methods have the signatures NSDraggingDestination declares. AppKit hands
+    // on to the window's delegate what the window itself does not take.
+    unsafe impl NSDraggingDestination for Target {
+        // SAFETY: takes the dragging info and returns an NSDragOperation, as declared.
+        #[unsafe(method(draggingEntered:))]
+        fn dragged_over(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            let takes = with_ui(Ui::takes_files) == Some(true) && dropped_file(info).is_some();
+            if takes {
+                NSDragOperation::Copy
+            } else {
+                NSDragOperation::None
+            }
+        }
+
+        // SAFETY: takes the dragging info and returns a BOOL, as declared.
+        #[unsafe(method(performDragOperation:))]
+        fn dropped(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+            // Asked again: the page may have changed under the pointer.
+            let file = dropped_file(info).filter(|_| with_ui(Ui::takes_files) == Some(true));
+            let taken = file.is_some();
+            if let Some(file) = file {
+                // Not before the drag is over: a question may follow.
+                DispatchQueue::main().exec_async(move || {
+                    with_ui(|ui| ui.act(Click::Recording(file)));
+                });
+            }
+            taken
         }
     }
 

@@ -23,10 +23,10 @@ const ALLOWED: &[&str] = &[
     "crates/utter-app/src/macos/reopen.rs",
     // AXIsProcessTrustedWithOptions: may utter press ⌘V in this app (macOS 27.3; user call).
     "crates/utter-app/src/macos/app_access.rs",
-    // AudioToolbox: reads a sound file of any format. Runs only in the program the user started
-    // (`utter transcribe`), never in the daemon.
+    // AudioToolbox: reads a sound file of any format. Runs only in the programs the user started
+    // (`utter transcribe`, and the window's Recordings page), never in the daemon.
     "crates/utter/src/audio_file.rs",
-    // AudioToolbox again: decodes the Opus sound of a WebM file. In the same program only.
+    // AudioToolbox again: decodes the Opus sound of a WebM file. In the same programs only.
     "crates/utter/src/webm.rs",
 ];
 

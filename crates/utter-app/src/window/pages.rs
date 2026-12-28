@@ -37,7 +37,7 @@ pub(super) fn lines_for(source: &Path) -> String {
 }
 
 impl Row {
-    fn new(title: impl Into<String>, control: Control) -> Row {
+    pub(super) fn new(title: impl Into<String>, control: Control) -> Row {
         Row {
             tile: None,
             radio: None,
@@ -50,21 +50,21 @@ impl Row {
         }
     }
 
-    fn sub(self, text: impl Into<String>) -> Row {
+    pub(super) fn sub(self, text: impl Into<String>) -> Row {
         Row {
             sub: Some(Sub::Text(text.into())),
             ..self
         }
     }
 
-    fn tile(self, symbol: &'static str, tint: Tint) -> Row {
+    pub(super) fn tile(self, symbol: &'static str, tint: Tint) -> Row {
         Row {
             tile: Some((symbol, tint)),
             ..self
         }
     }
 
-    fn enabled(self, enabled: bool) -> Row {
+    pub(super) fn enabled(self, enabled: bool) -> Row {
         Row { enabled, ..self }
     }
 
@@ -103,18 +103,18 @@ impl Button {
     }
 }
 
-fn one(button: Button) -> Control {
+pub(super) fn one(button: Button) -> Control {
     Control::Buttons(vec![button])
 }
 
-fn group(title: impl Into<Option<&'static str>>, rows: Vec<Row>) -> Item {
+pub(super) fn group(title: impl Into<Option<&'static str>>, rows: Vec<Row>) -> Item {
     Item::Group {
         title: title.into(),
         rows,
     }
 }
 
-fn note(text: impl Into<String>) -> Item {
+pub(super) fn note(text: impl Into<String>) -> Item {
     Item::Note {
         text: text.into(),
         problem: false,
@@ -122,7 +122,7 @@ fn note(text: impl Into<String>) -> Item {
     }
 }
 
-fn trouble(text: String) -> Item {
+pub(super) fn trouble(text: String) -> Item {
     Item::Note {
         text,
         problem: true,
@@ -167,6 +167,7 @@ pub fn view(facts: &Facts, section: Section) -> View {
     let mut items = match section {
         Section::General => p.general(status),
         Section::Dictation => p.dictation(),
+        Section::Recordings => recording::page(&facts.state, &p.config, p.usable),
         Section::Model => p.model(status),
         Section::Privacy => p.privacy(),
         Section::About => p.about(),
@@ -177,8 +178,13 @@ pub fn view(facts: &Facts, section: Section) -> View {
     {
         items.insert(0, trouble(format!("That did not work. {}", problem.text)));
     }
-    // The About page has no settings.
-    if let (Err(why), true) = (&facts.settings, section != Section::About) {
+    // These pages have no settings; that of recordings shows some once it has a recording.
+    let without = match section {
+        Section::About => true,
+        Section::Recordings => facts.state.recording.is_none(),
+        _ => false,
+    };
+    if let (Err(why), false) = (&facts.settings, without) {
         items.insert(
             0,
             trouble(format!(
@@ -1116,8 +1122,8 @@ pub fn uninstall_sheet(facts: &Facts) -> Sheet {
             "It is only needed to install utter again. Leave it if you might.",
         ),
         stays: format!(
-            "**Not removed:** the source folder you downloaded (`{}`), and the build tools \
-             (Homebrew, Rust, cmake).",
+            "**Not removed:** the source folder you downloaded (`{}`), the build tools \
+             (Homebrew, Rust, cmake), and texts of recordings you saved.",
             facts.source
         ),
         buttons: [

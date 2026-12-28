@@ -22,11 +22,11 @@ pub(super) fn facts(settings: &str) -> Facts {
     }
 }
 
-fn page(settings: &str, section: Section) -> Page {
+pub(super) fn page(settings: &str, section: Section) -> Page {
     view(&facts(settings), section).page
 }
 
-fn rows(page: &Page) -> Vec<&Row> {
+pub(super) fn rows(page: &Page) -> Vec<&Row> {
     page.items
         .iter()
         .flat_map(|item| match item {
@@ -36,23 +36,23 @@ fn rows(page: &Page) -> Vec<&Row> {
         .collect()
 }
 
-fn titles(page: &Page) -> Vec<&str> {
+pub(super) fn titles(page: &Page) -> Vec<&str> {
     rows(page).iter().map(|r| r.title.as_str()).collect()
 }
 
 /// Everything written on a page, for "does it say so" checks.
-fn words(page: &Page) -> String {
+pub(super) fn words(page: &Page) -> String {
     format!("{page:?}")
 }
 
-fn buttons(row: &Row) -> Vec<(&'static str, Press)> {
+pub(super) fn buttons(row: &Row) -> Vec<(&'static str, Press)> {
     match &row.control {
         Control::Buttons(b) => b.iter().map(|b| (b.label, b.press)).collect(),
         _ => Vec::new(),
     }
 }
 
-fn row<'a>(page: &'a Page, title: &str) -> &'a Row {
+pub(super) fn row<'a>(page: &'a Page, title: &str) -> &'a Row {
     rows(page)
         .into_iter()
         .find(|r| r.title == title)
@@ -113,8 +113,13 @@ fn number(page: &Page, title: &str) -> Number {
 #[test]
 fn every_control_names_a_real_setting_and_none_is_missing() {
     let mut found = Vec::new();
+    let mut f = facts("");
+    // Its settings are there once a recording is.
+    f.state.recording = TrialDaemon::pretending(Pretend::RecordingReady)
+        .state()
+        .recording;
     for section in Section::ALL {
-        for r in rows(&page("", section)) {
+        for r in rows(&view(&f, section).page) {
             let (key, kind, shown) = match (&r.control, &r.radio) {
                 (_, Some(radio)) => {
                     let kind = setting(radio.key).expect("setting").kind;
@@ -144,6 +149,13 @@ fn every_control_names_a_real_setting_and_none_is_missing() {
                     assert_eq!(on.len(), 1, "{key}");
                     let kind = setting(key).expect("setting").kind;
                     ((*key).to_owned(), kind, Some(plain_value(&on[0].value)))
+                }
+                _ if buttons(r).contains(&("Change…", Press::ChooseFolder)) => {
+                    let Some(Sub::Path(folder)) = &r.sub else {
+                        panic!("{r:?}");
+                    };
+                    let key = recording::FOLDER.to_owned();
+                    (key, Kind::Folder, Some(folder.clone()))
                 }
                 _ => continue,
             };
@@ -1517,13 +1529,14 @@ fn the_update_lines_go_to_the_folder_utter_was_built_in() {
 fn nothing_is_looked_up_while_the_window_cannot_be_seen() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    struct Counts(Arc<AtomicUsize>, bool);
+    struct Counts(Arc<AtomicUsize>, Option<Pretend>);
     impl Daemon for Counts {
         fn state(&self) -> State {
             self.0.fetch_add(1, Ordering::Relaxed);
             let mut state = TrialDaemon::default().state();
-            if self.1 {
-                state.setup = TrialDaemon::pretending(Pretend::SetupWelcome).state().setup;
+            if let Some(what) = self.1 {
+                let pretended = TrialDaemon::pretending(what).state();
+                (state.setup, state.recording) = (pretended.setup, pretended.recording);
             }
             state
         }
@@ -1531,13 +1544,18 @@ fn nothing_is_looked_up_while_the_window_cannot_be_seen() {
             Err("no".into())
         }
     }
-    // Setup goes on beside System Settings, which may cover it.
-    for (in_setup, looks_while_hidden) in [(false, false), (true, true)] {
+    // Setup goes on beside System Settings, which may cover it; a recording takes minutes.
+    for (what, looks_while_hidden) in [
+        (None, false),
+        (Some(Pretend::SetupWelcome), true),
+        (Some(Pretend::RecordingRunning), true),
+        (Some(Pretend::RecordingStopped), false),
+    ] {
         let dir = tempfile::tempdir().expect("dir");
         let file = dir.path().join("config.toml");
         let looks = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = mpsc::channel();
-        let daemon = Counts(looks.clone(), in_setup);
+        let daemon = Counts(looks.clone(), what);
         let worker = std::thread::spawn(move || {
             let mut shown = Vec::new();
             serve(&rx, &file, daemon, &mut |_| {}, &mut |f| shown.push(f));
@@ -1549,7 +1567,7 @@ fn nothing_is_looked_up_while_the_window_cannot_be_seen() {
         let before = looks.load(Ordering::Relaxed);
         std::thread::sleep(POLL + Duration::from_millis(600));
         let hidden = looks.load(Ordering::Relaxed);
-        assert_eq!(hidden > before, looks_while_hidden, "setup: {in_setup}");
+        assert_eq!(hidden > before, looks_while_hidden, "{what:?}");
         tx.send(Job::Watch(true)).expect("send");
         std::thread::sleep(Duration::from_millis(600));
         assert!(looks.load(Ordering::Relaxed) > hidden, "looks at once");
