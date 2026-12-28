@@ -45,6 +45,7 @@ use objc2_foundation::{
 };
 use tray_icon::menu::{Menu, PredefinedMenuItem, Submenu};
 use utter_core::paths::UtterHome;
+use utter_core::words::Entry;
 
 use crate::window::layout::{
     Dot, Face, HEAD, Piece, Placed, Rect, Ruler, Style, TITLE, place, place_sheet, spans,
@@ -54,7 +55,8 @@ use crate::window::screen::{FOOT, place_as_sheet, place_foot, place_screen};
 use crate::window::setup::{self, Screen, Step};
 use crate::window::{
     Action, Alert, Button, Click, Daemon, Facts, Job, Look, Mark, Permission, Press, Question,
-    Section, State, Status, Tint, View, job, question, serve, uninstall_sheet, view, write_new,
+    Section, Side, State, Status, Tint, View, job, missing, question, serve, uninstall_sheet, view,
+    write_new,
 };
 
 const WIDTH: f64 = 840.0;
@@ -343,8 +345,14 @@ impl Surface {
             return;
         };
         let mut old: Vec<Option<Drawn>> = drawn.drain(..).map(Some).collect();
+        // Most pieces stay in order, so the search starts at the first one still there: a
+        // full word list has thousands.
+        let mut first = 0;
         for (i, (rect, piece)) in placed.pieces.into_iter().enumerate() {
-            let kept = old
+            while old.get(first).is_some_and(Option::is_none) {
+                first += 1;
+            }
+            let kept = old[first..]
                 .iter_mut()
                 .find(|d| d.as_ref().is_some_and(|d| can_become(&d.piece, &piece)))
                 .and_then(Option::take);
@@ -391,6 +399,14 @@ impl Surface {
         let drawn = self.drawn.try_borrow().ok()?;
         let d = drawn.get(usize::try_from(tag - self.tag).ok()?)?;
         Some(match (&d.piece, &d.what) {
+            // Return in one of its fields does what the button does.
+            (Piece::WordField(..), _) => Click::AddWord(pair_in(&drawn)?),
+            (Piece::Button(b, _), _) if b.press == Press::AddWord => {
+                Click::AddWord(pair_in(&drawn)?)
+            }
+            (Piece::Button(b, heard), _) if b.press == Press::RemoveWord => {
+                Click::RemoveWord(heard.clone())
+            }
             (Piece::Button(b, _), _) => Click::Press(b.press),
             (Piece::Tick(tick, ..), Widget::Button(v)) => {
                 let on = v.state() == NSControlStateValueOn;
@@ -431,6 +447,20 @@ impl Surface {
         })
     }
 
+    /// What is in the two fields for a pair, if they are here.
+    fn pair(&self) -> Option<Entry> {
+        pair_in(&self.drawn.try_borrow().ok()?)
+    }
+
+    /// The field for one side of a pair, if it is here.
+    fn word_field(&self, side: Side) -> Option<Retained<NSTextField>> {
+        let drawn = self.drawn.try_borrow().ok()?;
+        drawn.iter().find_map(|d| match (&d.piece, &d.what) {
+            (Piece::WordField(s, _), Widget::Text(v)) if *s == side => Some(v.clone()),
+            _ => None,
+        })
+    }
+
     /// Whether its box is ticked.
     fn ticked(&self) -> bool {
         let Ok(drawn) = self.drawn.try_borrow() else {
@@ -441,6 +471,22 @@ impl Surface {
             _ => false,
         })
     }
+}
+
+/// What is in the two fields for a pair, if they are among `drawn`.
+fn pair_in(drawn: &[Drawn]) -> Option<Entry> {
+    let text = |side: Side| {
+        drawn.iter().find_map(|d| match (&d.piece, &d.what) {
+            (Piece::WordField(s, _), Widget::Text(v)) if *s == side => {
+                Some(v.stringValue().to_string())
+            }
+            _ => None,
+        })
+    };
+    Some(Entry {
+        heard: text(Side::Heard)?,
+        typed: text(Side::Typed)?,
+    })
 }
 
 /// The sidebar: macOS's own list, so that clicks, keys, VoiceOver and the look of the chosen
@@ -571,9 +617,18 @@ impl Ui {
     }
 
     /// Shows new facts; the first ones open the window.
-    fn show(&self, facts: Facts) {
+    fn show(&self, mut facts: Facts) {
+        let mut added = false;
+        if let Some(before) = self.facts.borrow().as_ref() {
+            added = facts.added != before.added;
+            facts.keep_draft(before);
+        }
         self.facts.replace(Some(Rc::new(facts)));
         self.draw();
+        if added {
+            // Ready for the next pair.
+            self.type_in(Side::Heard);
+        }
         if self.open.replace(true) {
             return;
         }
@@ -742,9 +797,28 @@ impl Ui {
         }
     }
 
+    /// Puts the keyboard in the field for one side of a pair, if it is on screen.
+    fn type_in(&self, side: Side) {
+        if let Some(field) = self.page().word_field(side) {
+            self.window.makeFirstResponder(Some(&field));
+        }
+    }
+
+    /// The text in one of the page's own fields changed.
+    fn typed(&self) {
+        if let Some(pair) = self.page().pair() {
+            if let Some(facts) = self.facts.borrow_mut().as_mut() {
+                Rc::make_mut(facts).enter(pair);
+            }
+            self.draw();
+            return;
+        }
+        self.tried();
+    }
+
     /// The text in the box for the first dictation changed. Its length is looked at and
     /// nothing else: several letters at once were pasted, not typed.
-    fn typed(&self) {
+    fn tried(&self) {
         let Some(field) = self.page().try_box() else {
             return;
         };
@@ -825,6 +899,12 @@ impl Ui {
         if click == Click::Press(Press::Quit) {
             // The process ends with it.
             self.window.close();
+            return;
+        }
+        if let Click::AddWord(pair) = &click
+            && let Some(side) = missing(pair)
+        {
+            self.type_in(side);
             return;
         }
         let question = self
@@ -1195,6 +1275,20 @@ impl Kit {
                 Widget::Button(new_toggle(mtm, NSButtonType::Switch, title))
             }
             Piece::TryBox => Widget::Text(new_try_box(mtm, &self.target)),
+            Piece::WordField(side, _) => {
+                let field = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
+                field.setFont(Some(&NSFont::systemFontOfSize(13.0)));
+                field.setPlaceholderString(Some(&NSString::from_str(side.name())));
+                if let Some(cell) = field.cell() {
+                    // One line that scrolls. Only Return adds the pair, not leaving the field.
+                    cell.setUsesSingleLineMode(true);
+                    cell.setScrollable(true);
+                    cell.setSendsActionOnEndEditing(false);
+                }
+                listen(&field, &self.target);
+                set_spoken_name(&field, side.name());
+                Widget::Text(field)
+            }
         };
         let silent = matches!(piece, Piece::Text(..) | Piece::TryBox);
         if let (Some(control), false) = (what.control(), silent) {
@@ -1213,6 +1307,7 @@ fn can_become(old: &Piece, new: &Piece) -> bool {
         (Piece::Button(a, x), Piece::Button(b, y)) => a == b && x == y,
         (Piece::Tick(a, ..), Piece::Tick(b, ..)) => a == b,
         (Piece::Tag(a), Piece::Tag(b)) => a == b,
+        (Piece::WordField(a, _), Piece::WordField(b, _)) => a == b,
         (Piece::Switch { switch: a, .. }, Piece::Switch { switch: b, .. }) => a == b,
         (Piece::Field(a, _), Piece::Field(b, _)) | (Piece::Stepper(a, _), Piece::Stepper(b, _)) => {
             a.key == b.key
@@ -1253,6 +1348,10 @@ fn update(what: &Widget, before: Option<&Piece>, piece: &Piece, settled: bool) {
                 set_text(v, &n.value.to_string());
             }
             v.setEnabled(*enabled);
+        }
+        // Untouched while its text is the one that was typed: a word may be half composed.
+        (Widget::Text(v), Piece::WordField(_, text)) if before != Some(piece) => {
+            set_text(v, text);
         }
         (Widget::Stepper(v), Piece::Stepper(n, enabled)) => {
             v.setIntegerValue(n.value as isize);

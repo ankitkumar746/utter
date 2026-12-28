@@ -19,6 +19,9 @@ pub(super) fn facts(settings: &str) -> Facts {
         apps: Vec::new(),
         problem: None,
         answers: 0,
+        words: Ok(Words::default()),
+        added: 0,
+        draft: words::Entry::default(),
     }
 }
 

@@ -15,6 +15,7 @@ use utter_core::config::{
 };
 use utter_core::models;
 use utter_core::paths::UtterHome;
+use utter_core::words::{self, Words, WordsError};
 
 use crate::menu::{self, Choice};
 use crate::permissions::Grant;
@@ -30,6 +31,8 @@ mod setup_tests;
 #[cfg(test)]
 mod tests;
 pub mod trial;
+#[cfg(test)]
+mod words_tests;
 
 pub use pages::{Sheet, source_folder, uninstall_sheet, update_lines, view};
 
@@ -43,6 +46,8 @@ pub enum Section {
     General,
     /// The trigger key and live words.
     Dictation,
+    /// The word list.
+    Words,
     /// The speech model.
     Model,
     /// Permissions and history.
@@ -81,9 +86,10 @@ pub type Tile = (&'static str, Tint);
 
 impl Section {
     /// Every section, in the sidebar's order.
-    pub const ALL: [Section; 6] = [
+    pub const ALL: [Section; 7] = [
         Section::General,
         Section::Dictation,
+        Section::Words,
         Section::Model,
         Section::Privacy,
         Section::About,
@@ -95,6 +101,7 @@ impl Section {
         match self {
             Section::General => "General",
             Section::Dictation => "Dictation",
+            Section::Words => "Words",
             Section::Model => "Model",
             Section::Privacy => "Privacy & History",
             Section::About => "About",
@@ -107,6 +114,7 @@ impl Section {
         match self {
             Section::General => "general",
             Section::Dictation => "dictation",
+            Section::Words => "words",
             Section::Model => "model",
             Section::Privacy => "privacy",
             Section::About => "about",
@@ -124,6 +132,7 @@ impl Section {
         match self {
             Section::General => ("slider.horizontal.3", Tint::Grey),
             Section::Dictation => ("mic", Tint::Indigo),
+            Section::Words => ("text.book.closed", Tint::Teal),
             Section::Model => ("cpu", Tint::Purple),
             Section::Privacy => ("checkmark.shield", Tint::Blue),
             Section::About => ("info.circle", Tint::Slate),
@@ -405,11 +414,86 @@ pub struct Facts {
     pub source: String,
     /// The apps that may use utter.
     pub apps: Vec<ClientName>,
+    /// The word list, or what is wrong with its file.
+    pub words: Result<Words, String>,
+    /// Goes up when a pair was put on the word list.
+    pub added: u32,
+    /// The pair being entered on the Words page. Only the window knows it: the worker's facts
+    /// have an empty one, until [`Facts::keep_draft`].
+    pub draft: words::Entry,
     /// Why the last change did not work.
     pub problem: Option<Problem>,
     /// Goes up when the user's changes were dealt with: controls then show these facts,
     /// whatever was typed.
     pub answers: u32,
+}
+
+/// The key of a [`Problem`] with the word list.
+pub(crate) const WORDS: &str = "words";
+
+impl Facts {
+    /// Takes over what was being entered in `before`, unless it is on the list now.
+    pub fn keep_draft(&mut self, before: &Facts) {
+        if self.added == before.added {
+            self.draft = before.draft.clone();
+        }
+        // Dismissed by typing on; the worker does not know.
+        if self.answers == before.answers && before.problem.is_none() {
+            self.forget_words_problem();
+        }
+    }
+
+    fn forget_words_problem(&mut self) {
+        self.problem.take_if(|p| p.key.as_deref() == Some(WORDS));
+    }
+
+    /// The user entered `pair` so far: a problem with an earlier one is over.
+    pub fn enter(&mut self, pair: words::Entry) {
+        self.draft = pair;
+        self.forget_words_problem();
+    }
+}
+
+/// One of the two sides of a pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    /// What utter hears.
+    Heard,
+    /// What it types.
+    Typed,
+}
+
+impl Side {
+    /// What goes in its field, for the field itself and for VoiceOver.
+    pub fn name(self) -> &'static str {
+        match self {
+            Side::Heard => "What utter hears",
+            Side::Typed => "What to type",
+        }
+    }
+}
+
+/// The first side of `pair` that is still empty.
+pub fn missing(pair: &words::Entry) -> Option<Side> {
+    let empty = |text: &str| text.trim().is_empty();
+    if empty(&pair.heard) {
+        Some(Side::Heard)
+    } else {
+        empty(&pair.typed).then_some(Side::Typed)
+    }
+}
+
+/// The part of the Words page where a pair is entered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewWord {
+    /// What was entered so far.
+    pub pair: words::Entry,
+    /// Adds it, or replaces the one on the list.
+    pub button: Button,
+    /// What that would do, or why it cannot be done. Without marks: it has the user's words.
+    pub hint: String,
+    /// The hint says what is wrong.
+    pub problem: bool,
 }
 
 /// What pressing a button does.
@@ -419,6 +503,12 @@ pub enum Press {
     Act(Action),
     /// Shows the settings file in Finder.
     ShowFile,
+    /// Shows the word list's file in Finder.
+    ShowWords,
+    /// Puts the pair that was entered on the word list.
+    AddWord,
+    /// Takes the pair of its row off the word list.
+    RemoveWord,
     /// Puts the Advanced page's settings back to their defaults.
     Reset,
     /// Answers the uninstall sheet: go ahead, or not.
@@ -599,6 +689,10 @@ pub enum Item {
     },
     /// Sentences on one rounded background, each with its sign.
     Points(Vec<(Mark, String)>),
+    /// The word list's pairs, on one rounded background.
+    Words(Vec<words::Entry>),
+    /// Two fields and a button for one more pair.
+    NewWord(NewWord),
     /// utter's icon, name and version.
     App,
     /// Small text on the page itself.
@@ -681,6 +775,10 @@ pub enum Click {
         /// Its new value, as TOML or plain.
         value: String,
     },
+    /// Entered a pair for the word list.
+    AddWord(words::Entry),
+    /// Took the pair with this left side off the list.
+    RemoveWord(String),
 }
 
 /// Work for the worker thread ([`serve`]).
@@ -701,6 +799,12 @@ pub enum Job {
     Act(Action),
     /// Show the settings file in Finder.
     ShowFile,
+    /// Show the word list's file in Finder.
+    ShowWords,
+    /// Put this pair on the word list.
+    AddWord(words::Entry),
+    /// Take the pair with this left side off it.
+    RemoveWord(String),
     /// Only put the controls back to what is true.
     Refresh,
     /// Whether the user can see the window (not while it is covered or in the Dock).
@@ -720,7 +824,13 @@ pub fn job(click: Click) -> Job {
         Click::Press(Press::Act(action)) => Job::Act(action),
         Click::Press(Press::ShowFile) => Job::ShowFile,
         Click::Press(Press::Reset) => Job::Reset,
-        Click::Press(Press::Answer(_) | Press::Quit) => Job::Refresh,
+        Click::Press(Press::ShowWords) => Job::ShowWords,
+        Click::AddWord(pair) => Job::AddWord(pair),
+        Click::RemoveWord(heard) => Job::RemoveWord(heard),
+        // The window itself does these, or knows which pair they are about.
+        Click::Press(Press::Answer(_) | Press::Quit | Press::AddWord | Press::RemoveWord) => {
+            Job::Refresh
+        }
         Click::Switch(Switch::Login, true) => Job::Act(Action::LoginOn),
         Click::Switch(Switch::Login, false) => Job::Act(Action::LoginOff),
         Click::Switch(Switch::Setting(key), on) => Job::Set {
@@ -906,7 +1016,8 @@ pub fn serve(
     let folder = file.parent().unwrap_or(Path::new("."));
     let folder = short_path(folder, home.as_deref());
     let source = short_path(source_folder(), home.as_deref());
-    let look = |daemon: &dyn Daemon, problem: Option<Problem>, answers: u32| {
+    let words_file = UtterHome::at(file.parent().unwrap_or(Path::new("."))).words_file();
+    let look = |daemon: &dyn Daemon, problem: Option<Problem>, answers: u32, added: u32| {
         let settings = settings(file);
         Facts {
             apps: known_apps(file, settings.as_ref().ok()),
@@ -916,9 +1027,12 @@ pub fn serve(
             source: source.clone(),
             problem,
             answers,
+            words: words::load(&words_file).map_err(|e| e.to_string()),
+            added,
+            draft: words::Entry::default(),
         }
     };
-    let mut facts = look(&daemon, None, 0);
+    let mut facts = look(&daemon, None, 0, 0);
     show(facts.clone());
     let mut removing = false;
     let mut watched = true;
@@ -951,6 +1065,7 @@ pub fn serve(
             next = jobs.try_recv().ok();
         }
         let (mut problem, mut answers) = (facts.problem.clone(), facts.answers);
+        let mut added = facts.added;
         if next.is_some() {
             problem = None;
             answers = answers.wrapping_add(1);
@@ -978,6 +1093,17 @@ pub fn serve(
                     show_file(file);
                     Ok(())
                 }
+                Job::ShowWords => {
+                    show_file(&words_file);
+                    Ok(())
+                }
+                Job::AddWord(pair) => words::add(&words_file, &pair.heard, &pair.typed)
+                    .map(|_| added = added.wrapping_add(1))
+                    .map_err(|e| (Some(WORDS.to_owned()), words_problem(&e))),
+                // One that is gone already is fine.
+                Job::RemoveWord(heard) => words::remove(&words_file, &heard)
+                    .map(|_| ())
+                    .map_err(|e| (Some(WORDS.to_owned()), words_problem(&e))),
                 Job::Refresh => Ok(()),
                 Job::Watch(now) => {
                     watched = now;
@@ -997,7 +1123,7 @@ pub fn serve(
         if let Some(text) = daemon.failure() {
             problem.get_or_insert(Problem { key: None, text });
         }
-        let now = look(&daemon, problem, answers);
+        let now = look(&daemon, problem, answers, added);
         // It may not have started after all.
         removing = now.state.removal.is_some();
         if now != facts {
@@ -1010,6 +1136,11 @@ pub fn serve(
 /// Whether opening utter.app should start utter. Setup starts it itself, at its end.
 fn is_stopped(state: &State) -> bool {
     state.run == Run::Stopped && state.setup.is_none() && state.removal.is_none()
+}
+
+/// Why the word list was not changed.
+fn words_problem(e: &WordsError) -> String {
+    format!("Your word list was not changed: {e}.")
 }
 
 /// The app in the name of a wait setting.

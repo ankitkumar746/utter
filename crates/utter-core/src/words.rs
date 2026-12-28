@@ -25,7 +25,7 @@ pub const MAX_TYPED: usize = 200;
 const MAX_BYTES: u64 = 1 << 20;
 
 /// One pair.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Entry {
     /// What utter hears.
     pub heard: String,

@@ -3,10 +3,11 @@
 
 use super::setup::Tick;
 use super::{
-    Action, Button, Control, Item, Link, Look, Mark, Number, Page, Press, Radio, Row, Sheet, Sub,
-    Switch, Tile, Title,
+    Action, Button, Control, Item, Link, Look, Mark, NewWord, Number, Page, Press, Radio, Row,
+    Sheet, Side, Sub, Switch, Tile, Title,
 };
 use crate::menu::Choice;
+use utter_core::words::Entry;
 
 /// A rectangle; `y` grows downwards.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -213,6 +214,8 @@ pub enum Piece {
     Tick(Tick, &'static str, bool),
     /// The box for the first dictation.
     TryBox,
+    /// The field for one side of a pair, and what is in it.
+    WordField(Side, String),
 }
 
 /// How far a step of setup is.
@@ -291,6 +294,11 @@ const POINTS_PAD: f64 = 7.0;
 const POINT_GAP: f64 = 10.0;
 const CODE_PAD: (f64, f64) = (12.0, 8.0);
 const APP_ICON: f64 = 72.0;
+/// The arrow between the two sides of a pair.
+const ARROW: f64 = 16.0;
+const WORD_FIELD: f64 = 24.0;
+const WORD_MIN: f64 = 36.0;
+const WORD_PAD: f64 = 6.0;
 
 /// A field wide enough for its largest number.
 fn field(max: u32) -> (f64, f64) {
@@ -324,6 +332,18 @@ pub fn place(page: &Page, width: f64, ruler: &dyn Ruler) -> Placed {
                     y += BEFORE_HEADING;
                 }
                 y = p.points(points, y, room);
+            }
+            Item::Words(pairs) => {
+                if i > 0 {
+                    y += BEFORE_HEADING;
+                }
+                y = p.words(pairs, y, room);
+            }
+            Item::NewWord(new) => {
+                if i > 0 {
+                    y += BEFORE_HEADING;
+                }
+                y = p.new_word(new, y, room);
             }
             Item::App => y = p.app(y, room),
             Item::Note {
@@ -527,6 +547,90 @@ impl<'a> Placer<'a> {
         top + height.max(APP_ICON) + 2.0
     }
 
+    /// Where the parts of a pair are in a group of this `width`: the same in every row, and
+    /// for the fields below them.
+    fn columns(&self, width: f64) -> Columns {
+        let button = |label, look| {
+            self.ruler
+                .button(&Button::new(label, Press::AddWord, look))
+                .0
+        };
+        let buttons = button("Remove", Look::Small).max(button("Replace", Look::Plain));
+        let heard = self.left + ROW_LEFT;
+        let right = self.left + width - ROW_RIGHT;
+        let gaps = 2.0 * CONTROL_GAP + ROW_GAP;
+        let side = ((right - heard - ARROW - gaps - buttons) / 2.0).floor();
+        let arrow = heard + side + CONTROL_GAP;
+        Columns {
+            heard,
+            arrow,
+            typed: arrow + ARROW + CONTROL_GAP,
+            side,
+            right,
+        }
+    }
+
+    /// Puts the word list down; the y below it.
+    fn words(&mut self, pairs: &[Entry], top: f64, width: f64) -> f64 {
+        let background = self.pieces.len();
+        let at = self.columns(width);
+        let remove = Button::new("Remove", Press::RemoveWord, Look::Small);
+        let size = self.ruler.button(&remove);
+        let mut y = top;
+        for (i, pair) in pairs.iter().enumerate() {
+            if i > 0 {
+                self.put(at.heard, y, (at.right - at.heard, 1.0), Piece::Line);
+            }
+            let tall = |text: &str| self.ruler.text(Style::Body, text, at.side).1;
+            let (heard, typed) = (tall(&pair.heard), tall(&pair.typed));
+            let height = (heard.max(typed).max(size.1) + 2.0 * WORD_PAD).max(WORD_MIN);
+            let middle = |h: f64| y + ((height - h) / 2.0).round();
+            self.text(Style::Body, &pair.heard, at.heard, middle(heard), at.side);
+            self.arrow(at.arrow, y, height);
+            self.text(Style::Body, &pair.typed, at.typed, middle(typed), at.side);
+            let button = Piece::Button(remove, pair.heard.clone());
+            self.put(at.right - size.0, middle(size.1), size, button);
+            y += height;
+        }
+        self.background(background, top, width, y)
+    }
+
+    /// Puts the arrow between the two sides of a pair down, in the middle of `height`.
+    fn arrow(&mut self, x: f64, y: f64, height: f64) {
+        let h = self.ruler.text(Style::Unit, "→", ARROW).1;
+        let y = y + ((height - h) / 2.0).round();
+        self.text(Style::Unit, "→", x, y, ARROW);
+    }
+
+    /// Puts the two fields for a pair down, with their button and what it would do; the y
+    /// below them.
+    fn new_word(&mut self, new: &NewWord, top: f64, width: f64) -> f64 {
+        let background = self.pieces.len();
+        let at = self.columns(width);
+        let size = self.ruler.button(&new.button);
+        let height = size.1.max(WORD_FIELD);
+        let y = top + ROW_PAD;
+        let middle = |h: f64| y + ((height - h) / 2.0).round();
+        let field = (at.side, WORD_FIELD);
+        let NewWord { pair, .. } = new;
+        let heard = Piece::WordField(Side::Heard, pair.heard.clone());
+        self.put(at.heard, middle(WORD_FIELD), field, heard);
+        self.arrow(at.arrow, y, height);
+        let typed = Piece::WordField(Side::Typed, pair.typed.clone());
+        self.put(at.typed, middle(WORD_FIELD), field, typed);
+        let button = Piece::Button(new.button, String::new());
+        self.put(at.right - size.0, middle(size.1), size, button);
+        let y = y + height + CONTROL_GAP;
+        // It has the user's own words, so a style without marks.
+        let style = if new.problem {
+            Style::Problem
+        } else {
+            Style::Quiet
+        };
+        let y = y + self.text(style, &new.hint, at.heard, y, at.right - at.heard);
+        self.background(background, top, width, y + ROW_PAD)
+    }
+
     /// Puts a group down; the y below it.
     fn group(&mut self, rows: &[Row], top: f64, width: f64) -> f64 {
         let background = self.pieces.len();
@@ -698,6 +802,19 @@ impl<'a> Placer<'a> {
             Control::Spinner => vec![(sign, 0.0, Piece::Spinner)],
         }
     }
+}
+
+/// Where the parts of a pair on the word list are.
+struct Columns {
+    /// The left edge of what utter hears.
+    heard: f64,
+    arrow: f64,
+    /// The left edge of what it types.
+    typed: f64,
+    /// The width of each side.
+    side: f64,
+    /// Where the row ends.
+    right: f64,
 }
 
 /// A control's size, the space after it, and the control.

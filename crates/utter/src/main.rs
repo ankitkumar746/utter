@@ -234,6 +234,7 @@ enum WindowAppearance {
 enum WindowPage {
     General,
     Dictation,
+    Words,
     Model,
     Privacy,
     About,
@@ -450,6 +451,7 @@ fn main() -> ExitCode {
                 page: page.and_then(|page| match page {
                     WindowPage::General => Some(Section::General),
                     WindowPage::Dictation => Some(Section::Dictation),
+                    WindowPage::Words => Some(Section::Words),
                     WindowPage::Model => Some(Section::Model),
                     WindowPage::Privacy => Some(Section::Privacy),
                     WindowPage::About => Some(Section::About),

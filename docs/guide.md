@@ -167,6 +167,7 @@ of utter: dictation goes on without it, and closing it stops only a model downlo
 started. While it is open, utter has an icon in the Dock.
 
 - **General** and **Dictation**: start at login, sounds, the capsule, the trigger key.
+- **Words**: [your word list](#your-word-list).
 - **Model**: which model is used, and downloading one.
 - **Privacy & History**: the permissions, and your last dictations.
 - **About**: the version, **Check for Updates** (asks GitHub only when you click), **Run Check** for
@@ -175,7 +176,8 @@ started. While it is open, utter has an icon in the Dock.
 
 The first time, before utter was set up, the window goes through the setup instead: the same
 steps as `utter setup` in the Terminal. Changes take effect within 2 seconds (another model
-is tested first), and `config.toml` stays the only place where settings are kept.
+is tested first), and `config.toml` stays the only place where settings are kept (your word list has a file of its
+own, `words.toml`).
 
 ## Dictation
 
@@ -377,6 +379,7 @@ to there.
 
 `-o` never overwrites a file that has something in it.
 
+[Your word list](#your-word-list) is used; `--as-heard` gives the text without it.
 `--lang` and `--no-trim` change one request. utter never keeps recordings sent by
 `utter transcribe` or other apps (`--no-keep` is still accepted and changes nothing).
 
@@ -385,6 +388,33 @@ When utter hears speech but gets no text for it, a line after the text says wher
 `Text may be missing at 0:00–0:30.` The line is not part of the text: it stays in the Terminal
 when you save the text with `> notes.txt`. Words lost in the middle of a passage that has text
 are not noticed.
+
+## Your word list
+
+For names and terms utter keeps getting wrong: you say what it hears and what it should type.
+
+```sh
+utter words add "cube control" kubectl
+utter words                          # the list
+utter words try "ask cube control"   # what becomes of a text: "ask kubectl"
+utter words remove "cube control"
+```
+
+The same is in [the window](#utters-window) under **Words**.
+
+- Only whole words count, and capitals do not matter in what is heard: "Cube Control" matches,
+  "cube controls" does not. A hyphen ends a word: with "get" on the list, "non-get" changes too.
+- The right side is typed exactly as you wrote it, also at the start of a sentence.
+- Every dictation is changed, so do not list an ordinary word: "get" for "git" changes every "get".
+- If utter hears a name in several ways, add a line for each.
+- The longest match wins, and what was put in is not changed again.
+- Live words, `utter transcribe` and your last dictations use the list. Other apps get their
+  text unchanged unless they ask for it.
+
+The list is in `~/.utter/words.toml`, one `"heard" = "typed"` on each line, up to 500; you can also
+edit it by hand. utter reads it again within 2 seconds. While the file has a mistake, utter goes
+on with the list from before; `utter doctor` and the window say which line is wrong. Without the
+file, the list is empty.
 
 ## Settings
 
@@ -547,6 +577,9 @@ is the same.
 - Text that utter puts on the clipboard stays on this Mac: Universal Clipboard does not
   offer it to your iPhone, iPad or other Macs. When utter puts your own clipboard
   back after typing, that copy stays on this Mac, too.
+- Your word list stays in `~/.utter` and is never written to the log. No request returns it, but
+  an app that asks for corrected text gets the uncorrected text too, and can work out from the
+  difference which entries were used.
 - Only your macOS user account can reach utter's socket, and each app needs its own
   token (`utter clients`), which you can revoke.
 - The microphone is open only while you hold the trigger key or, in tap mode, between your

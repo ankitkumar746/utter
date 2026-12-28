@@ -170,7 +170,7 @@
           "trim_silence": { "type": ["boolean", "null"], "description": "Overrides the user's setting for this request." },
           "wait_ms": { "type": ["integer", "null"], "minimum": 0, "description": "Longest wait for this request's turn, in ms; never longer than the app's limit. 0 = 429 at once if a job runs or the model is being loaded for someone else (including a warm-up you asked for). Leave out to wait up to the app's limit." },
           "keep": { "type": "boolean", "description": "Accepted; has no effect (apps' recordings are never kept)." },
-          "correct": { "type": "boolean", "description": "Reserved; accepted and ignored." }
+          "correct": { "type": "boolean", "description": "Apply the user's word list to `text`. Default false." }
         }
       },
       "Transcription": {
@@ -179,7 +179,7 @@
         "properties": {
           "id": { "type": "string", "description": "Unique and opaque; names this transcription in utter's log." },
           "raw": { "type": "string", "description": "The engine's own output." },
-          "text": { "type": "string", "description": "The text to use." },
+          "text": { "type": "string", "description": "The text to use: `raw`, with the user's word list applied if `correct` was true." },
           "model": { "type": "string" },
           "lang": { "type": "string" },
           "ms": { "type": "integer", "description": "Wall time from the whole upload read to the text: wait, any model load and transcription, as one number." },
