@@ -465,11 +465,11 @@ impl Pages<'_> {
             group(
                 "Quick actions",
                 vec![self.switch(
-                    "Control: throw away",
+                    "Control: throw away or take back",
                     "dictation_control_undoes",
                     self.config.dictation_control_undoes,
-                    "Let go with Control down, and nothing is typed. Control and a short tap \
-                         takes back the last dictation, if you have not typed since.",
+                    "Let go with Control down, and nothing is typed. Control and a short tap of \
+                     the trigger key takes back the last dictation, if you have not typed since.",
                 )],
             ),
             group(

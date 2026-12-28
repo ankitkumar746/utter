@@ -1185,7 +1185,7 @@ fn a_mic_lost_in_tap_mode_after_only_silence_fails_once_with_the_real_reason() {
     assert!(!t.env.calls.iter().any(|c| matches!(c, Call::Send(..))));
 }
 
-/// Both quick actions on.
+/// With Control: throw away and take back.
 fn quick_on() -> T {
     let mut t = T::new(true);
     let mut on = status(true);
@@ -1316,7 +1316,7 @@ fn nothing_is_pressed_when_undo_could_hit_something_else() {
     t.dictate_with(false);
     t.typed(1, "ls");
     t.control_tap();
-    assert_eq!(t.told(), Failure::NotUndone(NotUndone::Terminal));
+    assert_eq!(t.told(), Failure::NotUndone(NotUndone::NotHere));
     assert_eq!(pressed(), [Key::Paste]);
 }
 
@@ -1348,7 +1348,7 @@ fn the_menu_offers_undo_only_while_it_works() {
 }
 
 #[test]
-fn with_the_switches_off_only_the_paste_is_pressed() {
+fn with_the_switch_off_only_the_paste_is_pressed() {
     let mut t = T::new(true);
     PRESSED.take();
     for control in [false, true] {
@@ -1451,4 +1451,72 @@ fn a_key_pressed_just_before_the_app_took_the_words_is_not_undone() {
     t.control_tap();
     assert_eq!(pressed(), [Key::Paste]);
     assert_eq!(t.told(), Failure::NotUndone(NotUndone::Moved(Moved::Typed)));
+}
+
+#[test]
+fn a_shortcut_into_a_password_field_does_not_throw_the_words_away() {
+    // ⌃Tab to a page whose password field takes focus, before the next Tick.
+    let mut t = quick_on();
+    t.key(Input::TriggerDown);
+    t.wait(TAP);
+    t.wait(Duration::from_secs(1));
+    t.key(Input::Control(true));
+    t.env.typed += 1;
+    t.env.secure = true;
+    t.key(Input::Tick);
+    assert!(t.env.has(&Call::MicStop) && !t.env.has(&Call::MicDiscard));
+    assert_eq!(t.flow.phase(), Phase::Transcribing);
+}
+
+/// A tap's recording, with `undoes` as set.
+fn tapped(undoes: bool) -> T {
+    let mut t = T::new(true);
+    let mut on = status(true);
+    on.dictation.mode = crate::ptt::Mode::Tap;
+    on.dictation.control_undoes = undoes;
+    t.ev(Event::Status(on));
+    t.key(Input::TriggerDown);
+    t.key(Input::TriggerUp);
+    t.wait(Duration::from_secs(2));
+    assert_eq!(t.flow.phase(), Phase::Listening);
+    t
+}
+
+#[test]
+fn a_shortcut_just_before_the_mic_fails_does_not_throw_the_words_away() {
+    let mut t = tapped(true);
+    t.key(Input::Control(true));
+    t.env.typed += 1;
+    t.ev(Event::MicFailed(MicError::Disconnected));
+    assert!(t.env.calls.iter().any(|c| matches!(c, Call::Send(..))));
+}
+
+#[test]
+fn the_last_tap_as_a_password_field_takes_focus_starts_nothing_new() {
+    for undoes in [false, true] {
+        let mut t = tapped(undoes);
+        t.env.secure = true;
+        // As `keys.rs` tells the dictation key.
+        t.key(Input::Control(false));
+        t.key(Input::TriggerDown);
+        t.env.secure = false;
+        t.key(Input::Control(false));
+        t.key(Input::TriggerUp);
+        let opened = t.env.calls.iter().filter(|c| **c == Call::MicOpen);
+        assert_eq!(opened.count(), 1, "{undoes}");
+        assert_eq!(t.flow.phase(), Phase::Transcribing);
+    }
+}
+
+#[test]
+fn undo_is_never_pressed_in_finder() {
+    // ⌘V does nothing there, and ⌘Z would move the user's files back.
+    let mut t = quick_on();
+    PRESSED.take();
+    t.env.front = (9, "com.apple.finder");
+    t.dictate_with(false);
+    t.typed(1, "hello");
+    assert!(!t.flow.menu_opens(&t.env, t.now));
+    t.control_tap();
+    assert_eq!(pressed(), [Key::Paste]);
 }

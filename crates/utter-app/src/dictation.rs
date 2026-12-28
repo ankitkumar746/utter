@@ -19,7 +19,7 @@ use crate::output::{
     Key, Output, Pasteboard, Pasted, Poster, Press, RESTORE_DELAY, Reason, Restored, clean,
 };
 use crate::ptt::{Action, Counts, Input, Ptt};
-use crate::quick::{Mark, NotUndone, Place, SETTLE, UNDO_FOR, terminal};
+use crate::quick::{Mark, NotUndone, Place, SETTLE, UNDO_FOR, never_undo};
 
 /// How long the menu bar icon shows a failure (the reason stays in the menu until the
 /// next hold), so it is seen with sounds off.
@@ -464,13 +464,17 @@ impl Flow {
                 // said into that field is not recorded. The lock screen has one too, perhaps
                 // seen before the lock itself; locking drops the recording.
                 let mut input = input;
+                // In tap mode the last tap must be what ends it, or its release starts another:
+                // Control is told just before it.
+                let told = self.ptt.latched() && matches!(input, Input::Control(_));
                 if input != Input::SessionLost
+                    && !told
                     && matches!(self.hold, Hold::Recording { .. })
                     && env.secure_input()
                 {
                     if !env.session_ok() {
                         input = Input::SessionLost;
-                    } else if let Some(end) = self.ptt.cut() {
+                    } else if let Some(end) = self.ptt.cut(counts) {
                         self.act(env, end);
                         if matches!(input, Input::TriggerUp | Input::KeyNotHeld) {
                             self.ptt.on(input, counts, now);
@@ -519,6 +523,7 @@ impl Flow {
                     self.hold = Hold::None;
                     let samples = env.mic_stop().unwrap_or_default();
                     self.fail(env, Failure::Mic(e));
+                    self.ptt.note(env.place().counts);
                     // Only real sound is worth sending; else the mic's failure stands.
                     if !self.ptt.throws() && samples.iter().any(|&s| s != 0) {
                         self.send(env, samples);
@@ -771,8 +776,8 @@ impl Flow {
     fn undoable(&self, place: &Place, now: Instant, clicks: u32) -> Result<(), NotUndone> {
         let typed = self.typed.as_ref().ok_or(NotUndone::Nothing)?;
         let app = typed.mark.place.app.as_ref();
-        if app.is_some_and(|(_, id)| terminal(id)) {
-            Err(NotUndone::Terminal)
+        if app.is_some_and(|(_, id)| never_undo(id)) {
+            Err(NotUndone::NotHere)
         } else if now.saturating_duration_since(typed.at) > UNDO_FOR {
             Err(NotUndone::TooLate)
         } else {

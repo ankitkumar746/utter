@@ -95,7 +95,9 @@ pub fn counts() -> Counts {
         |ty| CGEventSource::counter_for_event_type(CGEventSourceStateID::HIDSystemState, ty);
     Counts {
         keys: count(CGEventType::KeyDown),
-        clicks: count(CGEventType::LeftMouseDown).wrapping_add(count(CGEventType::RightMouseDown)),
+        clicks: count(CGEventType::LeftMouseDown)
+            .wrapping_add(count(CGEventType::RightMouseDown))
+            .wrapping_add(count(CGEventType::OtherMouseDown)),
     }
 }
 

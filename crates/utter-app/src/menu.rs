@@ -261,7 +261,7 @@ pub(crate) fn failure_text(f: Failure) -> &'static str {
         Failure::Thrown => "Thrown away",
         Failure::Undone => "Taken back",
         Failure::NotUndone(NotUndone::Nothing) => "Nothing to take back",
-        Failure::NotUndone(NotUndone::Terminal) => "Undo does not work in a terminal",
+        Failure::NotUndone(NotUndone::NotHere) => "Taking back does not work in this app",
         Failure::NotUndone(NotUndone::TooLate) => "Not taken back: over a minute ago",
         Failure::NotUndone(NotUndone::Moved(Moved::Typed)) => {
             "Not taken back: you typed or clicked since"
@@ -909,8 +909,8 @@ mod tests {
                 "Not taken back: you changed apps",
             ),
             (
-                Failure::NotUndone(NotUndone::Terminal),
-                "Undo does not work in a terminal",
+                Failure::NotUndone(NotUndone::NotHere),
+                "Taking back does not work in this app",
             ),
         ];
         for (failure, text) in rows {

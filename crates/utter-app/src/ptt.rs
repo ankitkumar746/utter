@@ -228,7 +228,8 @@ impl Ptt {
     /// Ends a dictation whose key or tap has not ended it: `Stop` to type it, `Throw` if that
     /// is what the user is asking for. `None`: not yet a dictation, or nothing records. A key
     /// still held is waited for, so its release starts and ends nothing.
-    pub fn cut(&mut self) -> Option<Action> {
+    pub fn cut(&mut self, counts: Counts) -> Option<Action> {
+        self.note(counts);
         let throws = self.throws();
         let next = match self.state {
             State::Held { .. } => State::WaitRelease,
@@ -241,7 +242,10 @@ impl Ptt {
 
     /// Feeds one input with macOS's counts when it happened; returns the actions, in order.
     pub fn on(&mut self, input: Input, counts: Counts, now: Instant) -> Vec<Action> {
-        self.control.used |= self.down && self.control.moved(counts);
+        // A tap lost for good comes without counts.
+        if input != Input::TapGone {
+            self.note(counts);
+        }
         let throws = self.throws();
         let input = match input {
             Input::Control(down) if !self.joined(down, counts, now) => return vec![],
@@ -296,6 +300,11 @@ impl Ptt {
             }
         }
         actions
+    }
+
+    /// Notes a key or a click since Control went down: Control was for that, then.
+    pub fn note(&mut self, counts: Counts) {
+        self.control.used |= self.down && self.control.moved(counts);
     }
 
     /// Notes whether Control is down; whether that is another key, as for a shortcut, because it
@@ -746,12 +755,24 @@ mod tests {
         let (_, done) = quick(Mode::Hold, true, &steps);
         assert_eq!(done, [OpenMic, Confirm, Throw], "the longest recording");
         let (mut p, _) = quick(Mode::Hold, true, &hold);
-        assert_eq!(p.cut(), Some(Throw));
+        assert_eq!(p.cut(Counts::default()), Some(Throw));
         let (mut p, _) = quick(Mode::Hold, true, &hold[..3]);
-        assert_eq!(p.cut(), Some(Stop));
+        assert_eq!(p.cut(Counts::default()), Some(Stop));
         let steps = [&hold[..], &[(SessionLost, 3000)]].concat();
         let (_, done) = quick(Mode::Hold, true, &steps);
         assert_eq!(done, [OpenMic, Confirm, Discard]);
+    }
+
+    #[test]
+    fn a_key_tap_lost_for_good_does_not_type_what_is_being_thrown_away() {
+        let t0 = Instant::now();
+        let mut p = Ptt::new(Mode::Tap);
+        p.set_undoes(true);
+        for (input, ms) in [(TriggerDown, 0), (TriggerUp, 100), (CONTROL, 2000)] {
+            p.on(input, keys(40), t0 + MS(ms));
+        }
+        // Told without macOS's counts.
+        assert_eq!(p.on(TapGone, Counts::default(), t0 + MS(3000)), [Throw]);
     }
 
     #[test]

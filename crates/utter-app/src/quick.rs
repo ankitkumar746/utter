@@ -10,8 +10,10 @@ pub const SETTLE: Duration = Duration::from_millis(100);
 /// The longest time after a paste that it can be taken back.
 pub const UNDO_FOR: Duration = Duration::from_secs(60);
 
-/// Terminals: ⌘Z does not take back text there, and may do something else.
-const TERMINALS: [&str; 13] = [
+/// Where ⌘Z does not take back text and may do something else: Finder moves files back, and
+/// terminals.
+const NEVER_UNDO: [&str; 14] = [
+    "com.apple.finder",
     "com.apple.Terminal",
     "com.googlecode.iterm2",
     "com.mitchellh.ghostty",
@@ -27,9 +29,9 @@ const TERMINALS: [&str; 13] = [
     "dev.commandline.waveterm",
 ];
 
-/// Whether the app with this bundle ID is a terminal.
-pub fn terminal(id: &str) -> bool {
-    TERMINALS.iter().any(|t| t.eq_ignore_ascii_case(id))
+/// Whether utter never presses ⌘Z in the app with this bundle ID.
+pub fn never_undo(id: &str) -> bool {
+    NEVER_UNDO.iter().any(|t| t.eq_ignore_ascii_case(id))
 }
 
 /// Where the user is.
@@ -55,8 +57,8 @@ pub enum Moved {
 pub enum NotUndone {
     /// utter typed nothing, or it is taken back already.
     Nothing,
-    /// It is in a terminal.
-    Terminal,
+    /// It is in a terminal or Finder.
+    NotHere,
     /// It is more than [`UNDO_FOR`] ago.
     TooLate,
     /// The user did something since.
@@ -136,8 +138,9 @@ mod tests {
     }
 
     #[test]
-    fn terminals_are_known_by_their_id() {
-        assert!(terminal("com.apple.Terminal") && terminal("com.apple.terminal"));
-        assert!(!terminal("com.apple.Notes") && !terminal(""));
+    fn terminals_and_finder_are_known_by_their_id() {
+        assert!(never_undo("com.apple.Terminal") && never_undo("com.apple.terminal"));
+        assert!(never_undo("com.apple.finder"));
+        assert!(!never_undo("com.apple.Notes") && !never_undo(""));
     }
 }

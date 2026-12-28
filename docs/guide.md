@@ -138,7 +138,7 @@ While utter runs, its icon sits in the menu bar. Click it for:
 - when a permission dictation needs is missing, or your last dictation went to an app
   utter may not paste into, a line that opens the right page of System Settings;
 - **Copy last transcript**: copies your last dictation (greyed out until there is one);
-- **Undo last dictation**: takes it back; only there with [Control: throw away](#quick-actions)
+- **Undo last dictation**: takes it back; only there with [Quick actions](#quick-actions)
   on, and while it can work;
 - **Trigger key** and **Hold or tap**: which key starts a dictation, and how; the same as
   `dictation_key` and `dictation_mode`;
@@ -260,7 +260,10 @@ it on, in the window (Dictation > Quick actions) or with
   later, in the same app, and only if you pressed no key and did not click since (one key in the
   0.1 seconds after the words appear cannot be told from utter's own). Otherwise the capsule says
   why not. The words stay in your history.
-- ⌘Z does not take text back in a terminal, so there utter does not press it.
+- utter never presses ⌘Z in a terminal app or in Finder: it does not take text back there. It
+  cannot tell a terminal inside another app, such as an editor.
+- If your words never appeared, do not take them back: ⌘Z would undo the last thing you did
+  yourself in that app.
 - Control pressed together with another key or a click was meant for something else: your words
   are typed as usual.
 - While this is on, Control no longer cancels a dictation in the first second. Shortcuts
@@ -303,7 +306,7 @@ by macOS at first use, or switched on in System Settings):
 |---|---|---|
 | Input Monitoring | to notice the trigger key (utter asks macOS for modifier keys only; for other keys and clicks it reads just how many there were, never which) | no dictation; the menu offers to open Settings |
 | Microphone | to record while you dictate | no dictation |
-| [Pasting](#pasting) (optional on macOS 27.3 and later) | to press ⌘V | utter copies your words and says "Copied: press ⌘V to paste" |
+| [Pasting](#pasting) (optional on macOS 27.3 and later) | to press ⌘V (and ⌘Z, only with [Quick actions](#quick-actions) on) | utter copies your words and says "Copied: press ⌘V to paste" |
 
 ### Pasting
 
