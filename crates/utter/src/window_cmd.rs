@@ -3,14 +3,17 @@
 //! Whatever is outside utter's folder is behind [`Outside`], which tests replace.
 
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
+use utter_app::macos::awake::Awake;
 use utter_app::macos::clock;
 use utter_app::menu::Pane;
 use utter_app::permissions::{Grant, Permissions};
+use utter_app::window::recording::Recording;
 use utter_app::window::removal::Removal;
 use utter_app::window::{
     Action, Change, Checkup, Daemon, Disk, Found, Grants, Kept, Link, Permission, Run, State,
@@ -29,6 +32,7 @@ use crate::doctor_cmd::{self, Finding, Level};
 use crate::models_cmd;
 use crate::setup_cmd::{self, Perm, PermissionHelper};
 
+mod recording;
 mod setup;
 mod uninstall;
 
@@ -78,6 +82,8 @@ pub trait Outside: Send + Sync + 'static {
     fn chosen_apps(&self) -> bool;
     /// The permissions as a fresh utter.app sees them; `None` if it could not tell.
     fn look(&self, home: &UtterHome) -> Option<Permissions>;
+    /// Keeps the Mac from falling asleep, and this window at full speed, until dropped.
+    fn stay_awake(&self) -> Option<Awake>;
     /// Removes utter, and its signing keychain if `keychain`; `Err` if it did not begin.
     fn uninstall(&self, home: &UtterHome, keychain: bool) -> Result<Removed, CmdError>;
 }
@@ -172,6 +178,10 @@ impl Outside for Mac {
         crate::permits::AppHelper::for_this_build(home.state_dir())?.check()
     }
 
+    fn stay_awake(&self) -> Option<Awake> {
+        Some(Awake::working())
+    }
+
     fn uninstall(&self, home: &UtterHome, keychain: bool) -> Result<Removed, CmdError> {
         let script = uninstall::script(home, keychain)?;
         crate::service_parts()?.service(home).refuse_uninstall()?;
@@ -215,6 +225,8 @@ struct Now {
     look: setup::Look,
     /// Uninstalling, once the user asked for it.
     removal: Option<Removal>,
+    /// The recording on its page, and its number.
+    recording: Option<(u64, Recording)>,
 }
 
 impl Now {
@@ -244,6 +256,10 @@ pub struct RealDaemon<O: Outside> {
     last: Cell<(bool, Grants)>,
     /// The first-run setup, while it is not done.
     setup: Option<setup::Guide>,
+    /// The thread of the recording on its page.
+    recording: Option<recording::Work>,
+    /// How many recordings there were.
+    recordings: u64,
 }
 
 const UNKNOWN: Grants = Grants::UNKNOWN;
@@ -279,12 +295,15 @@ impl<O: Outside> RealDaemon<O> {
                 failed: None,
                 look: setup::Look::default(),
                 removal: None,
+                recording: None,
             })),
             stop_download: Arc::default(),
             threads: Vec::new(),
             shown: RefCell::default(),
             unloads_at: Cell::default(),
             last: Cell::new((false, UNKNOWN)),
+            recording: None,
+            recordings: 0,
         }
     }
 
@@ -577,11 +596,19 @@ impl<O: Outside> Daemon for RealDaemon<O> {
             Run::Running { model_loaded: true } => self.unload_time(),
             _ => None,
         };
-        let (under, getting, update, checkup, removal) = {
+        let (under, getting, update, checkup, removal, recording) = {
             let now = lock(&self.now);
             let (update, checkup) = (now.update.clone(), now.checkup.clone());
             let removal = now.removal.clone();
-            (now.service, now.getting, update, checkup, removal)
+            let recording = now.recording.as_ref().map(|(_, r)| r.clone());
+            (
+                now.service,
+                now.getting,
+                update,
+                checkup,
+                removal,
+                recording,
+            )
         };
         if let Some(change) = under.and_then(|u| u.change) {
             run = Run::Changing(change);
@@ -603,7 +630,15 @@ impl<O: Outside> Daemon for RealDaemon<O> {
             // Its looks would open utter.app again and again while that is deleted.
             setup: removal.is_none().then(|| self.setup_state()).flatten(),
             removal,
+            recording,
         }
+    }
+
+    fn open_recording(&mut self, file: PathBuf) -> Result<(), String> {
+        if lock(&self.now).removal.is_some() {
+            return Err("utter is being removed.".into());
+        }
+        self.open_file(file)
     }
 
     fn act(&mut self, action: Action) -> Result<(), String> {
@@ -663,6 +698,7 @@ impl<O: Outside> Daemon for RealDaemon<O> {
                 (self.outside.open(&["-b", "com.apple.Terminal"])).map_err(said)
             }
             Action::Open(link) => self.outside.open(&[address(link)]).map_err(said),
+            Action::Recording(order) => self.recording(order),
             Action::Uninstall { keychain } => self.uninstall(keychain),
         }
     }
@@ -673,10 +709,12 @@ impl<O: Outside> Daemon for RealDaemon<O> {
 }
 
 /// Closing the window gives up a download, and waits for the rest: a restart cut off
-/// between its stop and its start would leave utter stopped.
+/// between its stop and its start would leave utter stopped. A recording is given up: the
+/// window asked first, and utter drops the piece when this end of the connection goes.
 impl<O: Outside> Drop for RealDaemon<O> {
     fn drop(&mut self) {
         self.stop_download.store(true, Ordering::Relaxed);
+        self.leave_recording();
         self.wait();
     }
 }
@@ -909,6 +947,10 @@ mod tests {
             } else {
                 looks.first().cloned().flatten()
             }
+        }
+        fn stay_awake(&self) -> Option<Awake> {
+            self.note("stay awake".into());
+            None
         }
         fn uninstall(&self, _: &UtterHome, keychain: bool) -> Result<Removed, CmdError> {
             self.note(format!("uninstall {:?}", uninstall::options(keychain)));

@@ -456,6 +456,8 @@ transcriptions and `utter status` says what is wrong.
 | `memory_target_mb`, `memory_limit_mb` | 600, 1300 | MB on top of the model's size: the speech worker's normal ceiling (above it, one log line), and the limit above which it is ended. Both count its graphics memory |
 | `max_connections` | 3 | Connections that may wait to send their request at once |
 | `max_queued` | 10 | App requests that may wait for their turn at once (1 to 10) |
+| `recordings_save` | file | What the window's Recordings page does with a finished text: `file` saves it, `clipboard` copies it, `both` does both |
+| `recordings_folder` | ~/Documents/utter | The folder those texts are saved in |
 | `worker_sandbox` | true | Run the speech worker in its sandbox (see [Privacy and security](#privacy-and-security)); keep it on |
 
 The model is chosen with `utter models use`, not `config set`.

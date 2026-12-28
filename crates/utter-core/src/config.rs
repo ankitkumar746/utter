@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -72,6 +72,10 @@ pub struct Config {
     pub indicator_message_seconds: u32,
     /// App requests that may wait for their turn at once (1 to 10).
     pub max_queued: u32,
+    /// What happens with a recording's text when it is done (the window's Recordings page).
+    pub recordings_save: RecordingsSave,
+    /// The folder those texts are saved in: a full path, or one that starts with `~/`.
+    pub recordings_folder: String,
     /// Per-app settings, by app name (`clients.NAME.wait_seconds = N`).
     pub clients: BTreeMap<String, ClientSettings>,
 }
@@ -124,6 +128,8 @@ impl Default for Config {
             indicator_in_screen_capture: false,
             indicator_message_seconds: 2,
             max_queued: 10,
+            recordings_save: RecordingsSave::File,
+            recordings_folder: "~/Documents/utter".to_owned(),
             clients: BTreeMap::new(),
         }
     }
@@ -272,6 +278,45 @@ impl Output {
     }
 }
 
+/// What happens with a recording's text when it is done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingsSave {
+    /// Saved as a file (the default).
+    File,
+    /// Only copied.
+    Clipboard,
+    /// Saved as a file, and copied.
+    Both,
+}
+
+impl RecordingsSave {
+    /// The value as written in settings.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RecordingsSave::File => "file",
+            RecordingsSave::Clipboard => "clipboard",
+            RecordingsSave::Both => "both",
+        }
+    }
+
+    /// Whether it makes a file.
+    pub fn saves(self) -> bool {
+        self != RecordingsSave::Clipboard
+    }
+
+    /// Whether it copies the text.
+    pub fn copies(self) -> bool {
+        self != RecordingsSave::File
+    }
+}
+
+/// Whether a setting may name this folder: a full path, or one in the user's own folder,
+/// without line breaks or the like.
+fn is_folder(path: &str) -> bool {
+    (path.starts_with('/') || path.starts_with("~/")) && !path.chars().any(char::is_control)
+}
+
 /// A problem in the settings file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigError {
@@ -365,7 +410,12 @@ const RULES: &[(&str, &str)] = &[
     ("indicator_in_screen_capture", "must be true or false"),
     ("indicator_message_seconds", "must be 1 to 30"),
     ("max_queued", "must be 1 to 10"),
+    ("recordings_save", "must be file, clipboard or both"),
+    ("recordings_folder", FOLDER_RULE),
 ];
+
+/// What `recordings_folder` allows.
+const FOLDER_RULE: &str = "must be a folder's full path, or start with ~/";
 
 fn rule_of(key: &str) -> Option<(&'static str, &'static str)> {
     RULES.iter().copied().find(|(k, _)| *k == key)
@@ -409,6 +459,8 @@ pub enum Kind {
     Model,
     /// `type` or `clipboard`.
     Output,
+    /// A folder's path.
+    Folder,
     /// One of these words.
     Choice(&'static [&'static str]),
 }
@@ -546,6 +598,16 @@ pub const SETTINGS: &[Setting] = &[
         kind: Kind::Number,
         about: "app requests that may wait for their turn at once, 1 to 10",
     },
+    Setting {
+        key: "recordings_save",
+        kind: Kind::Choice(&["file", "clipboard", "both"]),
+        about: "a recording's text, when the window's Recordings page is done: file, clipboard or both",
+    },
+    Setting {
+        key: "recordings_folder",
+        kind: Kind::Folder,
+        about: "the folder the Recordings page saves texts in",
+    },
 ];
 
 /// The setting called `key`.
@@ -582,6 +644,9 @@ pub fn value_text(setting: &Setting, input: &str) -> Result<String, String> {
                 setting.key
             )),
         },
+        // Quoted by the TOML library: a path may have quotes in it.
+        Kind::Folder if is_folder(input) => Ok(toml::Value::String(input.to_owned()).to_string()),
+        Kind::Folder => Err(format!("'{}' {FOLDER_RULE}", setting.key)),
         Kind::Choice(words) if words.contains(&input) => Ok(format!("\"{input}\"")),
         Kind::Choice(words) => Err(format!(
             "'{}' takes {}, not '{input}'",
@@ -631,8 +696,18 @@ impl Config {
             "indicator_in_screen_capture" => self.indicator_in_screen_capture.to_string(),
             "indicator_message_seconds" => self.indicator_message_seconds.to_string(),
             "max_queued" => self.max_queued.to_string(),
+            "recordings_save" => self.recordings_save.as_str().to_owned(),
+            "recordings_folder" => self.recordings_folder.clone(),
             _ => return None,
         })
+    }
+
+    /// The folder recordings' texts are saved in; `user_home` stands for `~`.
+    pub fn recordings_folder_in(&self, user_home: &Path) -> PathBuf {
+        match self.recordings_folder.strip_prefix("~/") {
+            Some(rest) => user_home.join(rest),
+            None => PathBuf::from(&self.recordings_folder),
+        }
     }
 
     /// The longest `client`'s requests wait for their turn.
@@ -674,12 +749,11 @@ pub fn with_setting(text: &str, key: &str, value: &str) -> Result<String, SetErr
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     match lines.iter().position(|l| is_key(l)) {
         Some(at) => {
-            // Settings values (numbers, booleans, levels, model IDs) have no `#`: one
-            // after the `=` starts a comment, kept. The check below catches the rest.
+            // The check below catches what this gets wrong.
             let old = &lines[at];
             let comment = old
                 .find('=')
-                .and_then(|eq| old[eq..].find('#').map(|h| old[eq + h..].to_owned()));
+                .and_then(|eq| comment_start(&old[eq..]).map(|h| old[eq + h..].to_owned()));
             lines[at] = match comment {
                 Some(c) => format!("{setting} {c}"),
                 None => setting.clone(),
@@ -718,6 +792,25 @@ pub fn with_setting(text: &str, key: &str, value: &str) -> Result<String, SetErr
         return Err(not_only());
     }
     Ok(out)
+}
+
+/// Where the comment after a value starts: at the first `#` that is not in quotes.
+fn comment_start(value: &str) -> Option<usize> {
+    let (mut quote, mut escaped) = (None, false);
+    for (at, c) in value.char_indices() {
+        match (quote, c) {
+            (None, '#') => return Some(at),
+            (None, '"' | '\'') => quote = Some(c),
+            (Some('"'), '\\') if !escaped => {
+                escaped = true;
+                continue;
+            }
+            (Some(q), _) if q == c && !escaped => quote = None,
+            _ => {}
+        }
+        escaped = false;
+    }
+    None
 }
 
 /// `text` with `client`'s wait set to `seconds` (see [`with_setting`]).
@@ -870,6 +963,9 @@ fn validate(text: &str, c: &Config) -> Result<(), ConfigError> {
             format!("must be 1 to 10, got {}", c.max_queued),
         ));
     }
+    if !is_folder(&c.recordings_folder) {
+        return Err(err("recordings_folder", FOLDER_RULE.to_owned()));
+    }
     for (name, client) in &c.clients {
         let key = format!("clients.{name}.wait_seconds");
         if name.parse::<ClientName>().is_err() {
@@ -1003,6 +1099,47 @@ mod tests {
             with_setting(text, "keep_recordings", "11"),
             Err(SetError::WouldBreak(_))
         ));
+    }
+
+    /// A `#` in a folder's name is no comment, and a quote in it does not end it.
+    #[test]
+    fn a_folder_with_any_name_can_be_set_and_changed() {
+        let folder = setting("recordings_folder").expect("setting");
+        let mut text = "recordings_folder = '~/a' # mine\n".to_owned();
+        for path in ["~/C# \"notes\"", "/Volumes/It's/#1", "~/a\\", "~/plain"] {
+            let value = value_text(folder, path).expect(path);
+            text = with_setting(&text, "recordings_folder", &value).expect(path);
+            let config = parse_config(&text).expect(path);
+            assert_eq!(config.recordings_folder, path);
+            assert!(text.ends_with(" # mine\n"), "{text}");
+            assert_eq!(text.matches("mine").count(), 1, "{text}");
+        }
+        for bad in ["notes", "", "~", "~other/x", "/a\nb"] {
+            assert!(value_text(folder, bad).is_err(), "{bad:?}");
+            let text = format!("recordings_folder = {}\n", toml::Value::from(bad));
+            let e = parse_config(&text).expect_err(bad);
+            assert!(e.detail().ends_with(FOLDER_RULE), "{}", e.detail());
+        }
+    }
+
+    #[test]
+    fn recordings_go_to_a_file_in_documents_unless_set() {
+        let c = Config::default();
+        assert!(c.recordings_save.saves() && !c.recordings_save.copies());
+        assert_eq!(
+            c.recordings_folder_in(Path::new("/Users/me")),
+            Path::new("/Users/me/Documents/utter")
+        );
+        let c =
+            parse_config("recordings_save = \"both\"\nrecordings_folder = \"/x\"\n").expect("ok");
+        assert!(c.recordings_save.saves() && c.recordings_save.copies());
+        assert_eq!(
+            c.recordings_folder_in(Path::new("/Users/me")),
+            Path::new("/x")
+        );
+        let c = parse_config("recordings_save = \"clipboard\"\n").expect("ok");
+        assert!(!c.recordings_save.saves() && c.recordings_save.copies());
+        assert!(parse_config("recordings_save = \"no\"\n").is_err());
     }
 
     #[test]

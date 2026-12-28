@@ -4,7 +4,8 @@
 //! own short-lived process: it reads and writes `config.toml`, as `utter config` does, and
 //! the running utter applies the change.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
@@ -23,6 +24,9 @@ use crate::permissions::Grant;
 pub mod layout;
 pub mod open;
 mod pages;
+pub mod recording;
+#[cfg(test)]
+mod recording_tests;
 pub mod removal;
 pub mod screen;
 pub mod setup;
@@ -46,6 +50,8 @@ pub enum Section {
     General,
     /// The trigger key and live words.
     Dictation,
+    /// Files that become text.
+    Recordings,
     /// The word list.
     Words,
     /// The speech model.
@@ -86,9 +92,10 @@ pub type Tile = (&'static str, Tint);
 
 impl Section {
     /// Every section, in the sidebar's order.
-    pub const ALL: [Section; 7] = [
+    pub const ALL: [Section; 8] = [
         Section::General,
         Section::Dictation,
+        Section::Recordings,
         Section::Words,
         Section::Model,
         Section::Privacy,
@@ -101,6 +108,7 @@ impl Section {
         match self {
             Section::General => "General",
             Section::Dictation => "Dictation",
+            Section::Recordings => "Recordings",
             Section::Words => "Words",
             Section::Model => "Model",
             Section::Privacy => "Privacy & History",
@@ -114,6 +122,7 @@ impl Section {
         match self {
             Section::General => "general",
             Section::Dictation => "dictation",
+            Section::Recordings => "recordings",
             Section::Words => "words",
             Section::Model => "model",
             Section::Privacy => "privacy",
@@ -132,6 +141,7 @@ impl Section {
         match self {
             Section::General => ("slider.horizontal.3", Tint::Grey),
             Section::Dictation => ("mic", Tint::Indigo),
+            Section::Recordings => ("waveform", Tint::Orange),
             Section::Words => ("text.book.closed", Tint::Teal),
             Section::Model => ("cpu", Tint::Purple),
             Section::Privacy => ("checkmark.shield", Tint::Blue),
@@ -305,6 +315,8 @@ pub struct State {
     pub setup: Option<setup::Setup>,
     /// Uninstalling, once the user asked for it: the window then shows nothing else.
     pub removal: Option<removal::Removal>,
+    /// The recording on the Recordings page, once one was chosen.
+    pub recording: Option<recording::Recording>,
 }
 
 /// Something only the service code can do.
@@ -351,6 +363,8 @@ pub enum Action {
         /// The box about the keychain was ticked.
         keychain: bool,
     },
+    /// The Recordings page: what its buttons do with the recording on it.
+    Recording(recording::Order),
     /// Setup: does what belongs to the end of this step, and goes to the next one.
     Next,
     /// Setup: goes one step back.
@@ -386,6 +400,11 @@ pub trait Daemon: Send {
     fn state(&self) -> State;
     /// Does `action`, or starts it if it takes long; `Err` is shown to the user.
     fn act(&mut self, action: Action) -> Result<(), String>;
+    /// Puts this file on the Recordings page, in the place of the one there.
+    fn open_recording(&mut self, file: PathBuf) -> Result<(), String> {
+        let _ = file;
+        Err("utter cannot open recordings here.".into())
+    }
     /// Why something that [`Daemon::act`] started did not work, told once.
     fn failure(&mut self) -> Option<String> {
         None
@@ -519,6 +538,10 @@ pub enum Press {
     Reset,
     /// Answers the uninstall sheet: go ahead, or not.
     Answer(bool),
+    /// Asks for a file for the Recordings page.
+    ChooseRecording,
+    /// Asks for the folder recordings' texts are saved in.
+    ChooseFolder,
     /// Closes the window.
     Quit,
 }
@@ -625,6 +648,8 @@ pub enum Control {
     Badge(Mark, String),
     /// Something is going on.
     Spinner,
+    /// How much is done, in percent, as wide as the row, which has nothing else.
+    Bar(u8),
 }
 
 /// The round button at the left of a row that is one choice of several.
@@ -699,6 +724,8 @@ pub enum Item {
     Words(Vec<words::Entry>),
     /// Two fields and a button for one more pair.
     NewWord(NewWord),
+    /// A recording's text, in paragraphs.
+    Text(Vec<Arc<str>>),
     /// utter's icon, name and version.
     App,
     /// Small text on the page itself.
@@ -785,6 +812,10 @@ pub enum Click {
     AddWord(words::Entry),
     /// Took the pair with this left side off the list.
     RemoveWord(String),
+    /// Chose or dropped this file for the Recordings page.
+    Recording(PathBuf),
+    /// Chose this folder for recordings' texts.
+    Folder(PathBuf),
 }
 
 /// Work for the worker thread ([`serve`]).
@@ -811,6 +842,8 @@ pub enum Job {
     AddWord(words::Entry),
     /// Take the pair with this left side off it.
     RemoveWord(String),
+    /// Put this file on the Recordings page.
+    Recording(PathBuf),
     /// Only put the controls back to what is true.
     Refresh,
     /// Whether the user can see the window (not while it is covered or in the Dock).
@@ -833,10 +866,17 @@ pub fn job(click: Click) -> Job {
         Click::Press(Press::ShowWords) => Job::ShowWords,
         Click::AddWord(pair) => Job::AddWord(pair),
         Click::RemoveWord(heard) => Job::RemoveWord(heard),
-        // The window itself does these, or knows which pair they are about.
-        Click::Press(Press::Answer(_) | Press::Quit | Press::AddWord | Press::RemoveWord) => {
-            Job::Refresh
-        }
+        Click::Recording(file) => Job::Recording(file),
+        Click::Folder(folder) => folder_job(&folder),
+        // The window itself does these, or knows what they are about.
+        Click::Press(
+            Press::Answer(_)
+            | Press::Quit
+            | Press::AddWord
+            | Press::RemoveWord
+            | Press::ChooseRecording
+            | Press::ChooseFolder,
+        ) => Job::Refresh,
         Click::Switch(Switch::Login, true) => Job::Act(Action::LoginOn),
         Click::Switch(Switch::Login, false) => Job::Act(Action::LoginOff),
         Click::Switch(Switch::Setting(key), on) => Job::Set {
@@ -872,6 +912,24 @@ pub fn job(click: Click) -> Job {
                 key: Some(number.key),
             }),
         },
+    }
+}
+
+/// Saves recordings' texts in `folder` from now on.
+fn folder_job(folder: &Path) -> Job {
+    let key = recording::FOLDER.to_owned();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match folder.to_str() {
+        // A setting's value has no spaces around it.
+        Some(name) if name.trim() == name => Job::Set {
+            key,
+            value: short_path(folder, home.as_deref()),
+        },
+        _ => Job::Refuse(Problem {
+            key: Some(key),
+            text: "utter cannot write this folder’s name in its settings file. Choose another."
+                .into(),
+        }),
     }
 }
 
@@ -978,6 +1036,10 @@ pub fn question(click: &Click, facts: &Facts) -> Option<Question> {
                 false,
             )
         }
+        // Before the user looks for a file; one that was dropped asks the same.
+        Click::Press(Press::ChooseRecording) | Click::Recording(_) => {
+            recording::replacing(facts.state.recording.as_ref()).map(Question::Alert)
+        }
         Click::Press(Press::Act(Action::Uninstall { .. })) => Some(Question::Uninstall),
         Click::Press(Press::Act(Action::SetUp(Permission::Paste))) => Some(Question::PasteSteps),
         _ => None,
@@ -1044,7 +1106,11 @@ pub fn serve(
     let mut watched = true;
     loop {
         // Setup and uninstalling go on beside System Settings, which may cover the window.
-        let idle = !watched && facts.state.setup.is_none() && facts.state.removal.is_none();
+        // So does a recording, which the user may look at beside other windows.
+        let recording = facts.state.recording.as_ref();
+        let under_way = recording.is_some_and(recording::Recording::is_moving);
+        let idle =
+            !watched && !under_way && facts.state.setup.is_none() && facts.state.removal.is_none();
         let next = if idle {
             jobs.recv().map_err(|_| RecvTimeoutError::Disconnected)
         } else {
@@ -1106,6 +1172,7 @@ pub fn serve(
                 Job::AddWord(pair) => words::add(&words_file, &pair.heard, &pair.typed)
                     .map(|_| added = added.wrapping_add(1))
                     .map_err(|e| (Some(WORDS.to_owned()), words_problem(&e))),
+                Job::Recording(file) => daemon.open_recording(file).map_err(|text| (None, text)),
                 // One that is gone already is fine.
                 Job::RemoveWord(heard) => words::remove(&words_file, &heard)
                     .map(|_| ())

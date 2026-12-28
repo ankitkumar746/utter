@@ -17,13 +17,13 @@ fn run(f: &FakeUtter, file: &Path, opts: &Opts) -> (String, String, Result<(), S
     (text(out), text(err), done)
 }
 
-struct Clip {
-    dir: tempfile::TempDir,
-    path: PathBuf,
+pub struct Clip {
+    pub dir: tempfile::TempDir,
+    pub path: PathBuf,
 }
 
 /// A WAV file of `secs` seconds of sound, silent for half a second every 25 seconds.
-fn clip(secs: usize) -> Clip {
+pub fn clip(secs: usize) -> Clip {
     let samples: Vec<i16> = (0..secs * RATE)
         .map(|i| match i % (25 * RATE) {
             at if i > RATE && at < RATE / 2 => 0,
