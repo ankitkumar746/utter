@@ -12,8 +12,9 @@ use std::path::Path;
 use std::ptr::{NonNull, null_mut};
 
 use objc2_audio_toolbox::{
-    ExtAudioFileDispose, ExtAudioFileGetProperty, ExtAudioFileOpenURL, ExtAudioFilePropertyID,
-    ExtAudioFileRead, ExtAudioFileRef, ExtAudioFileSetProperty,
+    AudioFileGetProperty, AudioFileID, ExtAudioFileDispose, ExtAudioFileGetProperty,
+    ExtAudioFileOpenURL, ExtAudioFilePropertyID, ExtAudioFileRead, ExtAudioFileRef,
+    ExtAudioFileSetProperty, kAudioFilePropertyEstimatedDuration, kExtAudioFileProperty_AudioFile,
     kExtAudioFileProperty_ClientDataFormat, kExtAudioFileProperty_FileDataFormat,
     kExtAudioFileProperty_FileLengthFrames,
 };
@@ -42,7 +43,7 @@ pub enum AudioFileError {
     /// macOS cannot read what is in it.
     #[error("no sound that utter can read")]
     Unknown,
-    /// It opened, but reading stopped with an error.
+    /// It opened, but reading stopped with an error, or well before the end it tells.
     #[error("the file is damaged")]
     Damaged,
 }
@@ -52,6 +53,8 @@ pub struct AudioFile {
     file: Handle,
     channels: usize,
     duration_ms: Option<u64>,
+    /// Frames given out so far.
+    read: usize,
     /// What macOS writes into: [`FRAMES`] frames of all channels.
     buffer: Vec<f32>,
 }
@@ -113,16 +116,24 @@ impl AudioFile {
         if status != 0 {
             return Err(AudioFileError::Unknown);
         }
-        // Only for showing progress, so a file that does not tell is no error.
+        // A file that does not tell its length is no error. The estimate is asked for in any
+        // case: without it, macOS stops after a second of FLAC in an OGG file, and takes damage
+        // in an OGG file for its end.
+        let estimate = file.estimated_secs();
         let frames: i64 = file
             .property(kExtAudioFileProperty_FileLengthFrames, 0)
             .unwrap_or(0);
-        let ms = frames as f64 * 1000.0 / format.mSampleRate;
+        let secs = match frames as f64 / format.mSampleRate {
+            secs if secs > 0.0 => secs,
+            _ => estimate.unwrap_or(0.0),
+        };
+        let ms = secs * 1000.0;
         let channels = channels as usize;
         Ok(AudioFile {
             file,
             channels,
             duration_ms: (ms.is_finite() && ms >= 1.0).then_some(ms as u64),
+            read: 0,
             buffer: vec![0.0; FRAMES * channels],
         })
     }
@@ -157,8 +168,20 @@ impl AudioFile {
             return Err(AudioFileError::Damaged);
         }
         let samples = (frames as usize).min(FRAMES) * self.channels;
+        if samples == 0 && self.ended_early() {
+            return Err(AudioFileError::Damaged);
+        }
+        self.read += samples / self.channels;
         out.extend(self.buffer[..samples].chunks_exact(self.channels).map(mix));
         Ok(samples > 0)
+    }
+
+    /// Whether much less was read than the file says it has: macOS takes some damage, and a
+    /// file that is cut off, for the end. Files tell their length to a tenth of a second or so.
+    fn ended_early(&self) -> bool {
+        let read_ms = (self.read * 1_000 / RATE) as u64;
+        self.duration_ms
+            .is_some_and(|told| read_ms + (told / 50).max(2_000) < told)
     }
 }
 
@@ -178,8 +201,37 @@ const NO_FORMAT: AudioStreamBasicDescription = AudioStreamBasicDescription {
 trait Plain: Copy {}
 impl Plain for AudioStreamBasicDescription {}
 impl Plain for i64 {}
+/// The pointer macOS keeps for the file; used only while [`Handle`] lives.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+struct FilePointer(AudioFileID);
+impl Plain for FilePointer {}
 
 impl Handle {
+    /// How long macOS thinks the file is, in seconds.
+    fn estimated_secs(&self) -> Option<f64> {
+        let file: AudioFileID = self
+            .property(kExtAudioFileProperty_AudioFile, FilePointer(null_mut()))
+            .ok()?
+            .0;
+        if file.is_null() {
+            return None;
+        }
+        let mut secs = 0.0f64;
+        let mut size = size_of::<f64>() as u32;
+        // SAFETY: `file` belongs to the open `self`, which outlives the call; the property's
+        // value is an f64, and `size` tells the size of the local one it is written to.
+        let status = unsafe {
+            AudioFileGetProperty(
+                file,
+                kAudioFilePropertyEstimatedDuration,
+                NonNull::from(&mut size),
+                NonNull::from(&mut secs).cast(),
+            )
+        };
+        (status == 0).then_some(secs)
+    }
+
     /// A property of the file, read over `value`.
     fn property<T: Plain>(
         &self,
@@ -205,9 +257,10 @@ impl Handle {
     }
 }
 
-/// One sample from those of all channels.
+/// One sample from those of all channels: the mean of two. With more (a film's sound, mostly
+/// silent but for the voice in the middle), also half the sum, so the voice stays loud enough.
 fn mix(frame: &[f32]) -> i16 {
-    let mean = frame.iter().sum::<f32>() / frame.len() as f32;
+    let mean = frame.iter().sum::<f32>() / frame.len().min(2) as f32;
     // `as` keeps what is out of range at the ends, and makes silence of not-a-number.
     (mean * 32_768.0).round() as i16
 }
@@ -304,6 +357,43 @@ mod tests {
             std::fs::copy(sample("clip.m4a"), &path).expect("copy");
             assert!(read_all(&path).0.len() > RATE);
         }
+    }
+
+    #[test]
+    fn a_file_that_ends_before_its_time_is_damaged() {
+        let dir = tempfile::tempdir().expect("dir");
+        let quiet = wav(16_000, 1, &vec![0; 10 * RATE]);
+        let path = dir.path().join("long.flac");
+        let made = std::process::Command::new("/usr/bin/afconvert")
+            .args(["-f", "flac", "-d", "flac"])
+            .args([quiet.path(), &path])
+            .status();
+        assert!(made.expect("afconvert").success());
+        assert_eq!(read_all(&path).0.len(), 10 * RATE);
+        let whole = std::fs::read(&path).expect("read");
+        std::fs::write(&path, &whole[..whole.len() - whole.len() / 4]).expect("write");
+        let mut file = AudioFile::open(&path).expect("open");
+        let mut samples = Vec::new();
+        let end = loop {
+            match file.read(&mut samples) {
+                Ok(true) => {}
+                other => break other,
+            }
+        };
+        assert!(matches!(end, Err(AudioFileError::Damaged)), "{end:?}");
+    }
+
+    #[test]
+    fn flac_in_an_ogg_file_is_read_to_its_end() {
+        let (read, ms) = read_all(&sample("clip-flac.ogg"));
+        assert!((read.len() as f64 / RATE as f64 - 1.5).abs() < 0.12);
+        assert!(ms.is_some_and(|ms| (1_400..1_650).contains(&ms)), "{ms:?}");
+    }
+
+    #[test]
+    fn a_voice_on_one_of_six_channels_stays_loud() {
+        assert_eq!(mix(&[0.0, 0.0, 0.5, 0.0, 0.0, 0.0]), 8_192);
+        assert_eq!(mix(&[0.9; 6]), i16::MAX);
     }
 
     #[test]

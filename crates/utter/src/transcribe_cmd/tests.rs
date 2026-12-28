@@ -116,19 +116,17 @@ fn a_busy_utter_does_not_end_a_file_that_is_under_way() {
 
 #[test]
 fn a_model_that_loads_again_does_not_end_the_file() {
-    let not_ready = (503, json!({"error": "not_ready", "message": "why"}));
-    let health = |state: &str| (200, json!({"state": state}));
+    let not_ready = |why: &str| (503, json!({"error": "not_ready", "message": why}));
     let f = replies(vec![
         text("one"),
-        not_ready.clone(),
-        health("loading"),
+        not_ready(utter_daemon::api::LOADING),
         text("two"),
         text("three"),
     ]);
     let (out, _, done) = run(&f, &clip(70).path, &Opts::default());
     assert_eq!((out.as_str(), done), ("one two three\n", Ok(())));
     // `utter cancel`, or an utter that is stopping.
-    let f = replies(vec![text("one"), not_ready, health("ready")]);
+    let f = replies(vec![text("one"), not_ready("why")]);
     let (out, _, done) = run(&f, &clip(70).path, &Opts::default());
     assert_eq!(out, "one\n");
     assert!(done.is_err_and(|e| e.contains("not ready: why")));
@@ -233,8 +231,8 @@ fn json_is_one_reply_for_the_whole_file() {
     assert!(done.is_err());
     let reply = read(&out);
     assert_eq!(
-        (&reply["error"], &reply["text"]),
-        (&json!("internal"), &json!("one"))
+        (&reply["error"], &reply["text"], &reply["incomplete"]),
+        (&json!("internal"), &json!("one"), &json!(true))
     );
 }
 
@@ -250,6 +248,13 @@ fn the_text_can_go_to_a_new_file() {
     // A failure at the start leaves nothing behind.
     let failed = (500, json!({"error": "internal", "message": "it failed"}));
     let (_, _, done) = run(&replies(vec![failed]), &clip.path, &opts(&notes));
+    assert!(done.is_err() && !notes.exists());
+    let busy = (429, json!({"error": "busy", "message": "busy now"}));
+    let as_json = Opts {
+        json: true,
+        ..opts(&notes)
+    };
+    let (_, _, done) = run(&replies(vec![busy]), &clip.path, &as_json);
     assert!(done.is_err() && !notes.exists());
 
     let f = replies(vec![text("hello there")]);
@@ -308,4 +313,87 @@ fn what_cannot_be_read_is_told_in_plain_words() {
     let (_, _, done) = run(&f, &clip(0).path, &Opts::default());
     assert!(done.is_err_and(|e| e.contains("no sound") || e.contains("cannot read")));
     assert_eq!(sent(&f), 0);
+}
+
+#[test]
+fn a_file_of_the_users_put_in_the_place_of_the_new_one_stays() {
+    let clip = clip(20);
+    let notes = clip.dir.path().join("notes.txt");
+    let at = notes.clone();
+    let f = fake_utter(move |_| {
+        std::fs::remove_file(&at).expect("remove");
+        std::fs::write(&at, "").expect("write");
+        json_reply(500, &json!({"error": "internal", "message": "it failed"}))
+    });
+    let opts = Opts {
+        output: Some(notes.clone()),
+        ..Opts::default()
+    };
+    assert!(run(&f, &clip.path, &opts).2.is_err());
+    assert!(notes.exists());
+
+    // A link to a file that is not there yet stays a link.
+    let link = clip.dir.path().join("link.txt");
+    std::os::unix::fs::symlink(clip.dir.path().join("later.txt"), &link).expect("link");
+    let failed = (500, json!({"error": "internal", "message": "it failed"}));
+    let opts = Opts {
+        output: Some(link.clone()),
+        ..Opts::default()
+    };
+    assert!(run(&replies(vec![failed]), &clip.path, &opts).2.is_err());
+    assert!(link.is_symlink());
+}
+
+#[test]
+fn ctrl_c_stops_after_the_piece_and_keeps_the_text() {
+    let stop_in = |reply: (u16, Value), json: bool| {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (seen, count) = (stop.clone(), AtomicUsize::new(0));
+        let f = fake_utter(move |_| {
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                return json_reply(200, &json!({"text": "one"}));
+            }
+            seen.store(true, Ordering::SeqCst);
+            json_reply(reply.0, &reply.1)
+        });
+        let opts = Opts {
+            stop,
+            json,
+            ..Opts::default()
+        };
+        run(&f, &clip(70).path, &opts)
+    };
+    let (out, _, done) = stop_in(text("two"), false);
+    assert_eq!(out, "one two\n");
+    let why = done.expect_err("stopped");
+    assert_eq!(why, "stopped at 0:50 of the recording: you pressed Ctrl-C");
+    // Also while it waits for a busy utter.
+    let busy = (429, json!({"error": "busy", "message": "busy now"}));
+    let (out, _, done) = stop_in(busy, true);
+    let reply: Value = serde_json::from_str(&out).expect("json");
+    assert_eq!(
+        (&reply["text"], &reply["incomplete"]),
+        (&json!("one"), &json!(true))
+    );
+    assert!(done.is_err_and(|e| e.contains("0:25") && e.contains("Ctrl-C")));
+}
+
+#[test]
+fn a_long_wait_is_shown() {
+    let busy = (429, json!({"error": "busy", "message": "busy now"}));
+    let f = replies(vec![text("one"), busy, text("two"), text("three")]);
+    let opts = Opts {
+        show: Show::Progress,
+        ..Opts::default()
+    };
+    let (_, err, done) = run(&f, &clip(70).path, &opts);
+    assert_eq!(done, Ok(()));
+    assert!(err.contains("%), waiting: utter is busy\r"), "{err:?}");
+}
+
+#[test]
+fn names_never_pass_terminal_escapes() {
+    let f = replies(vec![text("never")]);
+    let (_, _, done) = run(&f, Path::new("/none\u{1b}[31m.m4a"), &Opts::default());
+    assert!(done.is_err_and(|e| !e.contains('\u{1b}')));
 }

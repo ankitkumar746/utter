@@ -16,7 +16,7 @@ libc = "0.2"
 rustix = { version = "1", features = ["fs", "process"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["rt-multi-thread", "signal"] }
 utter-app = { path = "../utter-app" }
 utter-core = { path = "../utter-core" }
 utter-daemon = { path = "../utter-daemon" }

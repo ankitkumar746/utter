@@ -5,7 +5,10 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -13,7 +16,7 @@ use utter_core::wav::wav_bytes;
 use utter_engine::prep::{FIRST_CUT_NEEDS, first_cut};
 
 use crate::audio_file::{AudioFile, AudioFileError, RATE};
-use crate::client::{Client, ClientError, QUICK, Reply};
+use crate::client::{Client, Reply};
 use crate::cmd::{CmdError, Out};
 use crate::running::NO_TOKEN;
 
@@ -64,6 +67,8 @@ pub struct Opts {
     pub json: bool,
     /// What to tell meanwhile.
     pub show: Show,
+    /// Set to stop after the piece utter is working on (Ctrl-C).
+    pub stop: Arc<AtomicBool>,
 }
 
 /// `utter transcribe <file>`.
@@ -80,36 +85,52 @@ pub fn transcribe(
     let Some(path) = &opts.output else {
         return write_text(client, sound, opts, io.out, io.err);
     };
-    let is_new = !path.exists();
-    let mut out = new_file(path)?;
+    let (mut out, is_new) = new_file(path)?;
     let done = write_text(client, sound, opts, &mut out, io.err);
-    if done.is_err() && is_new && out.metadata().is_ok_and(|m| m.is_file() && m.len() == 0) {
+    if done.is_err() && is_new && is_still_empty(&out, path) {
         let _ = std::fs::remove_file(path);
     }
     done
 }
 
+/// Whether `path` is still the file `out`, with nothing in it.
+fn is_still_empty(out: &File, path: &Path) -> bool {
+    match (out.metadata(), std::fs::symlink_metadata(path)) {
+        (Ok(out), Ok(at)) => out.len() == 0 && (out.dev(), out.ino()) == (at.dev(), at.ino()),
+        _ => false,
+    }
+}
+
 /// Opens the file the text goes to. One that has something in it is never overwritten: it may
-/// be a corrected text, or the recording itself.
-fn new_file(path: &Path) -> Result<File, CmdError> {
-    let at = |e: std::io::Error| CmdError(format!("{}: {e}", path.display()));
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(at)?;
+/// be a corrected text, or the recording itself. Also tells whether it was made here.
+fn new_file(path: &Path) -> Result<(File, bool), CmdError> {
+    let at = |e: std::io::Error| CmdError(format!("{}: {e}", shown(path)));
+    let mut options = OpenOptions::new();
+    options.append(true);
+    match options.clone().create_new(true).open(path) {
+        Ok(file) => return Ok((file, true)),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(at(e)),
+    }
+    // `create`: the name may be a link to a file that is not there yet.
+    let file = options.create(true).open(path).map_err(at)?;
     let meta = file.metadata().map_err(at)?;
     if meta.is_file() && meta.len() > 0 {
         return Err(CmdError(format!(
             "{} already exists; choose another name, or delete it first",
-            path.display()
+            shown(path)
         )));
     }
-    Ok(file)
+    Ok((file, false))
+}
+
+/// A file's name, safe to print to a terminal.
+fn shown(path: &Path) -> String {
+    crate::cmd::printable(&path.display().to_string())
 }
 
 fn cannot_read(file: &Path, e: &AudioFileError) -> CmdError {
-    let file = file.display();
+    let file = shown(file);
     CmdError(match e {
         AudioFileError::Io(e) => format!("{file}: {e}"),
         AudioFileError::NotAFile => format!("{file} is not a file; give a sound file"),
@@ -139,7 +160,20 @@ fn write_text(
         )?,
         _ => {}
     }
-    let done = each_piece(client, sound, &options(opts), |end_ms, reply| {
+    let mut at_ms = 0;
+    let done = each_piece(client, sound, opts, |step| {
+        let (end_ms, reply) = match step {
+            Step::Done { end_ms, reply } => (end_ms, reply),
+            Step::Waiting => {
+                if opts.show == Show::Progress {
+                    progress(err, at_ms, length)?;
+                    write!(err, ", waiting: utter is busy")?;
+                    err.flush()?;
+                }
+                return Ok(());
+            }
+        };
+        at_ms = end_ms;
         let text = reply["text"].as_str().unwrap_or_default();
         let text = crate::cmd::printable(text.trim());
         if !opts.json && !text.is_empty() {
@@ -158,12 +192,15 @@ fn write_text(
     }
     if opts.json {
         let mut reply = whole.reply();
-        if let Err(Stopped { reply: error, .. }) = &done {
-            for (key, value) in error.as_object().into_iter().flatten() {
+        if let Err(stopped) = &done {
+            reply["incomplete"] = json!(true);
+            reply["message"] = json!(stopped.why.0);
+            for (key, value) in stopped.reply.as_object().into_iter().flatten() {
                 reply[key] = value.clone();
             }
         }
-        if reply != json!({}) {
+        // An error alone would only be in the way in a file: the next try needs its name.
+        if whole.pieces > 0 || opts.output.is_none() {
             writeln!(out, "{reply}")?;
         }
     } else {
@@ -216,6 +253,14 @@ fn progress(err: &mut dyn Write, at_ms: u64, length_ms: Option<u64>) -> std::io:
     err.flush()
 }
 
+/// What happens while a file is worked on.
+enum Step {
+    /// utter is busy with something else.
+    Waiting,
+    /// A piece is done, up to `end_ms` of the file.
+    Done { end_ms: u64, reply: Value },
+}
+
 /// Why the work on a file ended early.
 struct Stopped {
     /// How much of the sound was done.
@@ -230,15 +275,41 @@ struct Stopped {
 fn each_piece(
     client: &Client,
     sound: AudioFile,
-    options: &Value,
-    mut on_piece: impl FnMut(u64, Value) -> Result<(), CmdError>,
+    opts: &Opts,
+    mut on: impl FnMut(Step) -> Result<(), CmdError>,
 ) -> Result<(), Stopped> {
+    let options = options(opts);
+    let by_user = || opts.stop.load(Ordering::Relaxed);
     let mut pieces = Pieces::new(sound);
     let mut at_ms = 0;
     while let Some(samples) = pieces.next() {
         let stopped = |why: CmdError, reply: Value| Stopped { at_ms, why, reply };
-        let mut reply = send(client, &samples, options, at_ms == 0)
-            .map_err(|e| stopped(e.into(), Value::Null))?;
+        let ctrl_c = || stopped(CmdError("you pressed Ctrl-C".into()), Value::Null);
+        if by_user() {
+            return Err(ctrl_c());
+        }
+        let wav = wav_bytes(&samples);
+        let mut loading_since = None;
+        let mut reply = loop {
+            let reply = client
+                .transcribe(&wav, &options, PIECE_WAIT)
+                .map_err(|e| stopped(e.into(), Value::Null))?;
+            // Once a file is under way it is not given up because utter is busy or loads its
+            // model again.
+            if at_ms == 0 || !passes_by_itself(&reply, &mut loading_since) {
+                break reply;
+            }
+            on(Step::Waiting).map_err(|e| stopped(e, Value::Null))?;
+            // At most half a minute: a dictation that ends sooner frees utter.
+            let pause = Duration::from_secs(reply.retry_after.unwrap_or(0).min(30)).max(PAUSE);
+            let until = Instant::now() + pause;
+            while Instant::now() < until && !by_user() {
+                std::thread::sleep(PAUSE.min(Duration::from_millis(100)));
+            }
+            if by_user() {
+                return Err(ctrl_c());
+            }
+        };
         if reply.status != 200 {
             return Err(stopped(refused(&reply), reply.body));
         }
@@ -248,11 +319,13 @@ fn each_piece(
         }
         shift_gaps(&mut reply.body, at_ms);
         let end_ms = pieces.sent_ms();
-        on_piece(end_ms, reply.body).map_err(|e| stopped(e, Value::Null))?;
+        let reply = reply.body;
+        on(Step::Done { end_ms, reply }).map_err(|e| stopped(e, Value::Null))?;
         at_ms = end_ms;
     }
     let why = match (pieces.damaged, at_ms) {
-        (true, _) => "the file is damaged from there on",
+        (true, 0) => "the file is damaged: utter found no sound in it",
+        (true, _) => "the file is damaged or cut off from there on",
         (false, 0) => "there is no sound in the file",
         (false, _) => return Ok(()),
     };
@@ -310,44 +383,27 @@ impl Pieces {
     }
 }
 
-/// Sends one piece. Once a file is under way it is not given up because utter is busy or loads
-/// its model again: the piece is sent once more a little later.
-fn send(
-    client: &Client,
-    samples: &[i16],
-    options: &Value,
-    first: bool,
-) -> Result<Reply, ClientError> {
-    let wav = wav_bytes(samples);
-    let mut loading_since = None;
-    loop {
-        let reply = client.transcribe(&wav, options, PIECE_WAIT)?;
-        let again = !first
-            && match reply.body["error"].as_str() {
-                Some("busy") => {
-                    loading_since = None;
-                    true
-                }
-                Some("not_ready") => {
-                    let since = *loading_since.get_or_insert_with(Instant::now);
-                    since.elapsed() < LOADING_WAIT
-                        && client.get("/v1/health", QUICK)?.body["state"] == "loading"
-                }
-                _ => false,
-            };
-        if !again {
-            return Ok(reply);
+/// Whether utter refused a piece for a reason that ends without anyone doing something.
+fn passes_by_itself(reply: &Reply, loading_since: &mut Option<Instant>) -> bool {
+    match reply.body["error"].as_str() {
+        Some("busy") => {
+            *loading_since = None;
+            true
         }
-        // At most half a minute: a dictation that ends sooner frees utter.
-        std::thread::sleep(Duration::from_secs(reply.retry_after.unwrap_or(0).min(30)).max(PAUSE));
+        // Not after `utter cancel`, which answers `not_ready` too.
+        Some("not_ready") if reply.body["message"] == utter_daemon::api::LOADING => {
+            loading_since.get_or_insert_with(Instant::now).elapsed() < LOADING_WAIT
+        }
+        _ => false,
     }
 }
 
 /// What a refusal means for the user.
 fn refused(reply: &Reply) -> CmdError {
-    let code = reply.body["error"].as_str().unwrap_or("");
-    let message = reply.body["message"].as_str().unwrap_or("no message");
-    CmdError(match code {
+    let said = |key: &str| reply.body[key].as_str().map(crate::cmd::printable);
+    let code = said("error").unwrap_or_default();
+    let message = said("message").unwrap_or_else(|| "no message".into());
+    CmdError(match code.as_str() {
         "busy" => format!(
             "utter is busy: {message}; try again in {} s (`utter clients set cli --wait <seconds>` sets how long `utter transcribe` waits for its turn)",
             reply.retry_after.unwrap_or(1)
@@ -462,6 +518,31 @@ fn missing_text(reply: &Value) -> Option<String> {
     } else {
         format!("No text for {places}, although there is speech.")
     })
+}
+
+/// After this, the first Ctrl-C sets the flag, so that the text so far is written and utter
+/// keeps its model; a second one ends the program at once.
+pub fn stop_on_ctrl_c(notes: bool) -> std::io::Result<Arc<AtomicBool>> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let seen = stop.clone();
+    let signals = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()?;
+    std::thread::spawn(move || {
+        signals.block_on(async {
+            if tokio::signal::ctrl_c().await.is_err() {
+                return;
+            }
+            seen.store(true, Ordering::Relaxed);
+            if notes {
+                eprintln!("\nStopping after this piece; Ctrl-C again stops at once.");
+            }
+            if tokio::signal::ctrl_c().await.is_ok() {
+                std::process::exit(130);
+            }
+        });
+    });
+    Ok(stop)
 }
 
 #[cfg(test)]

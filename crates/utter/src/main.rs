@@ -548,9 +548,11 @@ fn main() -> ExitCode {
         }) => run(|home, io| {
             use std::io::IsTerminal;
             let client = client::Client::for_home(home);
+            let notes = std::io::stderr().is_terminal();
             let opts = transcribe_cmd::Opts {
+                stop: transcribe_cmd::stop_on_ctrl_c(notes)?,
                 show: transcribe_cmd::Show::pick(
-                    std::io::stderr().is_terminal(),
+                    notes,
                     std::io::stdout().is_terminal() && output.is_none() && !json,
                 ),
                 output,

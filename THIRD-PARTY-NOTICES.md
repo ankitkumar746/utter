@@ -24,12 +24,12 @@ into the `utter` program for its self-test:
 
 ## LibriSpeech (file format test clips)
 
-`crates/utter/tests/audio/` holds 1.5 seconds of test-clean utterance 1995-1836-0004 in seven
+`crates/utter/tests/audio/` holds 1.5 seconds of test-clean utterance 1995-1836-0004 in several
 formats, used only by utter's tests (not built into the program).
 
 - Source and licence: as above (LibriSpeech ASR corpus, <https://www.openslr.org/12>, CC BY 4.0).
 - Changes: cut to 1.5 seconds; converted to AIFF, FLAC, M4A, MP3, MP4 (with a black picture), OGG
-  and Opus.
+  (Vorbis and FLAC) and Opus.
 
 ## LibriSpeech (golden test clips)
 

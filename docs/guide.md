@@ -366,12 +366,16 @@ of any length. It cannot read WebM, MKV or WMA. A stereo recording is mixed to o
 voice on one side only is heard too.
 
 The file is read a piece at a time, up to 30 seconds each, cut where it is quiet. Nothing is
-written to disk but the text. The text appears as utter writes it, and Ctrl-C stops. You can
-dictate meanwhile: your dictation goes in between two pieces, and so do requests from other
+written to disk but the text. The text appears as utter writes it. You can dictate meanwhile: your dictation goes in between two pieces, and so do requests from other
 apps. 17 minutes of sound take about 50 seconds on a MacBook with an A18 Pro chip.
 
-`-o` never overwrites a file that has something in it. If the work stops on the way, the text so
-far is kept, and utter says how far it came.
+Ctrl-C stops after the piece utter is working on, a few seconds at most once the model is
+loaded; a second Ctrl-C stops at once. If the work stops on the way, for this or another reason,
+the text so far is kept, and utter says how far it came (with `--json`, `incomplete` is `true` and
+`message` says why). A damaged file, or one that was not downloaded to its end, gives the text up
+to there.
+
+`-o` never overwrites a file that has something in it.
 
 `--lang` and `--no-trim` change one request. utter never keeps recordings sent by
 `utter transcribe` or other apps (`--no-keep` is still accepted and changes nothing).
