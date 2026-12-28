@@ -362,7 +362,8 @@ utter transcribe talk.m4a --json          # the full reply
 ```
 
 utter reads M4A, MP3, FLAC, OGG, Opus, WAV and AIFF files, and the sound of MP4 and MOV videos,
-of any length. It cannot read WebM, MKV or WMA. A stereo recording is mixed to one channel, so a
+of any length. It also reads WebM and MKV files whose sound is Opus, as browsers record it; not
+those with other sound (Vorbis, AAC), and not WMA. A stereo recording is mixed to one channel, so a
 voice on one side only is heard too.
 
 The file is read a piece at a time, up to 30 seconds each, cut where it is quiet. Nothing is

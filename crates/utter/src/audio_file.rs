@@ -1,13 +1,14 @@
 //! Reads a sound file of any format macOS knows, as 16 kHz mono samples, a part at a time.
 //!
-//! macOS's AudioToolbox opens and converts the file. This runs in the program the user
+//! macOS's AudioToolbox opens and converts the file; WebM and MKV, which it does not know, are
+//! left to `webm.rs`. This runs in the program the user
 //! started, never in the daemon, so a damaged file cannot stop a dictation. AudioToolbox has
 //! no safe binding: this is one of the few files allowed unsafe code (see
 //! `crates/utter/tests/no_unsafe.rs`). Each call is commented with why it is sound.
 
 #![allow(unsafe_code)]
 
-use std::io;
+use std::io::{self, Read, Seek};
 use std::path::Path;
 use std::ptr::{NonNull, null_mut};
 
@@ -24,10 +25,12 @@ use objc2_core_audio_types::{
 };
 use objc2_core_foundation::CFURL;
 
+use crate::webm::{self, WebmFile};
+
 /// Samples a second in what [`AudioFile::read`] gives.
 pub const RATE: usize = 16_000;
 /// Frames read at once: a quarter of a second.
-const FRAMES: usize = RATE / 4;
+pub const FRAMES: usize = RATE / 4;
 /// More channels than any recording has: such a file is damaged.
 const MAX_CHANNELS: u32 = 64;
 
@@ -43,13 +46,59 @@ pub enum AudioFileError {
     /// macOS cannot read what is in it.
     #[error("no sound that utter can read")]
     Unknown,
+    /// A WebM or MKV file whose sound is of another kind, or that has none.
+    #[error("no Opus sound in it, the only kind utter reads in WebM and MKV files")]
+    NoOpus,
     /// It opened, but reading stopped with an error, or well before the end it tells.
     #[error("the file is damaged")]
     Damaged,
 }
 
 /// An open sound file.
-pub struct AudioFile {
+pub struct AudioFile(Kind);
+
+enum Kind {
+    Known(Box<KnownFile>),
+    Webm(Box<WebmFile>),
+}
+
+impl AudioFile {
+    /// Opens the sound of the file at `path`.
+    pub fn open(path: &Path) -> Result<AudioFile, AudioFileError> {
+        // Opened here for a plain reason (missing, no permission) when that fails.
+        let mut file = std::fs::File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(AudioFileError::NotAFile);
+        }
+        let mut begin = Vec::new();
+        Read::by_ref(&mut file).take(4).read_to_end(&mut begin)?;
+        Ok(AudioFile(if begin == webm::MAGIC {
+            file.seek(io::SeekFrom::Start(0))?;
+            Kind::Webm(Box::new(WebmFile::open(file)?))
+        } else {
+            Kind::Known(Box::new(KnownFile::open(path)?))
+        }))
+    }
+
+    /// How long it is, as far as the file tells (an estimate for some formats).
+    pub fn duration_ms(&self) -> Option<u64> {
+        match &self.0 {
+            Kind::Known(file) => file.duration_ms,
+            Kind::Webm(file) => file.duration_ms(),
+        }
+    }
+
+    /// Adds the next part to `out`, all channels mixed to one. `false` at the end.
+    pub fn read(&mut self, out: &mut Vec<i16>) -> Result<bool, AudioFileError> {
+        match &mut self.0 {
+            Kind::Known(file) => file.read(out),
+            Kind::Webm(file) => file.read(out),
+        }
+    }
+}
+
+/// A file of a format macOS knows.
+struct KnownFile {
     file: Handle,
     channels: usize,
     duration_ms: Option<u64>,
@@ -69,13 +118,8 @@ impl Drop for Handle {
     }
 }
 
-impl AudioFile {
-    /// Opens the sound of the file at `path`.
-    pub fn open(path: &Path) -> Result<AudioFile, AudioFileError> {
-        // Opened here first for a plain reason (missing, no permission) when that fails.
-        if !std::fs::File::open(path)?.metadata()?.is_file() {
-            return Err(AudioFileError::NotAFile);
-        }
+impl KnownFile {
+    fn open(path: &Path) -> Result<KnownFile, AudioFileError> {
         let url = CFURL::from_file_path(path).ok_or(AudioFileError::Unknown)?;
         let mut file: ExtAudioFileRef = null_mut();
         // SAFETY: `url` is a live CFURL; `file` is a local the call writes the new object to.
@@ -129,7 +173,7 @@ impl AudioFile {
         };
         let ms = secs * 1000.0;
         let channels = channels as usize;
-        Ok(AudioFile {
+        Ok(KnownFile {
             file,
             channels,
             duration_ms: (ms.is_finite() && ms >= 1.0).then_some(ms as u64),
@@ -138,13 +182,7 @@ impl AudioFile {
         })
     }
 
-    /// How long it is, as far as the file tells (an estimate for some formats).
-    pub fn duration_ms(&self) -> Option<u64> {
-        self.duration_ms
-    }
-
-    /// Adds the next part to `out`, all channels mixed to one. `false` at the end.
-    pub fn read(&mut self, out: &mut Vec<i16>) -> Result<bool, AudioFileError> {
+    fn read(&mut self, out: &mut Vec<i16>) -> Result<bool, AudioFileError> {
         let mut frames = FRAMES as u32;
         let mut list = AudioBufferList {
             mNumberBuffers: 1,
@@ -176,13 +214,18 @@ impl AudioFile {
         Ok(samples > 0)
     }
 
-    /// Whether much less was read than the file says it has: macOS takes some damage, and a
-    /// file that is cut off, for the end. Files tell their length to a tenth of a second or so.
+    /// macOS takes some damage, and a file that is cut off, for the end.
     fn ended_early(&self) -> bool {
         let read_ms = (self.read * 1_000 / RATE) as u64;
         self.duration_ms
-            .is_some_and(|told| read_ms + (told / 50).max(2_000) < told)
+            .is_some_and(|told| too_short(read_ms, told))
     }
+}
+
+/// Whether much less was read than the file says it has. Files tell their length to a tenth of
+/// a second or so.
+pub fn too_short(read_ms: u64, told_ms: u64) -> bool {
+    read_ms + (told_ms / 50).max(2_000) < told_ms
 }
 
 const NO_FORMAT: AudioStreamBasicDescription = AudioStreamBasicDescription {
@@ -260,7 +303,7 @@ impl Handle {
 /// One sample from those of all channels: the mean of two. With more (a film's sound, mostly
 /// silent but for the voice in the middle) the sum is divided by less, so the voice stays loud
 /// enough; by the square root, so the same voice on all of them hardly goes out of range.
-fn mix(frame: &[f32]) -> i16 {
+pub fn mix(frame: &[f32]) -> i16 {
     let by = match frame.len() {
         few @ 0..=2 => few as f32,
         many => (many as f32).sqrt(),
@@ -341,7 +384,9 @@ mod tests {
             .map(|e| e.expect("entry").file_name().into_string().expect("name"))
             .collect();
         names.sort();
-        for ending in ["aiff", "flac", "m4a", "mp3", "mp4", "ogg", "opus"] {
+        for ending in [
+            "aiff", "flac", "m4a", "mkv", "mp3", "mp4", "ogg", "opus", "webm",
+        ] {
             assert!(names.iter().any(|n| n.ends_with(ending)), "{ending}");
         }
         for name in names {

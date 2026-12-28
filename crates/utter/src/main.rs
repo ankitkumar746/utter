@@ -22,6 +22,7 @@ mod service;
 mod setup_cmd;
 mod summary;
 mod transcribe_cmd;
+mod webm;
 mod window_cmd;
 
 #[derive(Debug, Parser)]
