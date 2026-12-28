@@ -405,7 +405,8 @@ utter words remove "cube control"
 The same is in [the window](#utters-window) under **Words**.
 
 - Only whole words count, and capitals do not matter in what is heard: "Cube Control" matches,
-  "cube controls" does not. A hyphen or a point ends a word: with "get" on the list, "non-get" and "get.com" change too.
+  "cube controls" does not. A hyphen or a point ends a word: with "get" on the list, "non-get"
+  and "get.com" change too.
 - The right side is typed exactly as you wrote it, also at the start of a sentence.
 - Every dictation is changed, so do not list an ordinary word: "get" for "git" changes every "get".
 - If utter hears a name in several ways, add a line for each.
