@@ -735,7 +735,8 @@ impl Drop for Claim<'_> {
     }
 }
 
-const LOADING: &str = "utter is loading the model; try again shortly";
+/// The message of a `not_ready` that ends by itself. `utter transcribe` waits for it.
+pub const LOADING: &str = "utter is loading the model; try again shortly";
 const TOO_LARGE: &str = "the request is over the limit of 10 MB or 5 minutes of audio";
 const NOT_MULTIPART: &str = "the body must be multipart/form-data with an audio part";
 const BAD_FORMAT: &str = "the audio must be WAV, PCM 16-bit little-endian, 16 kHz, mono";

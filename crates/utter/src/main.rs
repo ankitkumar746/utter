@@ -4,6 +4,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+mod audio_file;
 mod client;
 mod clients_cmd;
 mod cmd;
@@ -20,6 +21,7 @@ mod sandbox_probe;
 mod service;
 mod setup_cmd;
 mod summary;
+mod transcribe_cmd;
 mod window_cmd;
 
 #[derive(Debug, Parser)]
@@ -157,10 +159,14 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Transcribes a WAV file (16 kHz, mono, 16-bit) through the running utter.
+    /// Writes down what is said in a sound or video file of any length (M4A, MP3, FLAC,
+    /// OGG, Opus, WAV, AIFF, MP4, MOV), through the running utter.
     Transcribe {
-        /// The WAV file.
+        /// The file.
         file: std::path::PathBuf,
+        /// Save the text in this new file instead of printing it.
+        #[arg(short, long, value_name = "FILE")]
+        output: Option<std::path::PathBuf>,
         /// Language code, such as `en`.
         #[arg(long)]
         lang: Option<String>,
@@ -534,19 +540,32 @@ fn main() -> ExitCode {
         Some(Cmd::Status { json }) => status(json),
         Some(Cmd::Transcribe {
             file,
+            output,
             lang,
             no_trim,
             no_keep,
             json,
         }) => run(|home, io| {
+            use std::io::IsTerminal;
             let client = client::Client::for_home(home);
-            let opts = running::TranscribeOpts {
+            let notes = std::io::stderr().is_terminal();
+            let opts = transcribe_cmd::Opts {
+                stop: transcribe_cmd::stop_on_ctrl_c(notes)?,
+                show: transcribe_cmd::Show::pick(
+                    notes,
+                    std::io::stdout().is_terminal() && output.is_none() && !json,
+                ),
+                output,
                 lang,
                 no_trim,
                 no_keep,
                 json,
             };
-            running::transcribe(&client, &file, &opts, io)
+            let done = transcribe_cmd::transcribe(&client, &file, &opts, io);
+            if opts.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return transcribe_cmd::end_by_ctrl_c(done, io);
+            }
+            done
         }),
         None => {
             let facts = utter_app::handover::Facts {

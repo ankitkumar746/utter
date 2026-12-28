@@ -252,6 +252,18 @@ fn cuts(audio: &[f32]) -> Vec<usize> {
     quiet_cuts(audio, 20 * 16_000, PIECE_MAX, 10 * 16_000)
 }
 
+/// As much audio as [`first_cut`] looks at.
+pub const FIRST_CUT_NEEDS: usize = PIECE_MAX + 10 * 16_000;
+
+/// Where the first piece of `audio` ends when a long file is sent piece by piece: the same
+/// cuts as for a recording heard whole. `None` when the rest is one piece. Give it
+/// [`FIRST_CUT_NEEDS`] samples, or all there is.
+pub fn first_cut(audio: &[f32]) -> Option<usize> {
+    cuts(&audio[..audio.len().min(FIRST_CUT_NEEDS)])
+        .first()
+        .copied()
+}
+
 /// Where to cut a piece that had speech but gave no text, to hear it again: into pieces
 /// of 2.5 to 5 seconds, or in two when it is no longer than that. The model can stay
 /// silent for a whole piece when a second voice is in it; in short pieces it does not.
@@ -409,6 +421,21 @@ mod tests {
         assert_eq!(found.len(), 2, "{found:?}");
         assert!((found[0] - 25.0).abs() < 0.1, "{found:?}");
         assert!((found[1] - 51.2).abs() < 0.1, "{found:?}");
+    }
+
+    #[test]
+    fn cutting_piece_by_piece_gives_the_same_pieces() {
+        let quiet = [(24.8, 25.2), (51.0, 51.4), (75.0, 75.1), (98.0, 99.0)];
+        for secs in [12.0, 30.0, 30.5, 39.0, 41.0, 70.0, 125.9] {
+            let audio = speech(secs, &quiet);
+            let mut found = Vec::new();
+            let mut start = 0;
+            while let Some(cut) = first_cut(&audio[start..]) {
+                start += cut;
+                found.push(start);
+            }
+            assert_eq!(found, cuts(&audio), "{secs} s");
+        }
     }
 
     #[test]

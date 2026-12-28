@@ -212,7 +212,8 @@ run prints holds the text of your recordings or what utter wrote for them; that 
 
 `crates/utter/assets/selftest/` holds the two clips the daemon's self-test transcribes
 (LibriSpeech dev-clean, CC BY 4.0; see `THIRD-PARTY-NOTICES.md`) with their transcripts.
-They are built into the `utter` program. `.gitignore` keeps every other WAV file out of
+They are built into the `utter` program. `crates/utter/tests/audio/` holds a short clip in
+several of the formats `utter transcribe` reads, for its tests. `.gitignore` keeps every other WAV file out of
 the repository.
 
 ## Downloads in tests
