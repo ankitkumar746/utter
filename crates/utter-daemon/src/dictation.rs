@@ -294,23 +294,15 @@ async fn live(app: &App, start: LiveStart) {
     };
     let mut result = match turn {
         Ok(permit) => {
-            let (heard_tx, mut heard) = watch::channel(LiveText::default());
             let job = LiveJob {
                 id: new_id(),
                 opts: JobOptions::default(),
                 pieces,
                 finish,
-                texts: heard_tx,
-            };
-            // Ends with the job, which holds the other end.
-            let corrected = async {
-                while heard.changed().await.is_ok() {
-                    let text = app.words.load().apply(&heard.borrow_and_update().0);
-                    texts.send_replace(LiveText(text));
-                }
+                texts,
             };
             tokio::select! {
-                (result, ()) = async { tokio::join!(app.supervisor.live(job, permit), corrected) } => result,
+                result = app.supervisor.live(job, permit) => result,
                 () = ended.closed() => return,
             }
         }
@@ -489,12 +481,11 @@ async fn dictate(
             pressure: crate::memory::pressure().as_str(),
         },
     );
-    let raw = spoken(&done.transcript.raw);
-    if raw.is_empty() {
+    let text = spoken(&done.transcript.raw);
+    if text.is_empty() {
         // Not kept: three silent holds must not push the last real dictation out.
         return Err(DictationError::Empty);
     }
-    let text = app.words.load().apply(&raw);
     app.history.save(
         HistoryEntry {
             schema: SCHEMA,
@@ -508,8 +499,7 @@ async fn dictate(
             hint_count: 0,
             trim_silence: settings.trim_silence && !was_live,
             hints_used: false,
-            text: (text != raw).then(|| text.clone()),
-            raw,
+            raw: text.clone(),
             audio_ms: info.duration_ms,
             ms,
         },

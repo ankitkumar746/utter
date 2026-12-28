@@ -194,9 +194,7 @@ The body is `multipart/form-data` with:
     "don't wait": 429 at once if another job is running or the model is being loaded
     for someone else (including your own `POST /v1/warm`). Leave it out to wait up to
     your app's limit.
-  - `correct` (default `false`): `true` applies the user's own word list to `text` ("cube
-    control" becomes `kubectl`). Ask for it when the text is for the user to read, not when
-    your app matches it against fixed phrases: the list can change any word.
+  - `correct`: reserved for post-correction; accepted and ignored for now.
   - Unknown options are ignored.
 
 Other parts are ignored. Sending `audio` or `options` twice is an error.
@@ -212,10 +210,8 @@ A success is 200:
 ```
 
 - `id`: unique and opaque; it names this transcription in utter's log.
-- `text`: the text to use. `raw` is the engine's own output. They differ only when you sent
-  `"correct": true` and something on the user's word list was in the text. No request returns
-  the list itself, but an app can find out what is on it by sending speech and comparing the
-  two.
+- `text`: the text to use. `raw` is the engine's own output; they are the same until
+  post-correction exists.
 - `ms`: wall time from utter having your whole upload to the text being ready: the time
   waiting for its turn, any model load, and the transcription, as one number.
 - `hints_used`: whether the hints were applied.

@@ -88,7 +88,6 @@ The first request loads the model (a few seconds); after that, replies are quick
 | `utter status` | Whether utter is running, its model, memory and speed |
 | `utter transcribe talk.m4a` | Prints the text of a sound or video file of any length, and says where some may be missing (`-o notes.txt` saves it) |
 | `utter config list` / `utter config set <setting> <value>` | Shows or changes settings |
-| `utter words add "cube control" kubectl` | Your own word list: utter types the second whenever it hears the first (`utter words` shows the list) |
 | `utter models list` | The speech models utter offers, and which one is active |
 | `utter clients add <app>` | Lets another app use utter, with its own token |
 | `utter history list` | Your last 3 dictations (kept so you can look back; `keep_recordings 0` keeps none) |
@@ -114,8 +113,6 @@ Hold **Right Option** and speak; let go and utter types the text.
   long dictations, choose tap to start, tap to stop instead of holding.
 - Want to see your words while you speak? Turn on **Live words** in the menu (off by default).
 - A quick tap while in hold mode, or the key used in a shortcut (⌥←), does nothing.
-- utter keeps getting a name wrong? Put it on your [word list](docs/guide.md#your-word-list), in
-  the window under **Words**.
 - Sounds say when it is listening, when it stops, and when something went wrong.
 - utter does not start recording in a password field, and stops if one takes focus.
 - To type, utter pastes the text and puts your clipboard back half a second later.

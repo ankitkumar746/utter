@@ -24,7 +24,6 @@ mod summary;
 mod transcribe_cmd;
 mod webm;
 mod window_cmd;
-mod words_cmd;
 
 #[derive(Debug, Parser)]
 #[command(name = "utter", version, about = "Local speech-to-text for the Mac")]
@@ -175,9 +174,6 @@ enum Cmd {
         /// Do not trim silence for this file.
         #[arg(long)]
         no_trim: bool,
-        /// The text as it was heard, not changed by your word list.
-        #[arg(long)]
-        as_heard: bool,
         /// Accepted for older scripts; changes nothing (utter never keeps recordings sent by
         /// `utter transcribe`).
         #[arg(long)]
@@ -202,11 +198,6 @@ enum Cmd {
     Config {
         #[command(subcommand)]
         cmd: ConfigCmd,
-    },
-    /// Your own word list: what utter hears, and what it types instead.
-    Words {
-        #[command(subcommand)]
-        cmd: Option<WordsCmd>,
     },
     /// Lists or deletes the recordings utter kept.
     History {
@@ -236,7 +227,6 @@ enum WindowPage {
     General,
     Dictation,
     Recordings,
-    Words,
     Model,
     Privacy,
     About,
@@ -319,29 +309,6 @@ enum ConfigCmd {
         /// Machine-readable output.
         #[arg(long)]
         json: bool,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum WordsCmd {
-    /// Adds a word, or replaces the one already listed.
-    Add {
-        /// What utter hears, such as "cube control" (in quotes when it is more than one word).
-        heard: String,
-        /// What it types instead, such as `kubectl`.
-        #[arg(allow_hyphen_values = true)]
-        typed: String,
-    },
-    /// Removes a word.
-    Remove {
-        /// What utter hears.
-        heard: String,
-    },
-    /// Shows what becomes of a text. Needs no recording and no model.
-    Try {
-        /// The text.
-        #[arg(required = true, num_args = 1..)]
-        text: Vec<String>,
     },
 }
 
@@ -460,7 +427,6 @@ fn main() -> ExitCode {
                     WindowPage::General => Some(Section::General),
                     WindowPage::Dictation => Some(Section::Dictation),
                     WindowPage::Recordings => Some(Section::Recordings),
-                    WindowPage::Words => Some(Section::Words),
                     WindowPage::Model => Some(Section::Model),
                     WindowPage::Privacy => Some(Section::Privacy),
                     WindowPage::About => Some(Section::About),
@@ -552,12 +518,6 @@ fn main() -> ExitCode {
             }
             ConfigCmd::List { json } => config_cmd::list(home, io, json),
         }),
-        Some(Cmd::Words { cmd }) => run(|home, io| match cmd {
-            None => words_cmd::list(home, io),
-            Some(WordsCmd::Add { heard, typed }) => words_cmd::add(home, &heard, &typed, io),
-            Some(WordsCmd::Remove { heard }) => words_cmd::remove(home, &heard, io),
-            Some(WordsCmd::Try { text }) => words_cmd::try_out(home, &text.join(" "), io),
-        }),
         Some(Cmd::History { cmd }) => run(|home, io| match cmd {
             HistoryCmd::List { json } => history_cmd::list(home, io, json),
             HistoryCmd::Clear { yes } => {
@@ -598,7 +558,6 @@ fn main() -> ExitCode {
             output,
             lang,
             no_trim,
-            as_heard,
             no_keep,
             json,
         }) => run(|home, io| {
@@ -614,7 +573,6 @@ fn main() -> ExitCode {
                 output,
                 lang,
                 no_trim,
-                as_heard,
                 no_keep,
                 patient: false,
                 json,

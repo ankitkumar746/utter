@@ -22,24 +22,6 @@ pub fn read_capped(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Waits for, then holds until dropped, the lock that lets one writer at a time change the
-/// file at `path`: a hidden `.lock` file beside it (mode 0600, not following links).
-pub fn lock_beside(path: &Path) -> io::Result<std::fs::File> {
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or(io::ErrorKind::InvalidInput)?;
-    let lock = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
-        .open(path.with_file_name(format!(".{name}.lock")))?;
-    lock.lock()?;
-    Ok(lock)
-}
-
 /// Writes `bytes` through a temporary file (mode 0600, not following links) and a rename,
 /// so a reader sees the old file or the new one, never half of one.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {

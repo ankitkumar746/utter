@@ -397,15 +397,3 @@ fn names_never_pass_terminal_escapes() {
     let (_, _, done) = run(&f, Path::new("/none\u{1b}[31m.m4a"), &Opts::default());
     assert!(done.is_err_and(|e| !e.contains('\u{1b}')));
 }
-
-#[test]
-fn the_word_list_is_used_unless_the_text_is_wanted_as_heard() {
-    let correct = |as_heard| {
-        let opts = Opts {
-            as_heard,
-            ..Opts::default()
-        };
-        options(&opts)["correct"].clone()
-    };
-    assert_eq!((correct(false), correct(true)), (json!(true), json!(false)));
-}

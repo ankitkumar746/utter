@@ -77,11 +77,6 @@ pub enum LogEvent {
         /// The line, when known.
         line: Option<usize>,
     },
-    /// The word list has a problem (its words are never logged).
-    WordsInvalid {
-        /// The line, when known.
-        line: Option<usize>,
-    },
     /// A worker process started.
     WorkerStarted {
         /// Its process ID.
@@ -232,7 +227,6 @@ impl LogEvent {
             LogEvent::SilenceTrimUnavailable => "silence_trim_unavailable",
             LogEvent::TranscribeFailed { .. } => "transcribe_failed",
             LogEvent::ConfigInvalid { .. } => "config_invalid",
-            LogEvent::WordsInvalid { .. } => "words_invalid",
             LogEvent::WorkerStarted { .. } => "worker_started",
             LogEvent::WorkerExited { .. } => "worker_exited",
             LogEvent::SelfTestDone { .. } => "self_test_done",
@@ -316,7 +310,7 @@ impl LogEvent {
                 ("id", Value::Str(id.as_str())),
                 ("code", Value::Str(code.as_str())),
             ],
-            LogEvent::ConfigInvalid { line } | LogEvent::WordsInvalid { line } => {
+            LogEvent::ConfigInvalid { line } => {
                 vec![("line", line.map_or(Value::Null, |l| Value::Num(l as u64)))]
             }
             LogEvent::WorkerStarted { pid } => vec![("pid", Value::Num(u64::from(*pid)))],
@@ -654,7 +648,6 @@ mod tests {
             },
             LogEvent::ConfigInvalid { line: Some(3) },
             LogEvent::ConfigInvalid { line: None },
-            LogEvent::WordsInvalid { line: Some(3) },
             LogEvent::RequestRejected {
                 status: 405,
                 code: ErrorCode::MethodNotAllowed,
@@ -766,7 +759,6 @@ mod tests {
             LogEvent::ModelUnloadExtended { .. } => 28,
             LogEvent::LiveFailed { .. } => 29,
             LogEvent::MemoryOverLimit { .. } => 30,
-            LogEvent::WordsInvalid { .. } => 31,
         }
     }
 
@@ -775,7 +767,7 @@ mod tests {
         let mut seen: Vec<usize> = all_events().iter().map(kind).collect();
         seen.sort_unstable();
         seen.dedup();
-        assert_eq!(seen, (0..32).collect::<Vec<_>>());
+        assert_eq!(seen, (0..31).collect::<Vec<_>>());
     }
 
     #[test]

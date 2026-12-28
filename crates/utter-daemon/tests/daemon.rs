@@ -1798,20 +1798,6 @@ async fn speak_live(
     String,
     Result<utter_daemon::dictation::Dictated, utter_daemon::dictation::DictationError>,
 ) {
-    let fed: usize = pieces.iter().map(Vec::len).sum();
-    speak_live_until(link, pieces, paste, format!("{fed} samples")).await
-}
-
-/// Like [`speak_live`], letting go when `want` is shown.
-async fn speak_live_until(
-    link: &utter_daemon::daemon::AppLink,
-    pieces: &[Vec<i16>],
-    paste: bool,
-    want: String,
-) -> (
-    String,
-    Result<utter_daemon::dictation::Dictated, utter_daemon::dictation::DictationError>,
-) {
     use utter_daemon::dictation::{DictationMsg, live_words};
     let (mut feed, words, start) = live_words();
     link.live.send(start).await.expect("sent");
@@ -1820,6 +1806,8 @@ async fn speak_live_until(
     }
     // The text catches up, or never comes because the live job ended.
     let mut texts = words.texts.clone();
+    let fed: usize = pieces.iter().map(Vec::len).sum();
+    let want = format!("{fed} samples");
     let seen = tokio::time::timeout(Duration::from_secs(5), texts.wait_for(|t| t.0 == want))
         .await
         .expect("text or end")
@@ -1836,60 +1824,6 @@ async fn speak_live_until(
         .await
         .expect("sent");
     (seen, answer.await.expect("answered"))
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_word_list_changes_dictations_and_live_words_and_survives_a_mistake() {
-    let h = new_home(STREAMING, true);
-    place(&h.home, "streaming.gguf");
-    let file = h.home.words_file();
-    std::fs::write(
-        &file,
-        "\"fake transcript\" = \"kubectl\"\nsamples = \"SAMPLES\"\n",
-    )
-    .expect("list");
-    let (d, link) = launch_with_app(options(&h.home)).await;
-    app_ready(&link).await;
-    let second = vec![vec![0i16; 1600]; 10];
-    let (seen, done) = speak_live_until(&link, &second, false, "16000 SAMPLES".into()).await;
-    assert_eq!(seen, "16000 SAMPLES");
-    assert_eq!(done.expect("text").text, "kubectl of 1000 ms");
-    let (_, done) = speak_live_until(&link, &second, true, "16000 SAMPLES".into()).await;
-    assert_eq!(done.expect("text").text, "16000 SAMPLES");
-    wait_until("both kept", || kept_entries(&h.home).len() == 2).await;
-    assert!(
-        kept_entries(&h.home)
-            .iter()
-            .any(|e| e["raw"] == "fake transcript of 1000 ms" && e["text"] == "kubectl of 1000 ms"),
-        "history keeps both"
-    );
-    // A mistake: the last good list stays, and dictation goes on.
-    let bad = || log_count(&h.home, r#""event":"words_invalid""#);
-    std::fs::write(&file, "samples = \"x\"\nbroken").expect("mistake");
-    wait_until("noticed", || bad() == 1).await;
-    let done = dictate(&link, &[0; 16_000]).await;
-    assert_eq!(done.expect("text").text, "kubectl of 1000 ms");
-    // Changed: used without a restart. Gone: nothing is changed any more.
-    std::fs::write(&file, "transcript = \"text\"\n").expect("change");
-    for want in ["fake text of 1000 ms", "fake transcript of 1000 ms"] {
-        let started = Instant::now();
-        loop {
-            let done = dictate(&link, &[0; 16_000]).await.expect("text");
-            if done.text == want {
-                break;
-            }
-            assert!(started.elapsed() < Duration::from_secs(5), "{done:?}");
-        }
-        let _ = std::fs::remove_file(&file);
-    }
-    d.handle.shutdown();
-    d.task.await.expect("join").expect("clean exit");
-    assert_eq!(bad(), 1, "logged once");
-    let log = std::fs::read_to_string(h.home.logs_dir().join("utter.log")).expect("log");
-    assert!(
-        !log.contains("kubectl") && !log.contains("SAMPLES"),
-        "never logged"
-    );
 }
 
 const STREAMING: &str = "model = \"streaming\"\nkeep_recordings = 3\n";

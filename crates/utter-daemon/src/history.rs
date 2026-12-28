@@ -64,11 +64,8 @@ pub struct HistoryEntry {
     pub trim_silence: bool,
     /// Whether hints were used.
     pub hints_used: bool,
-    /// The text as heard.
+    /// The text.
     pub raw: String,
-    /// The text after the user's word list, where that changed it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
     /// Length of the audio.
     pub audio_ms: u64,
     /// Time taken.
@@ -225,7 +222,6 @@ struct Stamp {
     source: Option<Source>,
     #[serde(default)]
     raw: String,
-    text: Option<String>,
 }
 
 /// Reads an entry file through [`utter_core::statefile::read_capped`] (no links, no
@@ -251,12 +247,11 @@ fn is_own_dictation(stamp: Option<&Stamp>) -> bool {
     stamp.is_some_and(|s| s.schema == SCHEMA && s.source == Some(Source::Dictation))
 }
 
-/// The text of the dictation `id` as it was typed, if it is kept and has any.
+/// The text of the dictation `id`, if it is kept and has any.
 pub fn dictation_text(dir: &Path, id: &TranscriptionId) -> Option<String> {
     let found = stamp(&dir.join(format!("{id}.json")));
     is_own_dictation(found.as_ref())
-        .then(|| found.map(|s| s.text.unwrap_or(s.raw)))
-        .flatten()
+        .then_some(found?.raw)
         .filter(|text| !text.is_empty())
 }
 
@@ -541,7 +536,6 @@ mod tests {
             trim_silence: true,
             hints_used: false,
             raw: format!("text {n}"),
-            text: None,
             audio_ms: 1000,
             ms: 50,
         }
@@ -785,23 +779,6 @@ mod tests {
     fn put_json(dir: &Path, id: &TranscriptionId, json: &str) {
         std::fs::write(dir.join(format!("{id}.json")), json).expect("json");
         std::fs::write(dir.join(format!("{id}.wav")), b"w").expect("wav");
-    }
-
-    #[test]
-    fn the_corrected_text_is_the_one_read_back() {
-        let s = setup();
-        let h = History::start(s.dir.clone(), 3, s.logger.clone());
-        let mut e = entry(1);
-        e.text = Some("corrected 1".into());
-        h.save(e, wav(10));
-        h.save(entry(2), wav(10));
-        h.flush();
-        let texts: Vec<_> = recent_dictations(&s.dir, 9)
-            .expect("read")
-            .into_iter()
-            .map(|(_, t)| t)
-            .collect();
-        assert_eq!(texts, ["text 2", "corrected 1"]);
     }
 
     fn dictation_json(raw: &str) -> String {

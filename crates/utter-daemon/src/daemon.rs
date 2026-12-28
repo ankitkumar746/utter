@@ -17,7 +17,6 @@ use utter_core::paths::{HomeError, UtterHome};
 use utter_core::proto::LoadSpec;
 use utter_core::types::ModelId;
 use utter_core::verified::FileCheck;
-use utter_core::words::{Words, WordsError};
 
 use crate::api::{ApiSettings, App, DaemonState, Phase};
 use crate::app_status::{AppStatus, DaemonPhase, phase_of};
@@ -391,7 +390,6 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
             home_unsafe: false,
         }),
         settings: ArcSwap::from_pointee(ApiSettings::default()),
-        words: ArcSwap::default(),
         pools: pools.clone(),
         history,
         logger: logger.clone(),
@@ -697,15 +695,13 @@ fn folder_signature(dir: &std::path::Path) -> FolderSignature {
     Some(entries)
 }
 
-/// Watches the settings file, the word list and the clients folder.
+/// Watches the settings file and the clients folder.
 struct Watcher {
     home: UtterHome,
     settle: Duration,
     /// Whether the last settings read had content (an emptied file is then an error).
     had_content: bool,
     settings_sig: Signature,
-    /// `None` until the word list was first looked at.
-    words_sig: Option<Signature>,
     clients_sig: FolderSignature,
 }
 
@@ -716,7 +712,6 @@ impl Watcher {
             settle,
             had_content: false,
             settings_sig: None,
-            words_sig: None,
             clients_sig: None,
         }
     }
@@ -754,28 +749,6 @@ impl Watcher {
             self.had_content = true;
         }
         parsed
-    }
-
-    /// The word list, if it changed since last looked at. A file caught half-saved is
-    /// read again: it has changed `settle` later.
-    fn read_words(&mut self) -> Option<Result<Words, WordsError>> {
-        let path = self.home.words_file();
-        let mut now = Some(signature(&path));
-        if now == self.words_sig {
-            return None;
-        }
-        let mut words = utter_core::words::load(&path);
-        for _ in 0..5 {
-            std::thread::sleep(self.settle);
-            let later = Some(signature(&path));
-            if later == now {
-                break;
-            }
-            now = later;
-            words = utter_core::words::load(&path);
-        }
-        self.words_sig = now;
-        Some(words)
     }
 
     /// Whether the settings file or the clients folder changed since last looked at.
@@ -1062,18 +1035,17 @@ impl Daemon {
     async fn reload(&mut self, watcher: Watcher, forced: bool) -> Watcher {
         let store = self.store.clone();
         let home = self.opts.home.clone();
-        let (watcher, settings, words, clients, home_ok) = blocking(move || {
+        let (watcher, settings, clients, home_ok) = blocking(move || {
             let mut watcher = watcher;
             let (settings_changed, clients_changed) = watcher.changed();
             let settings = (forced || settings_changed).then(|| watcher.read_settings());
-            let words = watcher.read_words();
             let clients = (forced || clients_changed).then(|| store.load_all());
             if matches!(clients, Some(Err(_))) {
                 // Try again next poll.
                 watcher.clients_sig = None;
             }
             let home_ok = home.check().is_ok();
-            (watcher, settings, words, clients, home_ok)
+            (watcher, settings, clients, home_ok)
         })
         .await;
         if forced {
@@ -1091,20 +1063,6 @@ impl Daemon {
                 }
             }
             Some(Err(e)) => self.settings_invalid(&e),
-            None => {}
-        }
-        match words {
-            Some(Ok(words)) => self.app.words.store(Arc::new(words)),
-            // The last good list stays in use.
-            Some(Err(e)) => {
-                let line = match e {
-                    WordsError::Bad { line, .. } => line,
-                    _ => None,
-                };
-                self.app
-                    .logger
-                    .log(LogLevel::Warn, LogEvent::WordsInvalid { line });
-            }
             None => {}
         }
         match clients {
@@ -1400,27 +1358,5 @@ fn reason_name(reason: ErrorReason) -> &'static str {
         ErrorReason::SelfTestFailed => "self_test_failed",
         ErrorReason::Sandbox => "sandbox",
         ErrorReason::SandboxCpu => "sandbox_cpu",
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_word_list_caught_half_saved_is_read_again() {
-        let dir = tempfile::tempdir().expect("dir");
-        let home = UtterHome::at(dir.path());
-        let path = home.words_file();
-        std::fs::write(&path, "").expect("emptied, as an editor does first");
-        let mut watcher = Watcher::new(home, Duration::from_millis(200));
-        let editor = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
-            std::fs::write(&path, "get = \"git\"").expect("write");
-        });
-        let words = watcher.read_words().expect("new").expect("valid");
-        editor.join().expect("editor");
-        assert_eq!(words.entries().len(), 1);
-        assert!(watcher.read_words().is_none(), "read already");
     }
 }

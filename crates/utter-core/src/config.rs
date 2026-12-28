@@ -3,6 +3,7 @@
 
 use std::fmt;
 use std::io;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -827,7 +828,18 @@ pub fn with_model(text: &str, id: &ModelId) -> Result<String, SetError> {
 /// writer at a time (a lock file beside it), through a temporary file and a rename (mode
 /// 0600). The daemon picks the change up by itself.
 pub fn set_setting(path: &Path, key: &str, value: &str) -> Result<(), SetError> {
-    let _one = crate::statefile::lock_beside(path)?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or(SetError::Io(io::ErrorKind::InvalidInput.into()))?;
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path.with_file_name(format!(".{name}.lock")))?;
+    lock.lock()?;
     let text = read_settings_text(path)?;
     let out = with_setting(&text, key, value)?;
     crate::statefile::write_atomic(path, out.as_bytes())?;

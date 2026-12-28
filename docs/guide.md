@@ -9,7 +9,6 @@ version; app authors want [integration.md](integration.md).
 - [Dictation](#dictation)
 - [Running utter](#running-utter)
 - [Transcribing a file](#transcribing-a-file)
-- [Your word list](#your-word-list)
 - [Settings](#settings)
 - [Apps](#apps)
 - [Kept recordings and the log](#kept-recordings-and-the-log)
@@ -169,7 +168,6 @@ of utter: dictation goes on without it, and closing it stops only a model downlo
 
 - **General** and **Dictation**: start at login, sounds, the capsule, the trigger key.
 - **Recordings**: [turns a sound or video file into text](#in-the-window).
-- **Words**: [your word list](#your-word-list).
 - **Model**: which model is used, and downloading one.
 - **Privacy & History**: the permissions, and your last dictations.
 - **About**: the version, **Check for Updates** (asks GitHub only when you click), **Run Check** for
@@ -178,8 +176,7 @@ of utter: dictation goes on without it, and closing it stops only a model downlo
 
 The first time, before utter was set up, the window goes through the setup instead: the same
 steps as `utter setup` in the Terminal. Changes take effect within 2 seconds (another model
-is tested first), and `config.toml` stays the only place where settings are kept (your word list has a file of its
-own, `words.toml`).
+is tested first), and `config.toml` stays the only place where settings are kept.
 
 ## Dictation
 
@@ -240,7 +237,7 @@ preview`, to see your words in the capsule while you speak:
 - Other apps that use utter wait until your dictation is over, as the engine is busy for
   all of it. It also uses more battery than `off`.
 - The words are only shown: they are not logged, and only the text that is typed is kept in
-  your history (with the text as heard, if [your word list](#your-word-list) changed it).
+  your history.
 
 **Typing the text**
 
@@ -386,7 +383,6 @@ go unnoticed.
 
 `-o` never overwrites a file that has something in it.
 
-[Your word list](#your-word-list) is used; `--as-heard` gives the text without it.
 `--lang` and `--no-trim` change one request. utter never keeps recordings sent by
 `utter transcribe` or other apps (`--no-keep` is still accepted and changes nothing).
 
@@ -416,39 +412,6 @@ window or click **Choose…**, then **Start**. The text appears on the page whil
 
 The time it takes is a rough guess. utter keeps neither the recording nor its text in its own
 folder or in its history.
-
-## Your word list
-
-For names and terms utter keeps getting wrong. This is a beta: it is new and may still change.
-
-In [the window](#utters-window), open **Words** and type the right word, such as `kubectl`. Then click
-the second field, hold your dictation key and say the word: utter writes there what it hears, such
-as "Cube control". (If the capsule says "Copied", press ⌘V: macOS lets utter paste only into [apps you
-chose](#pasting).) You can also type that yourself. From then on you get `kubectl`.
-
-The same in the Terminal, first what utter hears, then the right word:
-
-```sh
-utter words add "cube control" kubectl
-utter words                          # the list
-utter words try "ask cube control"   # what becomes of a text: "ask kubectl"
-utter words remove "cube control"
-```
-
-- Only whole words count, and capitals do not matter in what is heard: "Cube Control" matches,
-  "cube controls" does not. A hyphen or a point ends a word: with "get" on the list, "non-get"
-  and "get.com" change too.
-- The right word is typed exactly as you wrote it, also at the start of a sentence.
-- Every dictation is changed, so do not list an ordinary word: "get" for "git" changes every "get".
-- If utter hears a name in several ways, add each of them. The window shows them under one word.
-- The longest match wins, and what was put in is not changed again.
-- Live words, `utter transcribe` and your last dictations use the list. Other apps get their
-  text unchanged unless they ask for it.
-
-The list is in `~/.utter/words.toml`, one `"heard" = "typed"` on each line, up to 500; you can also
-edit it by hand. utter reads it again within 2 seconds. While the file has a mistake, utter goes
-on with the list from before; `utter doctor` and the window say which line is wrong. Without the
-file, the list is empty.
 
 ## Settings
 
@@ -614,9 +577,6 @@ is the same.
 - Text that utter puts on the clipboard stays on this Mac: Universal Clipboard does not
   offer it to your iPhone, iPad or other Macs. When utter puts your own clipboard
   back after typing, that copy stays on this Mac, too.
-- Your word list stays in `~/.utter` and is never written to the log. No request returns it, but
-  an app that asks for corrected text gets the uncorrected text too. By sending speech of its own
-  and comparing the two it can find out what is on the list, so do not put secrets there.
 - Only your macOS user account can reach utter's socket, and each app needs its own
   token (`utter clients`), which you can revoke.
 - The microphone is open only while you hold the trigger key or, in tap mode, between your

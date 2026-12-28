@@ -168,7 +168,6 @@ pub fn view(facts: &Facts, section: Section) -> View {
         Section::General => p.general(status),
         Section::Dictation => p.dictation(),
         Section::Recordings => recording::page(&facts.state, &p.config, p.usable),
-        Section::Words => p.words(),
         Section::Model => p.model(status),
         Section::Privacy => p.privacy(),
         Section::About => p.about(),
@@ -181,7 +180,7 @@ pub fn view(facts: &Facts, section: Section) -> View {
     }
     // These pages have no settings; that of recordings shows some once it has a recording.
     let without = match section {
-        Section::About | Section::Words => true,
+        Section::About => true,
         Section::Recordings => facts.state.recording.is_none(),
         _ => false,
     };
@@ -195,10 +194,7 @@ pub fn view(facts: &Facts, section: Section) -> View {
     }
     View {
         page: Page {
-            title: match section {
-                Section::Words => "Words (Beta)",
-                _ => section.title(),
-            },
+            title: section.title(),
             items,
         },
         status,
@@ -210,18 +206,6 @@ fn show_at_its_row(items: &mut [Item], problem: &Problem) -> bool {
     let Some(key) = &problem.key else {
         return false;
     };
-    if key == WORDS {
-        let form = items.iter_mut().find_map(|item| match item {
-            Item::NewWord(new) => Some(new),
-            _ => None,
-        });
-        return form
-            .map(|new| {
-                new.hint.clone_from(&problem.text);
-                new.problem = true;
-            })
-            .is_some();
-    }
     let row = items
         .iter_mut()
         .filter_map(|item| match item {
@@ -263,69 +247,6 @@ pub(super) fn speech_models() -> impl Iterator<Item = &'static Entry> {
     models::LIST
         .iter()
         .filter(|e| e.kind == models::Kind::Speech)
-}
-
-/// The pairs with the same right word one below the other, else in the file's order.
-fn by_word(pairs: &[words::Entry]) -> Vec<words::Entry> {
-    let first = |pair: &words::Entry| pairs.iter().position(|p| p.typed == pair.typed);
-    let mut sorted = pairs.to_vec();
-    sorted.sort_by_cached_key(first);
-    sorted
-}
-
-/// The part where a pair is entered, with `pair` in it.
-fn new_word(words: &Words, pair: &words::Entry) -> NewWord {
-    let new = |label, enabled, problem, hint: String| NewWord {
-        pair: pair.clone(),
-        button: Button {
-            enabled,
-            ..Button::new(label, Press::AddWord, Look::Plain)
-        },
-        hint,
-        problem,
-    };
-    if missing(pair).is_some() {
-        let hint =
-            "An ordinary word on this list, such as “get”, would be changed in every dictation.";
-        return new("Add", false, false, hint.into());
-    }
-    let refused = |p: words::Problem| {
-        let hint = format!("utter cannot take this: {p}.");
-        new("Add", false, true, hint)
-    };
-    // As it would be on the list. Only this is shown: it has nothing that cannot be seen.
-    let checked = Words::new([(as_said(&pair.heard).to_owned(), pair.typed.clone())]);
-    let entry = match checked.as_ref().map(|w| w.entries().first()) {
-        Ok(Some(entry)) => entry,
-        Ok(None) => return refused(words::Problem::NothingHeard),
-        Err(p) => return refused(*p),
-    };
-    let words::Entry { heard, typed } = entry;
-    match words.find(heard) {
-        // Said into the field, a word that is on the list comes out right.
-        _ if heard == typed => new(
-            "Add",
-            false,
-            false,
-            "utter gets this right already. There is nothing to add.".into(),
-        ),
-        Some(old) if old == entry => {
-            new("Add", false, false, "This is already on your list.".into())
-        }
-        Some(old) => {
-            let hint = format!(
-                "On your list, “{}” becomes “{}”. Replace makes every “{heard}” become \
-                 “{typed}”.",
-                old.heard, old.typed
-            );
-            new("Replace", true, false, hint)
-        }
-        None if words.entries().len() >= words::MAX_ENTRIES => refused(words::Problem::TooMany),
-        None => {
-            let hint = format!("Every “{heard}” becomes “{typed}”, in every dictation.");
-            new("Add", true, false, hint)
-        }
-    }
 }
 
 struct Pages<'a> {
@@ -557,50 +478,6 @@ impl Pages<'_> {
                 "utter pastes the text, then puts your clipboard back half a second later. The \
                  other choices: **Only copy it**, or **Type it and keep a copy** on the clipboard.",
             ),
-        ]
-    }
-
-    fn words(&self) -> Vec<Item> {
-        let words = match &self.facts.words {
-            Ok(words) => words,
-            Err(why) => {
-                return vec![Item::Note {
-                    text: format!(
-                        "The file with your word list has a mistake ({why}). Until it is fixed, \
-                         the list cannot be changed here, and utter keeps using the list from \
-                         before the mistake, or none if utter was started since."
-                    ),
-                    problem: true,
-                    button: Some(Button::new("Show in Finder", Press::ShowWords, Look::Small)),
-                }];
-            }
-        };
-        let list = if words.entries().is_empty() {
-            let row = Row::new("Nothing is on the list yet.", Control::Nothing)
-                .sub("An example: you say “kubectl”, and utter hears “cube control”.");
-            group(None, vec![row])
-        } else {
-            Item::Words(by_word(words.entries()))
-        };
-        let press = match self.config.dictation_mode {
-            DictationMode::Hold => "hold your dictation key and say the word",
-            DictationMode::Tap => "tap your dictation key, say the word and tap again",
-        };
-        vec![
-            note(format!(
-                "For names utter keeps getting wrong. Type the right word. Then click the \
-                 second field, {press}: utter writes there what it hears. If that is not what \
-                 you see in your dictations, change it by hand.\nThis page is new and may still \
-                 change."
-            )),
-            list,
-            Item::NewWord(new_word(words, &self.facts.draft)),
-            note(format!(
-                "Used for your dictations and for `utter transcribe`. Other apps get their text \
-                 unchanged unless they ask for your list to be used. It is kept only on this \
-                 Mac, in `{}/words.toml`.",
-                self.facts.folder
-            )),
         ]
     }
 

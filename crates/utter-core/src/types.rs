@@ -19,7 +19,7 @@ pub struct RequestOptions {
     pub lang: Option<String>,
     /// Vocabulary hints. Checked with [`crate::limits::check_hints`].
     pub hints: Vec<String>,
-    /// Whether `text` is changed by the user's word list (`raw` never is).
+    /// Post-correction (not offered yet; accepted and ignored).
     pub correct: bool,
     /// Whether this recording may be kept under the "keep the last N" setting.
     pub keep: bool,
