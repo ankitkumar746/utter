@@ -294,14 +294,36 @@ async fn hang_hits_limit_then_next_job_works() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dropped_future_kills_worker_and_frees_gate() {
+async fn a_client_hanging_up_stops_its_job_and_keeps_the_model() {
+    let (s, _) = start("ok.gguf");
+    let s = Arc::new(s);
+    s.transcribe(plain()).await.expect("load");
+    let pid = s.snapshot().worker_pid;
+    let task = tokio::spawn({
+        let s = s.clone();
+        // 20 seconds of work.
+        async move { s.transcribe(command(3, 2000)).await }
+    });
+    wait_for("busy", || s.snapshot().busy).await;
+    task.abort();
+    let hung_up = Instant::now();
+    wait_for("gate free", || !s.snapshot().busy).await;
+    assert!(hung_up.elapsed() < Duration::from_secs(2));
+    assert_eq!(s.snapshot().worker_pid, pid, "the same worker");
+    let next = s.transcribe(plain()).await.expect("next job");
+    assert!(next.load_ms.is_none(), "the model stayed loaded");
+    assert!(next.transcript.raw.contains("transcript"), "{next:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_that_does_not_stop_after_a_hang_up_is_ended() {
     let (s, mut events) = start("ok.gguf");
     let s = Arc::new(s);
     s.transcribe(plain()).await.expect("load");
     let pid = s.snapshot().worker_pid.expect("pid");
     let task = tokio::spawn({
         let s = s.clone();
-        async move { s.transcribe(command(3, 500)).await }
+        async move { s.transcribe(command(2, 0)).await }
     });
     wait_for("busy", || s.snapshot().busy).await;
     task.abort();

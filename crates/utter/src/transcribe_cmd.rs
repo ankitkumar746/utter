@@ -137,8 +137,11 @@ fn cannot_read(file: &Path, e: &AudioFileError) -> CmdError {
     CmdError(match e {
         AudioFileError::Io(e) => format!("{file}: {e}"),
         AudioFileError::NotAFile => format!("{file} is not a file; give a sound file"),
+        AudioFileError::NoOpus | AudioFileError::ManyChannels => {
+            format!("utter cannot read {file}: there is {e}")
+        }
         AudioFileError::Unknown | AudioFileError::Damaged => format!(
-            "utter cannot read {file}: it is damaged, or not a format utter knows (M4A, MP3, FLAC, OGG, Opus, WAV, AIFF, MP4, MOV)"
+            "utter cannot read {file}: it is damaged, or not a format utter knows (M4A, MP3, FLAC, OGG, Opus, WAV, AIFF, MP4, MOV, WebM, MKV)"
         ),
     })
 }

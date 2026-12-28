@@ -1460,10 +1460,11 @@ mod tests {
                 backend: None,
             })
         }
-        fn transcribe(
+        fn transcribe_until(
             &mut self,
             _: &[i16],
             _: &utter_core::types::JobOptions,
+            _: &dyn Fn() -> bool,
         ) -> Result<utter_core::types::Transcript, utter_engine::EngineError> {
             Ok(utter_core::types::Transcript {
                 raw: self.says.into(),

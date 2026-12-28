@@ -1,6 +1,6 @@
 //! Unsafe code is allowed only in the files listed in `ALLOWED` (Stage A's two audited
 //! system calls; Stage B M4 adds the keyboard layout lookup for ⌘V; v1.1.2 the per-app
-//! permission check; after v1.2.0 reading sound files). Anywhere else, unsafe blocks,
+//! permission check; after v1.2.0 reading sound files, in two). Anywhere else, unsafe blocks,
 //! unsafe functions and the objc2 macros that hide unsafe code fail this test (plan
 //! C10). The workspace lint `unsafe_code = "deny"` is the first guard; this one also
 //! catches a file that turns the lint off.
@@ -26,6 +26,8 @@ const ALLOWED: &[&str] = &[
     // AudioToolbox: reads a sound file of any format. Runs only in the program the user started
     // (`utter transcribe`), never in the daemon.
     "crates/utter/src/audio_file.rs",
+    // AudioToolbox again: decodes the Opus sound of a WebM file. In the same program only.
+    "crates/utter/src/webm.rs",
 ];
 
 /// Words that count as unsafe code wherever they appear outside comments and strings:
