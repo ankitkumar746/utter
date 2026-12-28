@@ -17,8 +17,8 @@ pub use crate::types::{EngineInfo, ErrorCode, JobOptions, ModelId, Transcript};
 
 /// The pipe protocol's version. The worker sends it first; the daemon refuses a worker
 /// with a different one (it is a different build of utter). Version 2 added the live
-/// (streaming) frames.
-pub const PROTO_VERSION: u32 = 3;
+/// (streaming) frames, version 4 `Cancel`.
+pub const PROTO_VERSION: u32 = 4;
 
 /// Largest JSON header accepted, in bytes. A job with 200 hints of 64 characters that
 /// all need escaping comes to about 77 KB.
@@ -83,6 +83,13 @@ pub enum ToWorker {
         /// Payload length in bytes.
         payload_len: u64,
     },
+    /// Nobody waits for this `Transcribe` job any more: stop it soon and answer `Failed`
+    /// with `cancelled` (or `Done`, if it was as good as finished). The only frame sent
+    /// while such a job runs. For a job that is over it means nothing.
+    Cancel {
+        /// The job's ID.
+        job_id: TranscriptionId,
+    },
     /// Exit cleanly.
     Shutdown,
     /// Start a live (streaming) job. Audio follows in `LiveFeed` frames; the job ends
@@ -127,6 +134,7 @@ impl Frame for ToWorker {
                 *payload_len
             }
             ToWorker::Load(_)
+            | ToWorker::Cancel { .. }
             | ToWorker::Shutdown
             | ToWorker::LiveBegin { .. }
             | ToWorker::LiveFinish { .. }
@@ -590,8 +598,8 @@ mod tests {
     }
 
     #[test]
-    fn proto_version_is_three() {
-        assert_eq!(PROTO_VERSION, 3);
+    fn proto_version_is_four() {
+        assert_eq!(PROTO_VERSION, 4);
     }
 
     #[test]
@@ -623,6 +631,7 @@ mod tests {
             },
             ToWorker::LiveFinish { job_id: id.clone() },
             ToWorker::LiveCancel { job_id: id.clone() },
+            ToWorker::Cancel { job_id: id.clone() },
         ];
         let mut buf = Vec::new();
         for m in &to {

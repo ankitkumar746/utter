@@ -112,17 +112,26 @@ impl Engine for FakeEngine {
         })
     }
 
-    fn transcribe(
+    fn transcribe_until(
         &mut self,
         samples: &[i16],
         opts: &JobOptions,
+        stopped: &dyn Fn() -> bool,
     ) -> Result<Transcript, EngineError> {
         if let [MAGIC, command, rest @ ..] = samples {
             let arg = u64::try_from(rest.first().copied().unwrap_or(0)).unwrap_or(0);
             match command {
                 1 => std::process::exit(CRASH_EXIT),
                 2 => std::thread::sleep(HANG),
-                3 => std::thread::sleep(Duration::from_millis(arg * 10)),
+                3 => {
+                    let until = std::time::Instant::now() + Duration::from_millis(arg * 10);
+                    while let Some(left) = until.checked_duration_since(std::time::Instant::now()) {
+                        if stopped() {
+                            return Err(EngineError::Stopped(WorkerText::new("stopped")));
+                        }
+                        std::thread::sleep(left.min(Duration::from_millis(20)));
+                    }
+                }
                 4 => return Err(EngineError::BadAudio(WorkerText::new("fake bad audio"))),
                 5 => println!("noise the engine prints on stdout"),
                 7 => {
