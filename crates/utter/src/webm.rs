@@ -31,6 +31,12 @@ use crate::audio_file::{AudioFileError, FRAMES, RATE, mix, too_short};
 pub const MAGIC: [u8; 4] = [0x1a, 0x45, 0xdf, 0xa3];
 /// An Opus packet has at most 120 ms of sound (RFC 6716), in samples of 48 kHz.
 const MAX_PACKET: u32 = 5_760;
+/// What the file writes around each packet, at most (its time, size and track).
+const AROUND_PACKET: u64 = 32;
+/// Bytes of a browser's recording that may be no packet: 1 to 4 seconds of sound.
+const MAX_LEFT_OVER: u64 = 16_384;
+/// A packet is mostly 20 ms, so this is about a second.
+const MAX_BAD: u32 = 50;
 /// What [`give_packet`] answers when its packet is used up; any number macOS does not use.
 const NEXT_PACKET: i32 = 0x7574_7472;
 
@@ -42,11 +48,16 @@ pub struct WebmFile {
     duration_ms: Option<u64>,
     /// How far any track went, the picture too: the length told is that of the longest.
     reached_ms: u64,
+    /// How many Opus packets in a row were not valid.
+    bad: u32,
+    /// The file's bytes that no packet has accounted for yet, if there is only sound in it.
+    left_over: Option<u64>,
     ended: bool,
 }
 
 impl WebmFile {
     pub fn open(file: File) -> Result<WebmFile, AudioFileError> {
+        let size = file.metadata()?.len();
         // Read from start to end only, its length not told: the library refuses a file that is
         // shorter than it should be, and utter gives what is there.
         let source = MediaSourceStream::new(
@@ -66,8 +77,12 @@ impl WebmFile {
             .ok_or(AudioFileError::NoOpus)?;
         // More than two are several Opus streams in one, which the converter does not take apart.
         if !(1..=2).contains(&channels) {
-            return Err(AudioFileError::Unknown);
+            return Err(AudioFileError::ManyChannels);
         }
+        let sound_only = reader
+            .tracks()
+            .iter()
+            .all(|t| t.codec_params.as_ref().is_some_and(|c| c.audio().is_some()));
         let info = reader.media_info();
         let duration_ms = info
             .duration
@@ -79,6 +94,8 @@ impl WebmFile {
             track,
             duration_ms,
             reached_ms: 0,
+            bad: 0,
+            left_over: sound_only.then_some(size),
             ended: false,
         })
     }
@@ -100,10 +117,15 @@ impl WebmFile {
                         .iter()
                         .find(|t| t.id == packet.track_id);
                     let time_base = track.and_then(|t| t.time_base);
-                    let at = millis(time_base, packet.pts.get()).unwrap_or(0);
-                    self.reached_ms = self.reached_ms.max(at);
+                    let lasts = i64::try_from(packet.dur.get()).unwrap_or(0);
+                    let until = packet.pts.get().saturating_add(lasts);
+                    let until = millis(time_base, until).unwrap_or(0);
+                    self.reached_ms = self.reached_ms.max(until);
+                    if let Some(left) = &mut self.left_over {
+                        *left = left.saturating_sub(packet.data.len() as u64 + AROUND_PACKET);
+                    }
                     if packet.track_id == self.track && !packet.data.is_empty() {
-                        self.decoder.decode(&packet.data, out)?;
+                        self.decode(&packet.data, out)?;
                     }
                 }
                 // A recording that was still being written has no end mark, so this is no error
@@ -119,14 +141,34 @@ impl WebmFile {
             }
         }
         let some = out.len() > had;
-        if !some
-            && self
-                .duration_ms
-                .is_some_and(|told| too_short(self.reached_ms, told))
-        {
+        if !some && self.lacks_much() {
             return Err(AudioFileError::Damaged);
         }
         Ok(some)
+    }
+
+    /// Whether, at its end, much of the file was not there or was passed over: damage can look
+    /// like the end. Files that tell no length are a browser's, with next to nothing but packets
+    /// in them; others may hold a cover or an index as well.
+    fn lacks_much(&self) -> bool {
+        match self.duration_ms {
+            Some(told) => too_short(self.reached_ms, told),
+            None => self.left_over.is_some_and(|left| left > MAX_LEFT_OVER),
+        }
+    }
+
+    /// Adds the sound of one packet to `out`. One that is not valid is passed over, as other
+    /// players do; a second of them is damage.
+    fn decode(&mut self, packet: &[u8], out: &mut Vec<i16>) -> Result<(), AudioFileError> {
+        let Some(frames) = packet_frames(packet) else {
+            self.bad += 1;
+            return match self.bad {
+                ..MAX_BAD => Ok(()),
+                _ => Err(AudioFileError::Damaged),
+            };
+        };
+        self.bad = 0;
+        self.decoder.convert(Some(packet), frames, out)
     }
 }
 
@@ -271,12 +313,6 @@ impl Decoder {
         })
     }
 
-    /// Adds the sound of one packet to `out`.
-    fn decode(&mut self, packet: &[u8], out: &mut Vec<i16>) -> Result<(), AudioFileError> {
-        let frames = packet_frames(packet).ok_or(AudioFileError::Damaged)?;
-        self.convert(Some(packet), frames, out)
-    }
-
     /// Adds what the converter still holds back after the last packet.
     fn finish(&mut self, out: &mut Vec<i16>) -> Result<(), AudioFileError> {
         self.convert(None, 0, out)
@@ -372,18 +408,63 @@ mod tests {
 
     const DURATION: [u8; 5] = [0x44, 0x89, 0x88, 0x40, 0x97];
 
+    /// An empty element in place of the length.
+    fn no_length(b: &mut [u8]) {
+        replace(b, &DURATION, &[0xec, 0x89, 0, 0, 0]);
+    }
+
+    /// "Size not known" for the whole, so that more can follow.
+    fn no_size(b: &mut [u8]) {
+        replace(
+            b,
+            &[0x18, 0x53, 0x80, 0x67, 1, 0, 0, 0, 0, 0],
+            &[0x18, 0x53, 0x80, 0x67, 1, 0xff, 0xff, 0xff, 0xff, 0xff],
+        );
+        let size = b.iter().position(|x| *x == 0xff).expect("size") + 5;
+        b[size..size + 2].fill(0xff);
+    }
+
+    /// Damage can make the reader take the rest of the file for one element and pass over it.
+    #[test]
+    fn without_a_length_a_large_part_passed_over_is_damage() {
+        let passed_over = |size: usize| {
+            read(|b| {
+                no_length(b);
+                no_size(b);
+                b.push(0xec);
+                b.extend((size as u32 | 0x1000_0000).to_be_bytes());
+                b.resize(b.len() + size, 0);
+            })
+        };
+        let e = passed_over(40_000).expect_err("damaged");
+        assert!(e.ends_with("the file is damaged"), "{e}");
+        assert!(!e.starts_with("open") && !e.starts_with("0 "), "{e}");
+        passed_over(2_000).expect("a little is normal");
+    }
+
+    /// A picture or subtitle may begin early and stay long after the sound's end. The packet
+    /// here is also no valid Opus, which alone is passed over.
+    #[test]
+    fn the_last_thing_shown_may_outlast_the_sound() {
+        let lasting = |ms: [u8; 2]| {
+            read(|b| {
+                replace(b, &DURATION, &[0x44, 0x89, 0x88, 0x40, 0xc7]);
+                no_size(b);
+                b.extend([0x1f, 0x43, 0xb6, 0x75, 0x90, 0xe7, 0x82, 0x05, 0xdc]);
+                b.extend([0xa0, 0x8a, 0xa1, 0x84, 0x81, 0, 0, 0, 0x9b, 0x82]);
+                b.extend(ms);
+            })
+        };
+        // 1.5 s of sound in a file of 12 s; the last thing shows for 10.5 s or 0.1 s.
+        lasting([0x29, 0x04]).expect("whole");
+        lasting([0, 100]).expect_err("damaged");
+    }
+
     #[test]
     fn a_recording_without_a_length_is_read_to_its_end() {
         let (samples, told) = read(|b| {
-            // An empty element in place of the length, and "size not known" for the whole.
-            replace(b, &DURATION, &[0xec, 0x89, 0, 0, 0]);
-            replace(
-                b,
-                &[0x18, 0x53, 0x80, 0x67, 1, 0, 0, 0, 0, 0],
-                &[0x18, 0x53, 0x80, 0x67, 1, 0xff, 0xff, 0xff, 0xff, 0xff],
-            );
-            let size = b.iter().position(|x| *x == 0xff).expect("size") + 5;
-            b[size..size + 2].fill(0xff);
+            no_length(b);
+            no_size(b);
         })
         .expect("read");
         assert_eq!(told, None);

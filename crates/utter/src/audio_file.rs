@@ -49,6 +49,11 @@ pub enum AudioFileError {
     /// A WebM or MKV file whose sound is of another kind, or that has none.
     #[error("no Opus sound in it, the only kind utter reads in WebM and MKV files")]
     NoOpus,
+    /// A WebM or MKV file with surround sound.
+    #[error(
+        "Opus sound with more than two channels in it, which utter does not read in WebM and MKV files"
+    )]
+    ManyChannels,
     /// It opened, but reading stopped with an error, or well before the end it tells.
     #[error("the file is damaged")]
     Damaged,

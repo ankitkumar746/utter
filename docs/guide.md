@@ -363,7 +363,8 @@ utter transcribe talk.m4a --json          # the full reply
 
 utter reads M4A, MP3, FLAC, OGG, Opus, WAV and AIFF files, and the sound of MP4 and MOV videos,
 of any length. It also reads WebM and MKV files whose sound is Opus, as browsers record it; not
-those with other sound (Vorbis, AAC), and not WMA. A stereo recording is mixed to one channel, so a
+those with other sound (Vorbis, AAC) or with more than two channels, and not WMA. Of several Opus
+tracks it reads the first. A stereo recording is mixed to one channel, so a
 voice on one side only is heard too.
 
 The file is read a piece at a time, up to 30 seconds each, cut where it is quiet. Nothing is
@@ -374,7 +375,8 @@ Ctrl-C stops after the piece utter is working on, a few seconds at most once the
 loaded; a second Ctrl-C stops at once. If the work stops on the way, for this or another reason,
 the text so far is kept, and utter says how far it came (with `--json`, `incomplete` is `true` and
 `message` says why). A damaged file, or one that was not downloaded to its end, gives the text up
-to there.
+to there. utter notices most damage, not all of it: a few seconds lost in the middle of a file can
+go unnoticed.
 
 `-o` never overwrites a file that has something in it.
 
