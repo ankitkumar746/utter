@@ -21,7 +21,8 @@ through a small private API.
 - Runs only on Macs with Apple Silicon; no Intel, Windows or Linux.
 - English only: the speech models utter offers today are English.
 - No prebuilt download: you build it from source (one command, below).
-- `utter transcribe` does not read WebM, MKV or WMA files, and does not tell who is speaking.
+- `utter transcribe` does not read WMA files, nor WebM and MKV files whose sound is not Opus,
+  and does not tell who is speaking.
 - Best with one person near the mic. Recordings of meetings come out with many more
   mistakes, most of all when the mic is far away or people talk at once.
 

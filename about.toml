@@ -17,3 +17,16 @@ ignore-build-dependencies = false
 
 # utter's own crates are not published and are not third-party.
 private = { ignore = true }
+
+# WebM files; see deny.toml.
+[symphonia-common]
+accepted = ["MPL-2.0"]
+
+[symphonia-core]
+accepted = ["MPL-2.0"]
+
+[symphonia-format-mkv]
+accepted = ["MPL-2.0"]
+
+[symphonia-metadata]
+accepted = ["MPL-2.0"]
