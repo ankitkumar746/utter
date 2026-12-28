@@ -757,15 +757,25 @@ impl Watcher {
     }
 
     /// The word list, if it changed since last looked at. A file caught half-saved is
-    /// read again at the next look, as it has changed by then.
+    /// read again: it has changed `settle` later.
     fn read_words(&mut self) -> Option<Result<Words, WordsError>> {
         let path = self.home.words_file();
-        let now = Some(signature(&path));
+        let mut now = Some(signature(&path));
         if now == self.words_sig {
             return None;
         }
+        let mut words = utter_core::words::load(&path);
+        for _ in 0..5 {
+            std::thread::sleep(self.settle);
+            let later = Some(signature(&path));
+            if later == now {
+                break;
+            }
+            now = later;
+            words = utter_core::words::load(&path);
+        }
         self.words_sig = now;
-        Some(utter_core::words::load(&path))
+        Some(words)
     }
 
     /// Whether the settings file or the clients folder changed since last looked at.
@@ -1390,5 +1400,27 @@ fn reason_name(reason: ErrorReason) -> &'static str {
         ErrorReason::SelfTestFailed => "self_test_failed",
         ErrorReason::Sandbox => "sandbox",
         ErrorReason::SandboxCpu => "sandbox_cpu",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_word_list_caught_half_saved_is_read_again() {
+        let dir = tempfile::tempdir().expect("dir");
+        let home = UtterHome::at(dir.path());
+        let path = home.words_file();
+        std::fs::write(&path, "").expect("emptied, as an editor does first");
+        let mut watcher = Watcher::new(home, Duration::from_millis(200));
+        let editor = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            std::fs::write(&path, "get = \"git\"").expect("write");
+        });
+        let words = watcher.read_words().expect("new").expect("valid");
+        editor.join().expect("editor");
+        assert_eq!(words.entries().len(), 1);
+        assert!(watcher.read_words().is_none(), "read already");
     }
 }

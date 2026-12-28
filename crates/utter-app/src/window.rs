@@ -434,7 +434,13 @@ pub(crate) const WORDS: &str = "words";
 impl Facts {
     /// Takes over what was being entered in `before`, unless it is on the list now.
     pub fn keep_draft(&mut self, before: &Facts) {
-        if self.added == before.added {
+        let words::Entry { heard, typed } = &before.draft;
+        let listed = self.added != before.added
+            && self.words.as_ref().is_ok_and(|w| {
+                w.find(heard)
+                    .is_some_and(|e| e.heard == heard.trim() && e.typed == typed.trim())
+            });
+        if !listed {
             self.draft = before.draft.clone();
         }
         // Dismissed by typing on; the worker does not know.

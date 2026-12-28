@@ -178,7 +178,8 @@ fn pieces(text: &str) -> Vec<(Piece, std::ops::Range<usize>)> {
             let next = chars.peek().map(|&(_, c)| c);
             let after_word = !gap
                 && out.last().is_some_and(|(p, _)| {
-                    p.text.chars().all(|c| stands(c) || is_word(c) || c == '\'')
+                    let first = p.text.chars().next();
+                    first.is_some_and(|c| stands(c) || is_word(c))
                 });
             if is_hyphen(c) && after_word && next.is_some_and(|c| is_word(c) || stands(c)) {
                 gap = true;
@@ -231,7 +232,7 @@ fn stands(c: char) -> bool {
 }
 
 /// Marks that Rust does not count as letters: accents written separately, and the signs
-/// that join or change letters in the scripts of India.
+/// that join or change letters in the scripts of India and South-East Asia.
 fn is_mark(c: char) -> bool {
     matches!(
         c as u32,
@@ -253,6 +254,13 @@ fn is_mark(c: char) -> bool {
                 | 0x0CBC
                 | 0x0CCD
                 | 0x0D4D
+                | 0x0DCA
+                | 0x0E47..=0x0E4E
+                | 0x0EC8..=0x0ECE
+                | 0x1037
+                | 0x1039..=0x103A
+                | 0x17C9..=0x17D3
+                | 0x17DD
                 | 0x200D
     )
 }
@@ -416,15 +424,24 @@ pub fn parse(text: &str) -> Result<Words, WordsError> {
 
 /// The file's text: links are not followed, the size is capped, a missing file is empty.
 fn read(path: &Path) -> io::Result<String> {
+    let not_text = || {
+        let why = "it is not a text file of at most 1 MB";
+        io::Error::new(io::ErrorKind::InvalidData, why)
+    };
     match crate::statefile::read_capped(path, MAX_BYTES) {
         Ok(bytes) => {
-            let text = String::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData)?;
+            let text = String::from_utf8(bytes).map_err(|_| not_text())?;
             Ok(match text.strip_prefix('\u{feff}') {
                 Some(rest) => rest.to_owned(),
                 None => text,
             })
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => Err(not_text()),
+        Err(e) if rustix::io::Errno::from_io_error(&e) == Some(rustix::io::Errno::LOOP) => {
+            let why = "it is a link to another file, which utter does not follow";
+            Err(io::Error::new(e.kind(), why))
+        }
         Err(e) => Err(e),
     }
 }
@@ -593,6 +610,31 @@ mod tests {
     }
 
     #[test]
+    fn a_hyphen_and_a_space_are_the_same_also_after_a_number() {
+        let w = list(&[("3.5 inch", "3.5\""), ("let's go", "go"), ("a, b", "c")]);
+        assert_eq!(w.apply("a 3.5-inch disk"), "a 3.5\" disk");
+        assert_eq!(w.apply("let's-go"), "go");
+        assert_eq!(w.apply("a,-b"), "a,-b");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_says_why() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("words.toml");
+        let why = || load(&path).expect_err("refused").to_string();
+        std::fs::write(&path, b"a = \"\xff\"").expect("write");
+        assert_eq!(why(), "it is not a text file of at most 1 MB");
+        std::fs::write(&path, " ".repeat(MAX_BYTES as usize + 1)).expect("write");
+        assert_eq!(why(), "it is not a text file of at most 1 MB");
+        std::fs::remove_file(&path).expect("remove");
+        std::os::unix::fs::symlink(dir.path().join("other"), &path).expect("link");
+        assert_eq!(
+            why(),
+            "it is a link to another file, which utter does not follow"
+        );
+    }
+
+    #[test]
     fn both_apostrophes_and_punctuation_inside_an_entry_match() {
         let w = list(&[
             ("let's encrypt", "Let's Encrypt"),
@@ -614,7 +656,9 @@ mod tests {
             ("straße", "Strasse"),
             ("हिन्दी", "Hindi"),
             ("ÉCOLE", "école"),
+            ("ไม", "x"),
         ]);
+        assert_eq!(w.apply("ไม่ ไม"), "ไม่ x", "a tone mark is part of the word");
         assert_eq!(w.apply("我用库伯做事"), "我用Kubernetes做事");
         assert_eq!(w.apply("ドッカーを使う"), "Dockerを使う");
         assert_eq!(w.apply("Die Straße, École"), "Die Strasse, école");

@@ -625,8 +625,8 @@ impl Ui {
         }
         self.facts.replace(Some(Rc::new(facts)));
         self.draw();
-        if added {
-            // Ready for the next pair.
+        if added && self.page().pair().is_some_and(|p| p == Entry::default()) {
+            // Ready for the next pair, unless that one was begun already.
             self.type_in(Side::Heard);
         }
         if self.open.replace(true) {
@@ -801,6 +801,11 @@ impl Ui {
     fn type_in(&self, side: Side) {
         if let Some(field) = self.page().word_field(side) {
             self.window.makeFirstResponder(Some(&field));
+            // Below a long list; with room for the line under it.
+            let mut around = field.frame();
+            around.origin.y -= 12.0;
+            around.size.height += 72.0;
+            self.page().view.scrollRectToVisible(around);
         }
     }
 

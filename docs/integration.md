@@ -214,7 +214,8 @@ A success is 200:
 - `id`: unique and opaque; it names this transcription in utter's log.
 - `text`: the text to use. `raw` is the engine's own output. They differ only when you sent
   `"correct": true` and something on the user's word list was in the text. No request returns
-  the list itself, but whoever compares the two can work out the entries that were used.
+  the list itself, but an app can find out what is on it by sending speech and comparing the
+  two.
 - `ms`: wall time from utter having your whole upload to the text being ready: the time
   waiting for its turn, any model load, and the transcription, as one number.
 - `hints_used`: whether the hints were applied.

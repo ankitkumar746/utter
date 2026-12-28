@@ -207,10 +207,17 @@ fn what_is_entered_stays_until_it_was_added() {
     now.answers = 7;
     now.keep_draft(&before);
     assert!(now.draft == pair("cube con", ""));
-    let mut now = with(&[("cube con", "x")], Entry::default());
+    let before = with(&[], pair(" Cube con", "x "));
+    let mut now = with(&[("Cube con", "x")], Entry::default());
     now.added = before.added.wrapping_add(1);
     now.keep_draft(&before);
     assert!(now.draft == Entry::default());
+    let before = with(&[], pair("cube con", ""));
+    // The next pair was begun before the last one was on the list.
+    let mut now = with(&[("get", "git")], Entry::default());
+    now.added = before.added.wrapping_add(1);
+    now.keep_draft(&before);
+    assert!(now.draft == pair("cube con", ""));
 }
 
 #[test]

@@ -236,7 +236,7 @@ preview`, to see your words in the capsule while you speak:
 - Other apps that use utter wait until your dictation is over, as the engine is busy for
   all of it. It also uses more battery than `off`.
 - The words are only shown: they are not logged, and only the text that is typed is kept in
-  your history.
+  your history (with the text as heard, if [your word list](#your-word-list) changed it).
 
 **Typing the text**
 
@@ -403,7 +403,7 @@ utter words remove "cube control"
 The same is in [the window](#utters-window) under **Words**.
 
 - Only whole words count, and capitals do not matter in what is heard: "Cube Control" matches,
-  "cube controls" does not. A hyphen ends a word: with "get" on the list, "non-get" changes too.
+  "cube controls" does not. A hyphen or a point ends a word: with "get" on the list, "non-get" and "get.com" change too.
 - The right side is typed exactly as you wrote it, also at the start of a sentence.
 - Every dictation is changed, so do not list an ordinary word: "get" for "git" changes every "get".
 - If utter hears a name in several ways, add a line for each.
@@ -578,8 +578,8 @@ is the same.
   offer it to your iPhone, iPad or other Macs. When utter puts your own clipboard
   back after typing, that copy stays on this Mac, too.
 - Your word list stays in `~/.utter` and is never written to the log. No request returns it, but
-  an app that asks for corrected text gets the uncorrected text too, and can work out from the
-  difference which entries were used.
+  an app that asks for corrected text gets the uncorrected text too. By sending speech of its own
+  and comparing the two it can find out what is on the list, so do not put secrets there.
 - Only your macOS user account can reach utter's socket, and each app needs its own
   token (`utter clients`), which you can revoke.
 - The microphone is open only while you hold the trigger key or, in tap mode, between your
