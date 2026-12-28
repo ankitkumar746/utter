@@ -595,11 +595,14 @@ mod tests {
     }
 
     /// A [`TestEngine`] that holds 42 MB of graphics memory, and whose jobs with a first
-    /// sample of -2 take 700 ms.
+    /// sample of -2 last until that was read three times more (at most 10 s).
     #[derive(Debug, Default)]
     struct GpuEngine(TestEngine);
 
+    static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
     fn forty_two_mb() -> Option<u64> {
+        READS.fetch_add(1, Ordering::SeqCst);
         Some(42 << 20)
     }
 
@@ -614,7 +617,12 @@ mod tests {
             _: &dyn Fn() -> bool,
         ) -> Result<Transcript, EngineError> {
             if s.first() == Some(&-2) {
-                std::thread::sleep(Duration::from_millis(700));
+                let (enough, start) = (READS.load(Ordering::SeqCst) + 3, Instant::now());
+                while READS.load(Ordering::SeqCst) < enough
+                    && start.elapsed() < Duration::from_secs(10)
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
             }
             self.0.transcribe(s, o)
         }
@@ -657,7 +665,7 @@ mod tests {
             .iter()
             .filter(|f| **f == memory)
             .count();
-        assert!(during >= 2, "every 250 ms of a 700 ms job: {during}");
+        assert!(during >= 3, "again and again during the job: {during}");
         assert_eq!(replies.get(done + 1), Some(&memory), "once after the job");
         assert_eq!(replies.len(), done + 2, "nothing while idle");
     }
@@ -687,7 +695,8 @@ mod tests {
             }
             fn unload(&mut self) {}
             fn gpu_reader(&self) -> fn() -> Option<u64> {
-                forty_two_mb
+                // Not `forty_two_mb`: that one's reads are counted by another test.
+                || Some(1)
             }
         }
         let mut input = Vec::new();
