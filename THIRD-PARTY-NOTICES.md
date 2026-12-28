@@ -29,7 +29,7 @@ formats, used only by utter's tests (not built into the program).
 
 - Source and licence: as above (LibriSpeech ASR corpus, <https://www.openslr.org/12>, CC BY 4.0).
 - Changes: cut to 1.5 seconds; converted to AIFF, FLAC, M4A, MP3, MP4 (with a black picture), OGG
-  (Vorbis and FLAC) and Opus.
+  (Vorbis and FLAC), Opus, WebM and MKV.
 
 ## LibriSpeech (golden test clips)
 

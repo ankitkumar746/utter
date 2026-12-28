@@ -22,6 +22,7 @@ mod service;
 mod setup_cmd;
 mod summary;
 mod transcribe_cmd;
+mod webm;
 mod window_cmd;
 
 #[derive(Debug, Parser)]
@@ -160,7 +161,7 @@ enum Cmd {
         json: bool,
     },
     /// Writes down what is said in a sound or video file of any length (M4A, MP3, FLAC,
-    /// OGG, Opus, WAV, AIFF, MP4, MOV), through the running utter.
+    /// OGG, Opus, WAV, AIFF, MP4, MOV, WebM, MKV), through the running utter.
     Transcribe {
         /// The file.
         file: std::path::PathBuf,
