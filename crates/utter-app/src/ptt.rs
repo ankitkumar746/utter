@@ -50,11 +50,12 @@ pub struct Quick {
 }
 
 impl Quick {
-    /// What both say is down.
-    pub fn and(self, other: Quick) -> Quick {
+    /// Which of these keys of an event the user holds, not a program: down on the `keyboard`
+    /// now, or in the event `before` (the keyboard may be a moment ahead of its events).
+    pub fn held(self, keyboard: Quick, before: Quick) -> Quick {
         Quick {
-            shift: self.shift && other.shift,
-            control: self.control && other.control,
+            shift: self.shift && (keyboard.shift || before.shift),
+            control: self.control && (keyboard.control || before.control),
         }
     }
 }
@@ -68,6 +69,15 @@ struct Side {
     /// of a shortcut or a click, and asks utter for nothing.
     from: Counts,
     used: bool,
+    /// How many keys utter pressed itself since: macOS may count those too.
+    ours: u32,
+}
+
+impl Side {
+    /// Whether the user pressed another key or clicked since the start.
+    fn moved(&self, now: Counts) -> bool {
+        self.from.clicks != now.clicks || now.keys.wrapping_sub(self.from.keys) > self.ours
+    }
 }
 
 /// What happened.
@@ -236,6 +246,12 @@ impl Ptt {
         matches!(self.state, State::Latched { .. })
     }
 
+    /// utter pressed a key itself, for an earlier dictation.
+    pub fn pressed(&mut self) {
+        self.shift.ours += 1;
+        self.control.ours += 1;
+    }
+
     /// Forgets the recording (the microphone failed), keeping the mode.
     pub fn reset(&mut self) {
         self.state = State::Idle;
@@ -261,7 +277,7 @@ impl Ptt {
             (&mut self.shift, self.down.shift),
             (&mut self.control, self.down.control),
         ] {
-            side.used |= down && side.from != counts;
+            side.used |= down && side.moved(counts);
         }
         let throws = self.will() == Some(Action::Throw);
         let input = match input {
@@ -779,6 +795,18 @@ mod tests {
                 assert_eq!(p.will(), None);
             }
         }
+    }
+
+    #[test]
+    fn a_programs_shift_is_not_the_users_and_a_fast_release_is_not_lost() {
+        let on = Quick {
+            shift: true,
+            control: true,
+        };
+        assert_eq!(on.held(NONE, NONE), NONE, "a program holds them");
+        assert_eq!(on.held(on, NONE), on);
+        assert_eq!(on.held(NONE, on), on, "let go just after the trigger key");
+        assert_eq!(NONE.held(on, on), NONE);
     }
 
     #[test]

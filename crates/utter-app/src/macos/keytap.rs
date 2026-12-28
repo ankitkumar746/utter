@@ -2,6 +2,7 @@
 //! life. utter has no tap for ordinary keys: whether one was pressed comes from macOS's
 //! counts of key presses and clicks (`session::counts`), never which.
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc;
@@ -16,7 +17,7 @@ use core_graphics::event::{
 use utter_core::config::DictationKey;
 
 use crate::keys::{TapEvent, classify};
-use crate::ptt::{Counts, Input};
+use crate::ptt::{Counts, Input, Quick};
 
 /// Re-creations of a disabled tap before giving up.
 const MAX_RESTARTS: u32 = 20;
@@ -102,6 +103,7 @@ fn flags_thread(
     on_stop: impl FnOnce(TapError),
 ) {
     let mut restarts = 0;
+    let before = Cell::new(Quick::default());
     loop {
         let began = std::time::Instant::now();
         let result = CGEventTap::with_enabled(
@@ -114,7 +116,11 @@ fn flags_thread(
                 for input in inputs.unwrap_or_default() {
                     let input = match input {
                         // A program's Shift may be in the flags of a real key's event.
-                        Input::Quick(down) => Input::Quick(down.and(super::session::keyboard())),
+                        Input::Quick(down) => {
+                            let down = down.held(super::session::keyboard(), before.get());
+                            before.set(down);
+                            Input::Quick(down)
+                        }
                         input => input,
                     };
                     sink(input, super::session::counts());

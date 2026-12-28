@@ -818,8 +818,16 @@ impl Flow {
     fn press(&mut self, env: &mut dyn Env, key: Key) -> bool {
         let sent =
             env.session_ok() && !env.secure_input() && env.output().1.press(key) == Press::Sent;
-        self.presses = self.presses.wrapping_add(u32::from(sent));
+        if sent {
+            self.pressed();
+        }
         sent
+    }
+
+    /// utter pressed a key.
+    fn pressed(&mut self) {
+        self.presses = self.presses.wrapping_add(1);
+        self.ptt.pressed();
     }
 
     /// Whether ⌘Z would take back the last dictation, and only that. `clicks`: how many the
@@ -896,7 +904,7 @@ impl Flow {
             Pasted::Typed => {
                 self.timer += 1;
                 env.restore_after(RESTORE_DELAY, self.timer);
-                self.presses = self.presses.wrapping_add(1);
+                self.pressed();
                 let Some(mark) = before else { return };
                 let presses = mark.presses;
                 let moved = send.as_ref().and_then(|s| s.moved(&mark.place, presses, 0));

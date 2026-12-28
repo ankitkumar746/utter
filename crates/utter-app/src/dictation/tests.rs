@@ -1542,3 +1542,23 @@ fn a_key_pressed_between_two_dictations_is_seen_before_return() {
         assert_eq!(t.told(), Failure::NotSent(Some(Moved::Typed)));
     }
 }
+
+#[test]
+fn an_earlier_dictation_typed_meanwhile_does_not_undo_throwing_away() {
+    for counts_ours in [true, false] {
+        let mut t = quick_on();
+        PRESSED.take();
+        t.env.counts_ours = counts_ours;
+        t.dictate_with(Quick::default());
+        t.key(Input::TriggerDown);
+        t.wait(TAP);
+        t.wait(Duration::from_secs(1));
+        t.key(Input::Quick(CONTROL));
+        t.typed(1, "first");
+        t.wait(Duration::from_millis(50));
+        t.key(Input::Quick(CONTROL));
+        t.key(Input::TriggerUp);
+        assert_eq!(t.told(), Failure::Thrown, "{counts_ours}");
+        assert_eq!(pressed(), [Key::Paste]);
+    }
+}
