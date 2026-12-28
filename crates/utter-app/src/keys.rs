@@ -4,23 +4,25 @@
 
 use utter_core::config::DictationKey;
 
-use crate::ptt::{Input, Quick};
+use crate::ptt::Input;
 
 /// The modifier keys that can be the trigger, or another key: the code and the flags bit
 /// macOS sets while it is down (the left/right bits are IOKit's NX_DEVICE masks; Fn has one
-/// bit). Caps Lock is left out.
-const MODIFIERS: [(i64, u64); 5] = [
+/// bit). Caps Lock is left out, and Control is told by itself.
+const MODIFIERS: [(i64, u64); 7] = [
     (54, 0x10),   // Right Command
     (55, 0x08),   // Left Command
+    (56, 0x02),   // Left Shift
     (58, 0x20),   // Left Option
+    (60, 0x04),   // Right Shift
     (61, 0x40),   // Right Option
     (63, FN_BIT), // Fn
 ];
-/// Left and right Shift, and left and right Control: the code, and its own side's bit.
-const QUICK_KEYS: [(i64, u64); 4] = [(56, 0x02), (60, 0x04), (59, 0x01), (62, 0x2000)];
-/// The bits of either Shift, and of either Control: macOS's own, and one for each side.
-const SHIFT_BITS: u64 = 0x2_0000 | 0x02 | 0x04;
-const CONTROL_BITS: u64 = 0x4_0000 | 0x01 | 0x2000;
+/// Left and right Control.
+const CONTROL_KEYS: [i64; 2] = [59, 62];
+/// The bits of left and right Control, and macOS's own for either.
+const CONTROL_SIDES: u64 = 0x01 | 0x2000;
+const CONTROL: u64 = 0x4_0000 | CONTROL_SIDES;
 /// Fn's bit. macOS also sets it while an arrow key is down.
 const FN_BIT: u64 = 0x80_0000;
 
@@ -66,21 +68,14 @@ pub fn classify(event: TapEvent, key: DictationKey) -> Vec<Input> {
         } else {
             Input::TriggerUp
         };
-        return vec![Input::Quick(quick(flags)), input];
+        return vec![Input::Control(control(flags)), input];
     }
-    if let Some(&(_, side)) = QUICK_KEYS.iter().find(|&&(code, _)| code == keycode) {
-        let down = quick(flags);
-        let kind = if SHIFT_BITS & side != 0 {
-            SHIFT_BITS
-        } else {
-            CONTROL_BITS
-        };
-        let sides = kind & 0xffff;
+    if CONTROL_KEYS.contains(&keycode) {
         // The second of two went down: told as let go and pressed, for it is a key pressed.
-        if flags & sides == sides {
-            return vec![Input::Quick(quick(flags & !kind)), Input::Quick(down)];
+        if flags & CONTROL_SIDES == CONTROL_SIDES {
+            return vec![Input::Control(false), Input::Control(true)];
         }
-        return vec![Input::Quick(down)];
+        return vec![Input::Control(control(flags))];
     }
     let other = MODIFIERS
         .iter()
@@ -88,12 +83,15 @@ pub fn classify(event: TapEvent, key: DictationKey) -> Vec<Input> {
     if other { vec![Input::OtherKey] } else { vec![] }
 }
 
-/// Which of Shift and Control `flags` say are down.
-pub fn quick(flags: u64) -> Quick {
-    Quick {
-        shift: flags & SHIFT_BITS != 0,
-        control: flags & CONTROL_BITS != 0,
-    }
+/// Whether `flags` say either Control is down.
+pub fn control(flags: u64) -> bool {
+    flags & CONTROL != 0
+}
+
+/// Whether the user holds Control, not a program: `event` says it is down, and so does the
+/// `keyboard` now or the event `before` (the keyboard may be a moment ahead of its events).
+pub fn by_user(event: bool, keyboard: bool, before: bool) -> bool {
+    event && (keyboard || before)
 }
 
 /// Whether the session's flags say the trigger `key` is held (the watchdog's check). An
@@ -110,11 +108,8 @@ mod tests {
 
     const OPTION: u64 = 0x0008_0000;
     const COMMAND: u64 = 0x0010_0000;
-    /// Neither Shift nor Control.
-    const UP: Input = Input::Quick(Quick {
-        shift: false,
-        control: false,
-    });
+    /// Control is not down.
+    const UP: Input = Input::Control(false);
 
     fn flags(key: DictationKey, keycode: i64, flags: u64, source_pid: i64) -> Vec<Input> {
         classify(
@@ -180,35 +175,45 @@ mod tests {
     }
 
     #[test]
-    fn shift_and_control_are_told_whenever_one_changes_and_with_the_trigger() {
+    fn control_is_told_whenever_it_changes_and_with_the_trigger() {
         let right = DictationKey::RightOption;
-        let told = |shift, control| Input::Quick(Quick { shift, control });
-        for code in [56, 60] {
-            assert_eq!(flags(right, code, 0x2_0142, 0), [told(true, false)]);
-        }
+        const DOWN: Input = Input::Control(true);
         for code in [59, 62] {
-            assert_eq!(flags(right, code, 0x4_0141, 0), [told(false, true)]);
+            assert_eq!(flags(right, code, 0x4_0141, 0), [DOWN]);
+            assert_eq!(flags(right, code, 0x40, 0), [UP], "let go");
         }
-        assert_eq!(flags(right, 56, 0x40, 0), [UP], "shift let go");
         assert_eq!(
-            flags(right, 56, 0x2_0144, 0),
-            [told(true, false)],
-            "the other shift is still down"
+            flags(right, 59, 0x4_2140, 0),
+            [DOWN],
+            "the other is still down"
         );
         assert_eq!(
-            flags(right, 60, 0x2_0146, 0),
-            [UP, told(true, false)],
+            flags(right, 62, 0x4_2141, 0),
+            [UP, DOWN],
             "the other side joins"
         );
-        assert_eq!(
-            flags(right, 62, 0x6_2143, 0),
-            [told(true, false), told(true, true)]
-        );
-        assert_eq!(
-            flags(right, 61, 0x6_0103, 0),
-            [told(true, true), Input::TriggerUp]
-        );
+        assert_eq!(flags(right, 61, 0x4_0101, 0), [DOWN, Input::TriggerUp]);
         assert_eq!(flags(right, 57, 0x1_0000, 0), [], "caps lock");
+    }
+
+    #[test]
+    fn shift_is_another_key() {
+        let right = DictationKey::RightOption;
+        for (code, down) in [(56, 0x2_0142), (60, 0x2_0144)] {
+            assert_eq!(flags(right, code, down, 0), [Input::OtherKey]);
+            assert_eq!(flags(right, code, 0x140, 0), []);
+        }
+    }
+
+    #[test]
+    fn a_programs_control_is_not_the_users_and_a_fast_release_is_not_lost() {
+        assert!(!by_user(true, false, false), "a program holds it");
+        assert!(by_user(true, true, false));
+        assert!(
+            by_user(true, false, true),
+            "let go just after the trigger key"
+        );
+        assert!(!by_user(false, true, true));
     }
 
     #[test]

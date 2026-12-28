@@ -464,22 +464,13 @@ impl Pages<'_> {
             group(live.title, live_rows.collect()),
             group(
                 "Quick actions",
-                vec![
-                    self.switch(
-                        "Shift: send",
-                        "dictation_shift_sends",
-                        self.config.dictation_shift_sends,
-                        "Let go of the dictation key with Shift down, and utter presses Return \
-                         after your words. In a terminal, that runs them.",
-                    ),
-                    self.switch(
-                        "Control: throw away",
-                        "dictation_control_undoes",
-                        self.config.dictation_control_undoes,
-                        "Let go with Control down, and nothing is typed. Control and a short tap \
+                vec![self.switch(
+                    "Control: throw away",
+                    "dictation_control_undoes",
+                    self.config.dictation_control_undoes,
+                    "Let go with Control down, and nothing is typed. Control and a short tap \
                          takes back the last dictation, if you have not typed since.",
-                    ),
-                ],
+                )],
             ),
             group(
                 "When you finish speaking",

@@ -351,7 +351,7 @@ fn words(which: Perm, chosen_apps: bool) -> Words {
         },
         Perm::Accessibility if chosen_apps => Words {
             name: "Paste for you",
-            why: "So your words land where your cursor is: utter presses ⌘V, and Return or ⌘Z\nonly if you turn on Quick actions. Without it, utter copies your words\nand you press ⌘V.",
+            why: "So your words land where your cursor is: utter presses ⌘V, and ⌘Z only if\nyou turn on Quick actions. Without it, utter copies your words\nand you press ⌘V.",
             steps: "The page is called System & App Protection Override.\n1. Click + and pick utter under Recently Requested.\n   Not there? Click Choose App… and pick it in Applications.\n2. Click Choose Apps. You do not need Override System Protections.\n3. Add the apps you dictate into, and set each one to Always.\n   With Ask First, utter can only copy your words.".into(),
             go: "open System Settings",
             done: "your apps are added",
@@ -361,7 +361,7 @@ fn words(which: Perm, chosen_apps: bool) -> Words {
             let pane = Pane::Accessibility;
             Words {
                 name: "Accessibility",
-                why: "So utter can press ⌘V where your cursor is (and Return or ⌘Z, only if you\nturn on Quick actions). macOS has no smaller permission for that: this\none is full control of the user interface.",
+                why: "So utter can press ⌘V where your cursor is (and ⌘Z, only if you\nturn on Quick actions). macOS has no smaller permission for that: this\none is full control of the user interface.",
                 steps: by_window_or_page(&pane),
                 go: "ask macOS",
                 done: "it is switched on",

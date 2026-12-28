@@ -246,8 +246,8 @@ fn send(event: Event) {
 fn send_key(input: Input, counts: Counts) {
     let at = Instant::now();
     DispatchQueue::main().exec_async(move || {
-        // Shift and Control are measured against each other only, so theirs may lag behind.
-        let at = matches!(input, Input::Quick(_)).then_some(at);
+        // Control's times are compared with each other only, so they may lag behind.
+        let at = matches!(input, Input::Control(_)).then_some(at);
         handle_at(Event::Key(input, counts), at);
     });
 }
@@ -259,11 +259,11 @@ fn handle(event: Event) {
 /// `at`: when it happened, if not now.
 fn handle_at(event: Event, at: Option<Instant>) {
     // A modifier pressed for something else, with no key or recording on: nothing to do.
-    if let Event::Key(input @ (Input::OtherKey | Input::Quick(_)), counts) = event
+    if let Event::Key(input @ (Input::OtherKey | Input::Control(_)), counts) = event
         && RUNNING.with(|r| r.borrow().as_ref().is_some_and(|r| !r.flow.key_active()))
     {
-        // Shift and Control are only noted, for the dictation key that may follow.
-        if let Input::Quick(_) = input {
+        // Control is only noted, for the dictation key that may follow.
+        if let Input::Control(_) = input {
             RUNNING.with(|r| {
                 if let Some(r) = r.borrow_mut().as_mut() {
                     let at = at.unwrap_or_else(Instant::now);
@@ -381,7 +381,7 @@ fn refresh_indicator() {
                     Some(r.flow.phase()),
                     r.flow.failed_within(Instant::now(), r.settings.message_for),
                     words.is_some(),
-                    r.flow.will(),
+                    r.flow.throws(),
                 );
                 (what, words.unwrap_or_default().to_owned())
             }

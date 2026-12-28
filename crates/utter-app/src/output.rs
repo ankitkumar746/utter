@@ -114,8 +114,6 @@ impl Reach {
 pub enum Key {
     /// ⌘V: types the words.
     Paste,
-    /// Return: sends them (only if the user asked with Shift).
-    Return,
     /// ⌘Z: takes them back (only if the user asked with Control, or in the menu).
     Undo,
 }

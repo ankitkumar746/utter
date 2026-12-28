@@ -262,16 +262,12 @@ pub(crate) fn failure_text(f: Failure) -> &'static str {
         Failure::Undone => "Taken back",
         Failure::NotUndone(NotUndone::Nothing) => "Nothing to take back",
         Failure::NotUndone(NotUndone::Terminal) => "Undo does not work in a terminal",
-        Failure::NotUndone(NotUndone::Sent) => "Not taken back: it is sent",
         Failure::NotUndone(NotUndone::TooLate) => "Not taken back: over a minute ago",
         Failure::NotUndone(NotUndone::Moved(Moved::Typed)) => {
             "Not taken back: you typed or clicked since"
         }
         Failure::NotUndone(NotUndone::Moved(Moved::App)) => "Not taken back: you changed apps",
         Failure::NotUndone(NotUndone::NotPressed) => "utter could not press ⌘Z here",
-        Failure::NotSent(Some(Moved::Typed)) => "Typed, not sent: you typed or clicked",
-        Failure::NotSent(Some(Moved::App)) => "Typed, not sent: you changed apps",
-        Failure::NotSent(None) => "Typed, but utter could not press Return",
     }
 }
 
@@ -909,8 +905,8 @@ mod tests {
                 "Typed; your clipboard was too large to put back",
             ),
             (
-                Failure::NotSent(Some(Moved::App)),
-                "Typed, not sent: you changed apps",
+                Failure::NotUndone(NotUndone::Moved(Moved::App)),
+                "Not taken back: you changed apps",
             ),
             (
                 Failure::NotUndone(NotUndone::Terminal),

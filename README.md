@@ -112,8 +112,8 @@ Hold **Right Option** and speak; let go and utter types the text.
 - Prefer another key? Right Command, Fn or Left Option: pick it in the menu or the window. For
   long dictations, choose tap to start, tap to stop instead of holding.
 - Want to see your words while you speak? Turn on **Live words** in the menu (off by default).
-- Dictating into a chat? Turn on **Quick actions** in the window (off by default): end with Shift
-  down to press Return after your words, or with Control down to throw them away.
+- Misspoke? Turn on **Quick actions** in the window (off by default): let go with Control down to
+  throw the dictation away, or hold Control and tap the key briefly to take back the last one.
 - A quick tap while in hold mode, or the key used in a shortcut (⌥←), does nothing.
 - Sounds say when it is listening, when it stops, and when something went wrong.
 - utter does not start recording in a password field, and stops if one takes focus.
@@ -126,7 +126,7 @@ Dictation needs three macOS permissions, which the setup asks for:
 |---|---|
 | Microphone | to record while you dictate |
 | Input Monitoring | to notice the trigger key (never which other keys you type) |
-| Pasting (optional on macOS 27.3 and later) | to press ⌘V once per dictation (Return and ⌘Z only if you turn on Quick actions); without it your words are copied and you press ⌘V. macOS 27.3 calls it "System & App Protection Override", older versions "Accessibility" |
+| Pasting (optional on macOS 27.3 and later) | to press ⌘V once per dictation (and ⌘Z only if you turn on Quick actions); without it your words are copied and you press ⌘V. macOS 27.3 calls it "System & App Protection Override", older versions "Accessibility" |
 
 **The trigger key does nothing?** Switch utter on under System Settings › Privacy &
 Security › Input Monitoring, then run `utter restart`. More in

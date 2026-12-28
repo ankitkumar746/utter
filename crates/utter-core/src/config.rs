@@ -61,8 +61,6 @@ pub struct Config {
     pub dictation_mode: DictationMode,
     /// Whether words show while the user speaks.
     pub dictation_live: DictationLive,
-    /// Shift when a dictation ends: press Return after the words.
-    pub dictation_shift_sends: bool,
     /// Control when a dictation ends: throw it away; with a short tap: take back the last.
     pub dictation_control_undoes: bool,
     /// Start, stop and failure sounds for dictation.
@@ -127,7 +125,6 @@ impl Default for Config {
             dictation_key: DictationKey::RightOption,
             dictation_mode: DictationMode::Hold,
             dictation_live: DictationLive::Off,
-            dictation_shift_sends: false,
             dictation_control_undoes: false,
             sounds: true,
             dictation_output: Output::Type,
@@ -408,7 +405,6 @@ const RULES: &[(&str, &str)] = &[
     ),
     ("dictation_mode", "must be hold or tap"),
     ("dictation_live", "must be off, preview or paste"),
-    ("dictation_shift_sends", "must be true or false"),
     ("dictation_control_undoes", "must be true or false"),
     ("sounds", "must be true or false"),
     (
@@ -541,11 +537,6 @@ pub const SETTINGS: &[Setting] = &[
         key: "dictation_live",
         kind: Kind::Choice(&["off", "preview", "paste"]),
         about: "words while you speak: off, preview (shown only), paste (typed, less accurate)",
-    },
-    Setting {
-        key: "dictation_shift_sends",
-        kind: Kind::Bool,
-        about: "Shift when you let go: press Return after the words",
     },
     Setting {
         key: "dictation_control_undoes",
@@ -709,7 +700,6 @@ impl Config {
             "dictation_key" => self.dictation_key.as_str().to_owned(),
             "dictation_mode" => self.dictation_mode.as_str().to_owned(),
             "dictation_live" => self.dictation_live.as_str().to_owned(),
-            "dictation_shift_sends" => self.dictation_shift_sends.to_string(),
             "dictation_control_undoes" => self.dictation_control_undoes.to_string(),
             "sounds" => self.sounds.to_string(),
             "dictation_output" => self.dictation_output.as_str().to_owned(),
@@ -1543,29 +1533,14 @@ mod tests {
     }
 
     #[test]
-    fn utter_presses_return_or_undo_only_once_switched_on() {
-        let c = Config::default();
-        assert!(!c.dictation_shift_sends && !c.dictation_control_undoes);
-        let shift = parse_config(
-            "dictation_shift_sends = true
-",
-        )
-        .expect("parse");
-        assert!(shift.dictation_shift_sends && !shift.dictation_control_undoes);
-        let control = parse_config(
-            "dictation_control_undoes = true
-",
-        )
-        .expect("parse");
-        assert!(!control.dictation_shift_sends && control.dictation_control_undoes);
-        for (config, key) in [
-            (shift, "dictation_shift_sends"),
-            (control, "dictation_control_undoes"),
-        ] {
-            assert_eq!(config.value_of(key).as_deref(), Some("true"));
-            assert!(setting(key).is_some());
-            assert!(parse_config(&format!("{key} = 1\n")).is_err());
-        }
+    fn control_throws_away_only_once_switched_on() {
+        let key = "dictation_control_undoes";
+        assert!(!Config::default().dictation_control_undoes);
+        let on = parse_config(&format!("{key} = true\n")).expect("parse");
+        assert!(on.dictation_control_undoes);
+        assert_eq!(on.value_of(key).as_deref(), Some("true"));
+        assert!(setting(key).is_some());
+        assert!(parse_config(&format!("{key} = 1\n")).is_err());
     }
 
     #[test]

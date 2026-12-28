@@ -16,8 +16,8 @@ use core_graphics::event::{
 
 use utter_core::config::DictationKey;
 
-use crate::keys::{TapEvent, classify};
-use crate::ptt::{Counts, Input, Quick};
+use crate::keys::{TapEvent, by_user, classify};
+use crate::ptt::{Counts, Input};
 
 /// Re-creations of a disabled tap before giving up.
 const MAX_RESTARTS: u32 = 20;
@@ -103,7 +103,7 @@ fn flags_thread(
     on_stop: impl FnOnce(TapError),
 ) {
     let mut restarts = 0;
-    let before = Cell::new(Quick::default());
+    let before = Cell::new(false);
     loop {
         let began = std::time::Instant::now();
         let result = CGEventTap::with_enabled(
@@ -115,11 +115,11 @@ fn flags_thread(
                 let inputs = tap_event(ty, event).map(|e| classify(e, key.get()));
                 for input in inputs.unwrap_or_default() {
                     let input = match input {
-                        // A program's Shift may be in the flags of a real key's event.
-                        Input::Quick(down) => {
-                            let down = down.held(super::session::keyboard(), before.get());
+                        // A program's Control may be in the flags of a real key's event.
+                        Input::Control(down) => {
+                            let down = by_user(down, super::session::control(), before.get());
                             before.set(down);
-                            Input::Quick(down)
+                            Input::Control(down)
                         }
                         input => input,
                     };

@@ -66,8 +66,6 @@ pub struct DictationSettings {
     pub mode: utter_core::config::DictationMode,
     /// Words while the user speaks.
     pub live: utter_core::config::DictationLive,
-    /// Shift at the end: Return after the words.
-    pub shift_sends: bool,
     /// Control at the end: thrown away; with a short tap: the last one is taken back.
     pub control_undoes: bool,
     /// Sounds on.
@@ -89,7 +87,6 @@ impl Default for DictationSettings {
             key: utter_core::config::DictationKey::RightOption,
             mode: utter_core::config::DictationMode::Hold,
             live: utter_core::config::DictationLive::Off,
-            shift_sends: false,
             control_undoes: false,
             sounds: true,
             output: utter_core::config::Output::Type,
