@@ -21,8 +21,7 @@ through a small private API.
 - Runs only on Macs with Apple Silicon; no Intel, Windows or Linux.
 - English only: the speech models utter offers today are English.
 - No prebuilt download: you build it from source (one command, below).
-- `utter transcribe` takes WAV files (16 kHz, mono, 16-bit, up to about 5 minutes); other
-  formats need converting first.
+- `utter transcribe` does not read WebM, MKV or WMA files, and does not tell who is speaking.
 - Best with one person near the mic. Recordings of meetings come out with many more
   mistakes, most of all when the mic is far away or people talk at once.
 
@@ -63,7 +62,8 @@ step. If the installer stops, solve what it says and run `./install.sh` again.
 Click into any text field, **hold Right Option**, say a sentence, and let go. A small
 capsule at the bottom of the screen shows utter listening, then the text appears.
 
-Or transcribe a file (this clip comes with the repo):
+Or transcribe a recording of any length: a voice memo, an MP3, a video (this clip comes with
+the repo):
 
 ```sh
 utter transcribe tests/golden/public/1284-1181-0007.wav
@@ -83,7 +83,7 @@ The first request loads the model (a few seconds); after that, replies are quick
 |---|---|
 | `utter window` | Opens utter's window: settings, models, permissions, last dictations |
 | `utter status` | Whether utter is running, its model, memory and speed |
-| `utter transcribe file.wav` | Prints a WAV file's text, and says where some may be missing (`--json` for the full reply) |
+| `utter transcribe talk.m4a` | Prints the text of a sound or video file of any length, and says where some may be missing (`-o notes.txt` saves it) |
 | `utter config list` / `utter config set <setting> <value>` | Shows or changes settings |
 | `utter models list` | The speech models utter offers, and which one is active |
 | `utter clients add <app>` | Lets another app use utter, with its own token |
@@ -206,6 +206,6 @@ utter is built from open-source libraries under their own licences:
 comes from its maker under its own licence, which utter shows and asks you to accept
 before downloading.
 
-The LibriSpeech audio clips in `tests/golden/public/` and `crates/utter/assets/selftest/`
-are not under the AGPL: they are CC BY 4.0 (see
+The LibriSpeech audio clips in `tests/golden/public/`, `crates/utter/assets/selftest/` and
+`crates/utter/tests/audio/` are not under the AGPL: they are CC BY 4.0 (see
 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)).
