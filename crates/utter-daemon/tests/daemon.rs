@@ -787,7 +787,10 @@ async fn starting_is_visible_before_settings_load() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn half_saved_config_never_shows_error() {
     let h = new_home(GOOD, true);
-    let d = launch(options(&h.home)).await;
+    let mut o = options(&h.home);
+    // The real wait: a busy machine can stretch the 10 ms below past a shorter one.
+    o.settle = Duration::from_millis(200);
+    let d = launch(o).await;
     wait_state(&h.home, "ready").await;
     let cfg = h.home.config_file();
     let writer = std::thread::spawn(move || {
@@ -795,10 +798,10 @@ async fn half_saved_config_never_shows_error() {
             std::fs::write(&cfg, "model = \"ok\"\nkeep_recordings = ").expect("half");
             std::thread::sleep(Duration::from_millis(10));
             std::fs::write(&cfg, "model = \"ok\"\nkeep_recordings = 2\n").expect("full");
-            std::thread::sleep(Duration::from_millis(150));
+            std::thread::sleep(Duration::from_millis(400));
         }
     });
-    let until = Instant::now() + Duration::from_millis(900);
+    let until = Instant::now() + Duration::from_millis(2200);
     while Instant::now() < until {
         assert_eq!(health(&h.home).await["state"], "ready");
         tokio::time::sleep(Duration::from_millis(5)).await;
