@@ -141,8 +141,8 @@ pub struct App {
     pub bad: crate::badjobs::BadJobs,
     /// A refused upload is being drained (one at a time).
     pub draining: std::sync::atomic::AtomicBool,
-    /// The last finished job: audio length, wall time, when.
-    pub last_job: std::sync::Mutex<Option<(u64, u64, std::time::Instant)>>,
+    /// Each client's last finished job.
+    pub last_jobs: LastJobs,
     /// A dictation from the menu bar app is running (stopping drops it at once).
     pub dictating: std::sync::atomic::AtomicBool,
     /// App transcriptions admitted and not yet answered (uploading, waiting or running):
@@ -301,6 +301,45 @@ fn warm(app: &App, req: &Request<Incoming>) -> Resp {
     respond(202, &json!({"state": "loading"}))
 }
 
+/// The last finished job of each client.
+#[derive(Debug, Default)]
+pub struct LastJobs(std::sync::Mutex<std::collections::BTreeMap<ClientName, LastJob>>);
+
+/// A finished job.
+#[derive(Debug, Clone, Copy)]
+struct LastJob {
+    audio_ms: u64,
+    /// From the request to its answer.
+    ms: u64,
+    at: std::time::Instant,
+}
+
+impl LastJobs {
+    /// `client`'s job ended now.
+    pub fn ended(&self, client: &ClientName, audio_ms: u64, ms: u64) {
+        let at = std::time::Instant::now();
+        self.lock()
+            .insert(client.clone(), LastJob { audio_ms, ms, at });
+    }
+
+    /// An app sees its own last job only: how long someone dictated is not for other
+    /// apps. The `utter` command sees the last one of all.
+    fn shown_to(&self, client: &ClientName) -> Option<LastJob> {
+        let jobs = self.lock();
+        if client.is_command() {
+            jobs.values().max_by_key(|job| job.at).copied()
+        } else {
+            jobs.get(client).copied()
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<ClientName, LastJob>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// `GET /v1/status`: live numbers for `utter status`.
 fn status(app: &App, req: &Request<Incoming>) -> Resp {
     let Some(client) = authorize(app, req) else {
@@ -357,13 +396,11 @@ fn status(app: &App, req: &Request<Incoming>) -> Resp {
         "limits": {
             "one_minute_clip_s": job_limit(60_000, record.speed(), settings.job_floor).as_secs(),
         },
-        "last_job": app.last_job.lock().unwrap_or_else(std::sync::PoisonError::into_inner).map(
-            |(audio_ms, ms, at)| json!({
-                "audio_ms": audio_ms,
-                "ms": ms,
-                "age_s": at.elapsed().as_secs(),
-            }),
-        ),
+        "last_job": app.last_jobs.shown_to(&client).map(|job| json!({
+            "audio_ms": job.audio_ms,
+            "ms": job.ms,
+            "age_s": job.at.elapsed().as_secs(),
+        })),
         "unload_in_s": snap.unload_at.map(|at| {
             at.saturating_duration_since(std::time::Instant::now()).as_secs()
         }),
@@ -538,10 +575,7 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
     let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     match result {
         Ok(done) => {
-            *app.last_job
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some((info.duration_ms, ms, std::time::Instant::now()));
+            app.last_jobs.ended(&client, info.duration_ms, ms);
             let raw = utter_core::text::clean_text(&done.transcript.raw);
             let lang = clean_lang(&done.transcript.lang);
             let speech_ms = done.transcript.speech_ms;
