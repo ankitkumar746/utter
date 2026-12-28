@@ -92,6 +92,7 @@ pub fn check(d: &Doctor<'_>, progress: &mut dyn Write) -> Vec<Finding> {
         _ => f.ok("parents", "the folders above are yours".into()),
     }
     let config = settings(home, &mut f);
+    words(home, &mut f);
     // Nothing is removed from a folder others may be able to change.
     token(home, d.fix && safe.is_ok(), &mut f);
     model(d, config.as_ref(), progress, &mut f);
@@ -379,6 +380,28 @@ fn settings(home: &UtterHome, f: &mut Findings) -> Option<utter_core::config::Co
             );
             None
         }
+    }
+}
+
+/// The word list, for those who have one.
+fn words(home: &UtterHome, f: &mut Findings) {
+    let path = home.words_file();
+    if path.symlink_metadata().is_err() {
+        return;
+    }
+    match utter_core::words::load(&path) {
+        Ok(words) => f.ok(
+            "word list",
+            format!("{} is valid ({} listed)", path.display(), words.entries().len()),
+        ),
+        Err(e) => f.problem(
+            "word list",
+            crate::words_cmd::file_problem(home, &e),
+            format!(
+                "fix {} by hand; until then utter goes on with the last list that was right, or with none",
+                path.display()
+            ),
+        ),
     }
 }
 
@@ -1596,6 +1619,30 @@ mod tests {
                 .is_some_and(|x| x.contains("refuses transcriptions")),
             "{s:?}"
         );
+    }
+
+    #[test]
+    fn a_mistake_in_the_word_list_is_named_with_its_line() {
+        let (_d, home) = home();
+        let list = test_list();
+        set_up(&home, &list);
+        let word_list = || {
+            check(&doctor_for(&home, &list), &mut std::io::sink())
+                .into_iter()
+                .find(|f| f.check == "word list")
+        };
+        assert!(word_list().is_none(), "nothing to say without one");
+        std::fs::write(home.words_file(), "secret = \"x\"\n").expect("good");
+        let f = word_list().expect("there");
+        assert!(
+            f.level == Level::Ok && f.detail.ends_with("is valid (1 listed)"),
+            "{f:?}"
+        );
+        std::fs::write(home.words_file(), "secret = \"x\"\nsecret = 3\n").expect("bad");
+        let f = word_list().expect("there");
+        assert_eq!(f.level, Level::Problem, "{f:?}");
+        assert!(f.detail.contains("words.toml: line 2: "), "{f:?}");
+        assert!(!format!("{f:?}").contains("secret"), "{f:?}");
     }
 
     #[test]

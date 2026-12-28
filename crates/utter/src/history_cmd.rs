@@ -46,7 +46,7 @@ pub fn list(home: &UtterHome, io: &mut Out<'_>, json: bool) -> Result<(), CmdErr
         return Ok(());
     }
     for e in &entries {
-        let text = printable(e["raw"].as_str().unwrap_or(""));
+        let text = printable(e["text"].as_str().or(e["raw"].as_str()).unwrap_or(""));
         let shown: String = text.chars().take(SHOWN_CHARS).collect();
         let more = if text.chars().count() > SHOWN_CHARS {
             "…"
@@ -141,6 +141,22 @@ mod tests {
             String::from_utf8(err).expect("utf8"),
             r,
         )
+    }
+
+    #[test]
+    fn list_shows_the_corrected_text_where_there_is_one() {
+        let (_d, home) = home_with(2);
+        let id = utter_core::ids::id_from_parts(1_001, [1; 10]);
+        let file = home.history_dir().join(format!("{id}.json"));
+        let text = std::fs::read_to_string(&file).expect("read");
+        std::fs::write(&file, text.replacen('{', "{\"text\":\"corrected\",", 1)).expect("write");
+        let (out, _, r) = run(|io| list(&home, io, false));
+        r.expect("list");
+        assert!(
+            out.contains("\"hello 0") && out.contains("\"corrected\""),
+            "{out}"
+        );
+        assert!(!out.contains("hello 1"), "{out}");
     }
 
     #[test]

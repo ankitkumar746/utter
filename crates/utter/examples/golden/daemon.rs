@@ -243,7 +243,8 @@ impl Daemon {
         if status != 200 {
             return Err(format!("utter answered {status} ({})", r["error"]));
         }
-        let text = r["text"]
+        // Never `text`: a word list may change it.
+        let text = r["raw"]
             .as_str()
             .ok_or("utter answered 200 without text")?
             .to_owned();

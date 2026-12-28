@@ -62,6 +62,8 @@ pub struct Opts {
     pub lang: Option<String>,
     /// `--no-trim`.
     pub no_trim: bool,
+    /// `--as-heard`: the word list changes nothing.
+    pub as_heard: bool,
     /// `--no-keep`.
     pub no_keep: bool,
     /// `--json`.
@@ -226,7 +228,7 @@ fn write_text(
 }
 
 fn options(opts: &Opts) -> Value {
-    let mut options = json!({});
+    let mut options = json!({ "correct": !opts.as_heard });
     if let Some(lang) = &opts.lang {
         options["lang"] = json!(lang);
     }

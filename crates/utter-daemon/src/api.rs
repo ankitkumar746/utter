@@ -129,6 +129,8 @@ pub struct App {
     pub state: ArcSwap<DaemonState>,
     /// Settings, replaced on reload.
     pub settings: ArcSwap<ApiSettings>,
+    /// The user's word list, replaced when it changes.
+    pub words: ArcSwap<utter_core::words::Words>,
     /// The connection pools.
     pub pools: Pools,
     /// History.
@@ -543,6 +545,11 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
                 Some((info.duration_ms, ms, std::time::Instant::now()));
             let raw = utter_core::text::clean_text(&done.transcript.raw);
+            let text = if opts.correct {
+                app.words.load().apply(&raw)
+            } else {
+                raw.clone()
+            };
             let lang = clean_lang(&done.transcript.lang);
             let speech_ms = done.transcript.speech_ms;
             if app.speed.add_sample(done.compute_ms, speech_ms) {
@@ -575,7 +582,7 @@ async fn transcribe(app: &App, req: Request<Incoming>, conn: Arc<Conn>) -> Resp 
             let reply = json!({
                 "id": id.as_str(),
                 "raw": raw,
-                "text": raw,
+                "text": text,
                 "model": done.model.as_str(),
                 "lang": lang,
                 "ms": ms,

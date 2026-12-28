@@ -93,6 +93,7 @@ async fn start_with(model: Option<&str>, settings: ApiSettings) -> Env {
             home_unsafe: false,
         }),
         settings: ArcSwap::from_pointee(settings),
+        words: Default::default(),
         pools: pools.clone(),
         history,
         logger: logger.clone(),
@@ -495,6 +496,26 @@ async fn no_options_part_and_correct_true_accepted() {
     assert_eq!(r.status, 200, "{r:?}");
     let r = transcribe_parts(&env, &[("extra", b"skip me"), ("audio", &plain_wav())]).await;
     assert_eq!(r.status, 200, "unknown parts are skipped: {r:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_word_list_changes_text_only_when_asked_and_never_raw() {
+    let env = start("ok.gguf").await;
+    let words = utter_core::words::parse("\"Fake transcript\" = \"kubectl\"").expect("valid");
+    env.app.words.store(Arc::new(words));
+    let heard = "fake transcript of 1000 ms";
+    for (options, text) in [
+        (&br#"{"correct": true}"#[..], "kubectl of 1000 ms"),
+        (br#"{"correct": false}"#, heard),
+        (b"{}", heard),
+    ] {
+        let r = transcribe_parts(&env, &[("audio", &plain_wav()), ("options", options)]).await;
+        assert_eq!(r.status, 200, "{r:?}");
+        assert_eq!(
+            (&r.body["text"], &r.body["raw"]),
+            (&text.into(), &heard.into())
+        );
+    }
 }
 
 // ---------- transcribe: auth and routing ----------

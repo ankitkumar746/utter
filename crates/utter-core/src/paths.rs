@@ -109,6 +109,11 @@ impl UtterHome {
         self.root.join("config.toml")
     }
 
+    /// The user's own word list (see [`crate::words`]).
+    pub fn words_file(&self) -> PathBuf {
+        self.root.join("words.toml")
+    }
+
     /// One token file per client.
     pub fn clients_dir(&self) -> PathBuf {
         self.root.join("clients")
