@@ -260,6 +260,8 @@ pub struct RealDaemon<O: Outside> {
     recording: Option<recording::Work>,
     /// How many recordings there were.
     recordings: u64,
+    /// Whether utter is stopped once this window's last change is finished.
+    stops: bool,
 }
 
 const UNKNOWN: Grants = Grants::UNKNOWN;
@@ -304,6 +306,7 @@ impl<O: Outside> RealDaemon<O> {
             last: Cell::new((false, UNKNOWN)),
             recording: None,
             recordings: 0,
+            stops: false,
         }
     }
 
@@ -703,6 +706,10 @@ impl<O: Outside> Daemon for RealDaemon<O> {
         }
     }
 
+    fn stop_at_the_end(&mut self) {
+        self.stops = true;
+    }
+
     fn failure(&mut self) -> Option<String> {
         lock(&self.now).failed.take()
     }
@@ -716,6 +723,13 @@ impl<O: Outside> Drop for RealDaemon<O> {
         self.stop_download.store(true, Ordering::Relaxed);
         self.leave_recording();
         self.wait();
+        // Uninstalling stops utter itself.
+        if self.stops
+            && lock(&self.now).removal.is_none()
+            && let Err(e) = self.outside.service(&self.home, Command::Stop)
+        {
+            eprintln!("utter window: utter could not be stopped ({})", e.0);
+        }
     }
 }
 
@@ -1193,6 +1207,24 @@ mod tests {
         });
         drop(d);
         assert_eq!(*outside.log.lock().expect("log"), ["Restart"]);
+    }
+
+    /// Quit in the Dock while a change is under way: `utter stop` comes after it, not refused.
+    #[test]
+    fn quitting_stops_utter_after_the_last_change() {
+        let (open, gate) = mpsc::channel();
+        let (_dir, mut d) = daemon(Stub {
+            gate: Mutex::new(Some(gate)),
+            ..Stub::default()
+        });
+        let outside = d.outside.clone();
+        d.act(Action::Restart).expect("started");
+        d.stop_at_the_end();
+        for _ in 0..2 {
+            open.send(()).expect("open");
+        }
+        drop(d);
+        assert_eq!(*outside.log.lock().expect("log"), ["Restart", "Stop"]);
     }
 
     #[test]
