@@ -24,7 +24,13 @@ fn worker_says_hello_and_exits_when_its_input_ends() {
 fn version_prints_the_version() {
     let out = utter().arg("--version").output().expect("run");
     assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).contains(env!("CARGO_PKG_VERSION")));
+    // scripts/bundle.sh takes the second word for the version.
+    let says = format!(
+        "utter {} (build {})\n",
+        utter_core::VERSION,
+        utter_core::BUILD_ID
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), says);
 }
 
 #[test]

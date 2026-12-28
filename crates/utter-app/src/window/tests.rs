@@ -986,6 +986,53 @@ fn long_paths_start_at_the_home_folder() {
     );
 }
 
+/// Quit in the Dock ends utter too, once everything that waited is done; closing the window
+/// does not.
+#[test]
+fn only_quit_in_the_dock_stops_utter_at_the_end() {
+    /// Counts how often it was told to stop utter at its end.
+    struct Ends(Spy, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl Daemon for Ends {
+        fn state(&self) -> State {
+            self.0.state()
+        }
+        fn act(&mut self, action: Action) -> Result<(), String> {
+            self.0.act(action)
+        }
+        fn stop_at_the_end(&mut self) {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    for (jobs, times) in [
+        (vec![Job::Refresh], 0),
+        (vec![Job::Act(Action::CheckUp), Job::StopAtTheEnd], 1),
+    ] {
+        let dir = tempfile::tempdir().expect("dir");
+        let (tx, rx) = mpsc::channel();
+        for job in jobs {
+            tx.send(job).expect("send");
+        }
+        drop(tx);
+        let (spy, told) = (Spy::default(), std::sync::Arc::default());
+        let daemon = Ends(spy, std::sync::Arc::clone(&told));
+        let file = dir.path().join("config.toml");
+        serve(&rx, &file, daemon, &mut |_| {}, &mut |_| {});
+        assert_eq!(told.load(std::sync::atomic::Ordering::Relaxed), times);
+    }
+}
+
+#[test]
+fn only_the_docks_own_quit_means_all_of_utter() {
+    let dock = Some("com.apple.dock");
+    assert!(quits_everything(dock, false));
+    // Logging out or shutting down: utter is ended by macOS, and must start at the next login.
+    assert!(!quits_everything(dock, true));
+    // utter itself (its menu's Quit, or the installer), another app, and ⌘Q or ×.
+    for asker in [Some("local.utter"), Some("com.apple.ActivityMonitor"), None] {
+        assert!(!quits_everything(asker, false));
+    }
+}
+
 #[derive(Clone, Default)]
 struct Spy(std::sync::Arc<std::sync::Mutex<Vec<Action>>>);
 

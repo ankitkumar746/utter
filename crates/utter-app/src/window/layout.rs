@@ -501,8 +501,9 @@ impl<'a> Placer<'a> {
         let x = self.left + 4.0 + APP_ICON + 16.0;
         let room = self.left + width - x;
         let version = format!(
-            "Version {} · built from source on this Mac",
-            env!("CARGO_PKG_VERSION")
+            "Version {} ({}) · built from source on this Mac",
+            utter_core::VERSION,
+            utter_core::short_build(utter_core::BUILD_ID)
         );
         let lines = [
             (Style::Title, "utter", 1.0),

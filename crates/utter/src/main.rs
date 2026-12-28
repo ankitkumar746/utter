@@ -26,7 +26,7 @@ mod webm;
 mod window_cmd;
 
 #[derive(Debug, Parser)]
-#[command(name = "utter", version, about = "Local speech-to-text for the Mac")]
+#[command(name = "utter", version = utter_core::VERSION_LINE, about = "Local speech-to-text for the Mac")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Cmd>,
