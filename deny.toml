@@ -26,7 +26,14 @@ allow = [
 confidence-threshold = 0.9
 # The allow list is a policy, not an inventory: a licence no dependency uses yet is fine.
 unused-allowed-license = "allow"
-exceptions = []
+# symphonia takes WebM files apart. MPL-2.0 can be combined with the AGPL (its section 3.3); a
+# changed symphonia file would have to be published under the MPL. utter changes none.
+exceptions = [
+    { crate = "symphonia-common", allow = ["MPL-2.0"] },
+    { crate = "symphonia-core", allow = ["MPL-2.0"] },
+    { crate = "symphonia-format-mkv", allow = ["MPL-2.0"] },
+    { crate = "symphonia-metadata", allow = ["MPL-2.0"] },
+]
 
 [licenses.private]
 # utter's own crates are not published; their licence is set in the workspace.
