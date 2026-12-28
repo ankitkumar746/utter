@@ -536,8 +536,8 @@ impl Supervisor {
     }
 
     /// Transcribes one job if the slot is free and nobody waits; otherwise `Busy` at once.
-    /// Dropping the returned future (a client hanging up) ends the job and the worker,
-    /// unless the model is still loading, in which case the load is kept.
+    /// Dropping the returned future (a client hanging up) stops the job; the worker and its
+    /// model are kept, unless the worker does not stop in time.
     pub async fn transcribe(&self, job: Job) -> Result<JobResult, JobError> {
         check_job(&job)?;
         let permit = self.admit()?;
@@ -889,7 +889,10 @@ enum Outcome {
         transcript: Transcript,
         compute_ms: u64,
     },
+    /// The caller hung up and the worker is still at the job.
     Cancelled,
+    /// The caller hung up and the worker is done with the job.
+    Dropped,
     Failed(Failed),
 }
 
@@ -1147,6 +1150,10 @@ enum Waited<T> {
     TimedOut,
     Urgent(Urgent),
 }
+
+/// How long the worker may take to stop a job whose client hung up: it works through a
+/// piece of up to 30 seconds of audio first. Then it is ended.
+const HANG_UP_WAIT: Duration = Duration::from_secs(3);
 
 /// Waits for `fut`, the deadline, or an urgent message, in that order of priority. An
 /// urgent stop for a worker other than `pid` (a stale request) is ignored.
@@ -1456,6 +1463,7 @@ impl Owner {
                 self.kill_worker(ExitCause::Cancelled).await;
                 return None;
             }
+            Outcome::Dropped => return None,
             Outcome::Failed(failed) => Err(self.settle(failed, false).await),
         })
     }
@@ -1557,7 +1565,7 @@ impl Owner {
                 }))
             }
             // The worker said so itself: it and its model are kept.
-            Outcome::Cancelled => {
+            Outcome::Cancelled | Outcome::Dropped => {
                 self.live_strikes = 0;
                 Ok(None)
             }
@@ -1690,7 +1698,31 @@ impl Owner {
         };
         let frame = match wait_or_urgent(answer, deadline, &mut self.urgent, pid).await {
             Waited::Got(Some(f)) => f,
-            Waited::Got(None) => return Outcome::Cancelled,
+            Waited::Got(None) => {
+                // Asked to stop, the worker keeps its model for the next job.
+                let Ok(cancel) = encode_header(&ToWorker::Cancel {
+                    job_id: job.id.clone(),
+                }) else {
+                    return Outcome::Cancelled;
+                };
+                let stopping = async {
+                    w.stdin.write_all(&cancel).await.ok()?;
+                    w.stdin.flush().await.ok()?;
+                    w.frames.recv().await
+                };
+                let deadline = deadline.min(deadline_after(HANG_UP_WAIT));
+                return match wait_or_urgent(stopping, deadline, &mut self.urgent, pid).await {
+                    Waited::Got(Some(Ok(
+                        FromWorker::Done { job_id, .. }
+                        | FromWorker::Failed {
+                            job_id: Some(job_id),
+                            ..
+                        },
+                    ))) if job_id == job.id => Outcome::Dropped,
+                    Waited::Urgent(u) => Outcome::Failed(Failed::Urgent(u)),
+                    Waited::Got(_) | Waited::TimedOut => Outcome::Cancelled,
+                };
+            }
             Waited::TimedOut => return Outcome::Failed(Failed::Timeout),
             Waited::Urgent(u) => return Outcome::Failed(Failed::Urgent(u)),
         };

@@ -42,15 +42,23 @@ pub fn run_worker<E: Engine, R: Read, W: Write + Send>(
     input: R,
     output: W,
 ) -> Result<(), WorkerError> {
-    run_worker_as(engine, input, output, PROTO_VERSION, utter_core::BUILD_ID)
+    run_worker_as(
+        engine,
+        input,
+        &|| false,
+        output,
+        PROTO_VERSION,
+        utter_core::BUILD_ID,
+    )
 }
 
 /// [`run_worker`] announcing a chosen protocol version and build (for tests of version
-/// mismatch).
+/// mismatch). `more`: whether `input` has something to read now, or has ended.
 #[doc(hidden)]
 pub fn run_worker_as<E: Engine, R: Read, W: Write + Send>(
     mut engine: E,
     input: R,
+    more: &dyn Fn() -> bool,
     output: W,
     proto: u32,
     build: &str,
@@ -70,7 +78,7 @@ pub fn run_worker_as<E: Engine, R: Read, W: Write + Send>(
         };
         // Stops the reporter however `run` ends, a panic included, so the scope can end.
         let _stop = EndReporter(&ended, &wake);
-        worker.run(&mut engine, input, proto, build)
+        worker.run(&mut engine, input, more, proto, build)
     })
 }
 
@@ -149,6 +157,7 @@ impl<W: Write> Serve<'_, W> {
         &self,
         engine: &mut E,
         input: R,
+        more: &dyn Fn() -> bool,
         proto: u32,
         build: &str,
     ) -> Result<(), WorkerError> {
@@ -212,7 +221,10 @@ impl<W: Write> Serve<'_, W> {
                         (true, Some(samples)) => {
                             let start = Instant::now();
                             self.busy(true);
-                            let result = engine.transcribe(&samples, &opts);
+                            // While a job runs the daemon sends nothing but its `Cancel`
+                            // (read, and passed over, once this job is answered).
+                            let stopped = || !input.buffer().is_empty() || more();
+                            let result = engine.transcribe_until(&samples, &opts, &stopped);
                             self.busy(false);
                             match result {
                                 Ok(transcript) => FromWorker::Done {
@@ -263,8 +275,9 @@ impl<W: Write> Serve<'_, W> {
                         live_reply(job_id, outcome, finish_at)
                     }
                 }
-                // Leftovers of a live job that ended (or failed), or frames for another job.
-                ToWorker::LiveFeed { .. }
+                // Leftovers of a job that ended (or failed), or frames for another job.
+                ToWorker::Cancel { .. }
+                | ToWorker::LiveFeed { .. }
                 | ToWorker::LiveFinish { .. }
                 | ToWorker::LiveCancel { .. } => continue,
                 ToWorker::Shutdown => break,
@@ -332,7 +345,8 @@ impl<R: Read, W: Write> LiveIo for WorkerLiveIo<'_, R, W> {
                 ToWorker::LiveCancel { job_id } if job_id == self.job_id => {
                     return Ok(LiveInput::Cancel);
                 }
-                ToWorker::LiveFeed { .. }
+                ToWorker::Cancel { .. }
+                | ToWorker::LiveFeed { .. }
                 | ToWorker::LiveFinish { .. }
                 | ToWorker::LiveCancel { .. } => {}
                 other @ (ToWorker::Load(_)
@@ -410,10 +424,28 @@ pub fn worker_main_as<E: Engine>(
     start_parent_watchdog();
     let output = BufWriter::new(std::fs::File::from(frames));
     let engine = make_engine();
-    match run_worker_as(engine, io::stdin().lock(), output, proto, build) {
+    match run_worker_as(
+        engine,
+        io::stdin().lock(),
+        &stdin_has_more,
+        output,
+        proto,
+        build,
+    ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::from(1),
     }
+}
+
+/// Whether the daemon sent something not read yet, or closed the pipe.
+fn stdin_has_more() -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let stdin = io::stdin();
+    let at_once = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    poll(&mut [PollFd::new(&stdin, PollFlags::IN)], Some(&at_once)).is_ok_and(|ready| ready > 0)
 }
 
 /// Ends the process once its parent changes (the daemon died and the worker was handed
@@ -479,10 +511,11 @@ mod tests {
                 backend: None,
             })
         }
-        fn transcribe(
+        fn transcribe_until(
             &mut self,
             samples: &[i16],
             _: &JobOptions,
+            _: &dyn Fn() -> bool,
         ) -> Result<Transcript, EngineError> {
             if samples.first() == Some(&-1) {
                 return Err(EngineError::BadAudio(WorkerText::new("nope")));
@@ -574,7 +607,12 @@ mod tests {
         fn load(&mut self, spec: &LoadSpec) -> Result<EngineInfo, EngineError> {
             self.0.load(spec)
         }
-        fn transcribe(&mut self, s: &[i16], o: &JobOptions) -> Result<Transcript, EngineError> {
+        fn transcribe_until(
+            &mut self,
+            s: &[i16],
+            o: &JobOptions,
+            _: &dyn Fn() -> bool,
+        ) -> Result<Transcript, EngineError> {
             if s.first() == Some(&-2) {
                 std::thread::sleep(Duration::from_millis(700));
             }
@@ -632,7 +670,12 @@ mod tests {
             fn load(&mut self, spec: &LoadSpec) -> Result<EngineInfo, EngineError> {
                 self.0.load(spec)
             }
-            fn transcribe(&mut self, _: &[i16], _: &JobOptions) -> Result<Transcript, EngineError> {
+            fn transcribe_until(
+                &mut self,
+                _: &[i16],
+                _: &JobOptions,
+                _: &dyn Fn() -> bool,
+            ) -> Result<Transcript, EngineError> {
                 panic!("engine bug");
             }
             fn live(
@@ -686,6 +729,29 @@ mod tests {
                 build: utter_core::BUILD_ID.into()
             }]
         );
+    }
+
+    /// The job may be over by the time its `Cancel` is read.
+    #[test]
+    fn a_cancel_for_a_job_that_is_over_changes_nothing() {
+        let cancel = (
+            ToWorker::Cancel {
+                job_id: id_from_parts(1, [0; 10]),
+            },
+            vec![],
+        );
+        let load = (ToWorker::Load(spec()), vec![]);
+        let (result, replies) = run(&[load, job(&[1]), cancel, job(&[1, 2])]);
+        assert!(result.is_ok());
+        let texts: Vec<_> = replies
+            .iter()
+            .filter_map(|r| match r {
+                FromWorker::Done { transcript, .. } => Some(transcript.raw.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["1 samples", "2 samples"]);
+        assert_eq!(replies.len(), 4, "no reply of its own");
     }
 
     #[test]

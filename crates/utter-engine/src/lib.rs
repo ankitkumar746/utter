@@ -17,6 +17,9 @@ pub enum EngineError {
     /// Any other engine failure.
     #[error("engine failure")]
     Internal(WorkerText),
+    /// The job was stopped because nobody waits for it any more.
+    #[error("stopped")]
+    Stopped(WorkerText),
 }
 
 impl EngineError {
@@ -26,13 +29,17 @@ impl EngineError {
         match self {
             EngineError::BadAudio(_) => ErrorCode::BadAudio,
             EngineError::Load(_) | EngineError::Internal(_) => ErrorCode::Internal,
+            EngineError::Stopped(_) => ErrorCode::Cancelled,
         }
     }
 
     /// The engine's own description.
     pub fn text(&self) -> &WorkerText {
         match self {
-            EngineError::Load(t) | EngineError::BadAudio(t) | EngineError::Internal(t) => t,
+            EngineError::Load(t)
+            | EngineError::BadAudio(t)
+            | EngineError::Internal(t)
+            | EngineError::Stopped(t) => t,
         }
     }
 }
@@ -41,9 +48,22 @@ impl EngineError {
 pub trait Engine: Send {
     /// Loads a model, replacing any loaded one.
     fn load(&mut self, spec: &LoadSpec) -> Result<EngineInfo, EngineError>;
-    /// Transcribes 16 kHz mono samples.
-    fn transcribe(&mut self, samples: &[i16], opts: &JobOptions)
-    -> Result<Transcript, EngineError>;
+    /// Transcribes 16 kHz mono samples. A long job looks at `stopped` now and then, and
+    /// once it says true ends soon with [`EngineError::Stopped`].
+    fn transcribe_until(
+        &mut self,
+        samples: &[i16],
+        opts: &JobOptions,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Transcript, EngineError>;
+    /// Transcribes 16 kHz mono samples, to the end.
+    fn transcribe(
+        &mut self,
+        samples: &[i16],
+        opts: &JobOptions,
+    ) -> Result<Transcript, EngineError> {
+        self.transcribe_until(samples, opts, &|| false)
+    }
     /// Runs one live (streaming) job: takes audio from `io` as it arrives and reports the
     /// text so far through `io.text`, until `io` yields `Finish` (returns the final
     /// transcript) or `Cancel` (returns [`LiveEnd::Cancelled`]).
