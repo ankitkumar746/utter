@@ -151,7 +151,8 @@ While utter runs, its icon sits in the menu bar. Click it for:
 - **About utter**: opens the window on its About page: the version, updates and problems;
 - **Quit utter**: stops utter, the same as `utter stop`, and closes its window. It starts
   again at your next login (if login start is on), with `utter start`, or by opening
-  utter.app.
+  utter.app. **Quit** in the menu of utter's Dock icon does the same; closing the window (the
+  red button) leaves utter running.
 
 There is only ever one utter. Opening utter.app (from Finder, Launchpad or Spotlight) opens
 utter's window, and starts utter if it is set up but not running. At login, and with `utter start`,

@@ -23,7 +23,8 @@ use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{
-    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+    AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    sel,
 };
 use objc2_app_kit::{
     NSAccessibility, NSAlert, NSAlertFirstButtonReturn, NSAppearance, NSApplication,
@@ -35,16 +36,17 @@ use objc2_app_kit::{
     NSDraggingInfo, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage,
     NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSModalResponseOK,
     NSOpenPanel, NSPopUpButton, NSProgressIndicator, NSProgressIndicatorStyle, NSResponder,
-    NSScrollElasticity, NSScrollView, NSSplitViewController, NSSplitViewItem, NSStepper, NSSwitch,
-    NSTableCellView, NSTableColumn, NSTableView, NSTableViewDataSource, NSTableViewDelegate,
-    NSTableViewRowSizeStyle, NSTableViewStyle, NSTextAlignment, NSTextField, NSTextFieldDelegate,
-    NSToolbar, NSView, NSViewController, NSWindow, NSWindowDelegate, NSWindowOrderingMode,
-    NSWindowStyleMask, NSWindowTitleVisibility,
+    NSRunningApplication, NSScrollElasticity, NSScrollView, NSSplitViewController, NSSplitViewItem,
+    NSStepper, NSSwitch, NSTableCellView, NSTableColumn, NSTableView, NSTableViewDataSource,
+    NSTableViewDelegate, NSTableViewRowSizeStyle, NSTableViewStyle, NSTextAlignment, NSTextField,
+    NSTextFieldDelegate, NSToolbar, NSView, NSViewController, NSWindow, NSWindowDelegate,
+    NSWindowOrderingMode, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
-    NSArray, NSAttributedString, NSData, NSDictionary, NSDistributedNotificationCenter, NSIndexSet,
-    NSMutableAttributedString, NSNotification, NSNotificationSuspensionBehavior, NSObject,
-    NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL,
+    NSAppleEventDescriptor, NSAppleEventManager, NSArray, NSAttributedString, NSData, NSDictionary,
+    NSDistributedNotificationCenter, NSIndexSet, NSMutableAttributedString, NSNotification,
+    NSNotificationSuspensionBehavior, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
+    NSString, NSURL,
 };
 use tray_icon::menu::{Menu, PredefinedMenuItem, Submenu};
 use utter_core::paths::UtterHome;
@@ -512,6 +514,8 @@ struct Ui {
     asking: Cell<bool>,
     /// The window may close: there is nothing to lose, or the user said so.
     may_close: Cell<bool>,
+    /// utter stops when the window is gone: Quit in the Dock.
+    stops: Cell<bool>,
 }
 
 impl Ui {
@@ -586,6 +590,7 @@ impl Ui {
             open: Cell::new(false),
             asking: Cell::new(false),
             may_close: Cell::new(false),
+            stops: Cell::new(false),
         }
     }
 
@@ -974,7 +979,12 @@ impl Ui {
             self.window.deminiaturize(None);
         }
         self.ask(&new_alert(self.kit.mtm, &question), |answer| {
-            with_ui(|ui| ui.asking.set(false));
+            with_ui(|ui| {
+                ui.asking.set(false);
+                if answer != NSAlertFirstButtonReturn {
+                    ui.stops.set(false);
+                }
+            });
             if answer == NSAlertFirstButtonReturn {
                 DispatchQueue::main().exec_async(|| {
                     with_ui(|ui| {
@@ -1125,6 +1135,9 @@ impl Ui {
         // Closed for the user: no Dock icon, and not the window that "Open utter…" looks for.
         NSApplication::sharedApplication(self.kit.mtm)
             .setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        if self.stops.get() {
+            self.send(Job::StopAtTheEnd);
+        }
         if self.jobs.take().is_some() && self.saved.recv_timeout(LAST_CHANGE).is_err() {
             eprintln!("utter window: the last change may not be finished");
         }
@@ -1976,6 +1989,9 @@ define_class!(
         // SAFETY: takes the application and returns an NSApplicationTerminateReply, as declared.
         #[unsafe(method(applicationShouldTerminate:))]
         fn may_end(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
+            if means_everything() {
+                with_ui(|ui| ui.stops.set(true));
+            }
             if with_ui(Ui::closes).unwrap_or(true) {
                 NSApplicationTerminateReply::TerminateNow
             } else {
@@ -2130,6 +2146,38 @@ impl Target {
         // SAFETY: NSObject's plain initialiser, on an object just allocated.
         unsafe { msg_send![super(this), init] }
     }
+}
+
+/// `keySenderPIDAttr`: the process that sent the event; macOS fills it in.
+const SENDER: u32 = u32::from_be_bytes(*b"spid");
+/// `kAEQuitReason`: there when the user logs out, restarts or shuts down.
+const REASON: u32 = u32::from_be_bytes(*b"why?");
+
+/// Whether the request being answered now is one to end all of utter
+/// ([`crate::window::quits_everything`]). Closing the window is no such request, nor is ⌘Q.
+fn means_everything() -> bool {
+    let Some(event) = NSAppleEventManager::sharedAppleEventManager().currentAppleEvent() else {
+        return false;
+    };
+    let sender = attribute(&event, SENDER)
+        .and_then(|pid| -> Option<Retained<NSRunningApplication>> {
+            let (class, pid) = (NSRunningApplication::class(), pid.int32Value());
+            // SAFETY: the method takes a pid_t, which is a 32-bit number, and returns an app
+            // or nil, as declared.
+            unsafe { msg_send![class, runningApplicationWithProcessIdentifier: pid] }
+        })
+        .and_then(|app| app.bundleIdentifier())
+        .map(|id| id.to_string());
+    crate::window::quits_everything(sender.as_deref(), attribute(&event, REASON).is_some())
+}
+
+fn attribute(
+    event: &NSAppleEventDescriptor,
+    keyword: u32,
+) -> Option<Retained<NSAppleEventDescriptor>> {
+    // SAFETY: the method takes an AEKeyword, which is a 32-bit number, and returns a
+    // descriptor or nil, as declared.
+    unsafe { msg_send![event, attributeDescriptorForKeyword: keyword] }
 }
 
 /// What a second `utter window --page` tells the window that is open, with the page's word.

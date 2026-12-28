@@ -396,6 +396,8 @@ pub trait Daemon: Send {
         let _ = file;
         Err("utter cannot open recordings here.".into())
     }
+    /// Stops utter once the window is gone and its last change is finished.
+    fn stop_at_the_end(&mut self) {}
     /// Why something that [`Daemon::act`] started did not work, told once.
     fn failure(&mut self) -> Option<String> {
         None
@@ -740,6 +742,15 @@ pub enum Job {
     Watch(bool),
     /// utter.app was opened while the window is open: utter runs from then on.
     Opened,
+    /// The window ends, and utter with it.
+    StopAtTheEnd,
+}
+
+/// Whether a request to quit means all of utter, not only its window: Quit in the Dock, where
+/// the user sees one app. `asker` is the app that sent it, `leaving` whether the user logs out
+/// or shuts down.
+pub fn quits_everything(asker: Option<&str>, leaving: bool) -> bool {
+    asker == Some("com.apple.dock") && !leaving
 }
 
 /// A value without the quotes TOML puts around words.
@@ -1052,6 +1063,10 @@ pub fn serve(
                     daemon.act(Action::Start).map_err(|text| (None, text))
                 }
                 Job::Opened => Ok(()),
+                Job::StopAtTheEnd => {
+                    daemon.stop_at_the_end();
+                    Ok(())
+                }
             };
             if let Err((key, text)) = done {
                 // The first one: a later change that worked must not hide it.
