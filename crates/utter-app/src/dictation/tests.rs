@@ -832,6 +832,62 @@ fn the_start_sound_waits_for_the_microphone() {
 }
 
 #[test]
+fn a_password_field_taking_focus_ends_a_held_recording() {
+    let mut t = T::new(true);
+    t.key(Input::TriggerDown);
+    t.wait(TAP);
+    t.env.secure = true;
+    t.wait(Duration::from_millis(50));
+    assert!(
+        t.env.has(&Call::Send(1, 44 + 32_000)),
+        "what came before is kept"
+    );
+    assert_eq!(t.env.sounds(), vec![Sound::Start, Sound::Stop]);
+    // The key is still down: nothing more is recorded or sent until it is pressed again.
+    t.wait(Duration::from_secs(2));
+    t.key(Input::TriggerUp);
+    assert!(!t.flow.key_active());
+    assert!(!t.env.calls.iter().any(|c| matches!(c, Call::Send(2, _))));
+    t.answer(1, "before the password");
+    assert!(t.env.pasted().is_empty());
+    assert_eq!(t.flow.unsent(), Some("before the password"));
+    t.env.secure = false;
+    t.dictate();
+    assert!(t.env.has(&Call::Send(2, 44 + 32_000)), "the next one works");
+}
+
+#[test]
+fn a_password_field_right_after_the_press_drops_what_was_recorded() {
+    let mut t = T::new(true);
+    t.key(Input::TriggerDown);
+    t.env.secure = true;
+    t.wait(Duration::from_millis(50));
+    assert!(t.env.has(&Call::MicDiscard));
+    assert!(t.env.sounds().is_empty(), "it may still be a tap");
+    t.wait(TAP);
+    assert_eq!(t.env.sounds(), vec![Sound::Fail]);
+    t.key(Input::TriggerUp);
+    assert_eq!(t.flow.phase(), Phase::Failed(Failure::SecureInput));
+    assert!(!t.env.calls.iter().any(|c| matches!(c, Call::Send(..))));
+}
+
+/// The lock screen has a password field of its own.
+#[test]
+fn locking_drops_the_recording_also_with_the_lock_screens_password_field() {
+    for mut t in [T::new(true), tapping()] {
+        tap(&mut t);
+        if !t.flow.latched() {
+            t.key(Input::TriggerDown);
+            t.wait(TAP);
+        }
+        t.env.secure = true;
+        t.key(Input::SessionLost);
+        assert_eq!(t.flow.phase(), Phase::Failed(Failure::Interrupted));
+        assert!(!t.env.calls.iter().any(|c| matches!(c, Call::Send(..))));
+    }
+}
+
+#[test]
 fn a_password_field_taking_focus_ends_a_tap_recording() {
     let mut t = tapping();
     tap(&mut t);

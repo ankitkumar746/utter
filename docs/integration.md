@@ -360,8 +360,8 @@ served; one sent with `wait_ms: 0` gets 429, so don't combine the two. A warm-up
 Needs a token. Gives what `utter status` shows: state, model, memory (utter's and the
 speech worker's, now and peak, the worker's graphics memory `graphics_mb`, the target and
 limit in force (the user's settings plus the model's size), macOS's memory pressure),
-the speed utter has learned on this Mac, the time limit for a 1-minute clip, the last
-job, the seconds until an idle unload, how many requests are waiting (`queued`), and
+the speed utter has learned on this Mac, the time limit for a 1-minute clip, your app's
+own last job (`last_job`, null before the first), the seconds until an idle unload, how many requests are waiting (`queued`), and
 your own app's wait limit (`wait_ms`). It is for people and tools; its fields may grow,
 so read only what you need.
 
@@ -419,3 +419,4 @@ waiting in line get 503 at once, and a running job has about 15 seconds to finis
   429"); status gains your `wait_ms`. `utter cancel` and utter stopping answer waiting
   requests 503. New: the client checklist, "When utter is stopped", and `openapi.json`.
 - 2026-12-27: `gaps` in replies: where text may be missing.
+- 2026-12-28: status's `last_job` is your app's own last job, no longer anyone's.

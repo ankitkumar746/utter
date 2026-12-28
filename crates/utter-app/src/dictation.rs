@@ -363,14 +363,18 @@ impl Flow {
                 if (!self.on() || self.stopping()) && self.hold == Hold::None {
                     return;
                 }
-                // A password field took focus during a tap's recording: end it here, so
-                // what is said into that field is not recorded.
-                if self.ptt.latched()
+                // A password field took focus during a recording: end it here, so what is
+                // said into that field is not recorded. (The lock screen has one too, but
+                // locking drops the recording.)
+                if input != Input::SessionLost
                     && matches!(self.hold, Hold::Recording { .. })
                     && env.secure_input()
                 {
-                    self.ptt.reset();
-                    return self.act(env, Action::Stop);
+                    if self.ptt.cut() {
+                        return self.act(env, Action::Stop);
+                    }
+                    env.mic_discard();
+                    self.hold = Hold::Refused(Failure::SecureInput);
                 }
                 for action in self.ptt.on(input, counts, now) {
                     self.act(env, action);

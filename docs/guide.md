@@ -198,6 +198,8 @@ Hold **Right Option** and speak; let go and utter types the text where your curs
   says it is listening; if the model is not loaded yet the sound waits for it, but nothing
   you say is lost. Pop when the recording ends; Basso when something went wrong, and the menu says what.
 - A dictation can be up to 5 minutes long. New lines become spaces.
+- If a password field takes focus while you hold the key, the recording ends there. Use Copy
+  last transcript for the text.
 
 **Tap instead of hold.** For long dictations choose **Hold or tap** > **Tap to start, tap
 to stop** in the menu (`utter config set dictation_mode tap`). Tap the key, wait for the
