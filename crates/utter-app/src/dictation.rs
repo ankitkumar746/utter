@@ -364,17 +364,25 @@ impl Flow {
                     return;
                 }
                 // A password field took focus during a recording: end it here, so what is
-                // said into that field is not recorded. (The lock screen has one too, but
-                // locking drops the recording.)
+                // said into that field is not recorded. The lock screen has one too, perhaps
+                // seen before the lock itself; locking drops the recording.
+                let mut input = input;
                 if input != Input::SessionLost
                     && matches!(self.hold, Hold::Recording { .. })
                     && env.secure_input()
                 {
-                    if self.ptt.cut() {
-                        return self.act(env, Action::Stop);
+                    if !env.session_ok() {
+                        input = Input::SessionLost;
+                    } else if self.ptt.cut() {
+                        self.act(env, Action::Stop);
+                        if matches!(input, Input::TriggerUp | Input::KeyNotHeld) {
+                            self.ptt.on(input, counts, now);
+                        }
+                        return;
+                    } else {
+                        env.mic_discard();
+                        self.hold = Hold::Refused(Failure::SecureInput);
                     }
-                    env.mic_discard();
-                    self.hold = Hold::Refused(Failure::SecureInput);
                 }
                 for action in self.ptt.on(input, counts, now) {
                     self.act(env, action);

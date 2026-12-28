@@ -887,6 +887,35 @@ fn locking_drops_the_recording_also_with_the_lock_screens_password_field() {
     }
 }
 
+/// The lock screen's password field may be seen before the lock itself.
+#[test]
+fn a_lock_seen_first_by_its_password_field_drops_the_recording() {
+    for mut t in [T::new(true), tapping()] {
+        tap(&mut t);
+        if !t.flow.latched() {
+            t.key(Input::TriggerDown);
+            t.wait(TAP);
+        }
+        t.env.secure = true;
+        t.env.session = false;
+        t.wait(Duration::from_millis(50));
+        t.key(Input::SessionLost);
+        assert_eq!(t.flow.phase(), Phase::Failed(Failure::Interrupted));
+        assert!(!t.env.calls.iter().any(|c| matches!(c, Call::Send(..))));
+    }
+}
+
+#[test]
+fn a_release_that_meets_a_password_field_leaves_the_key_ready() {
+    let mut t = T::new(true);
+    t.key(Input::TriggerDown);
+    t.wait(TAP);
+    t.env.secure = true;
+    t.key(Input::TriggerUp);
+    assert!(t.env.calls.iter().any(|c| matches!(c, Call::Send(1, _))));
+    assert!(!t.flow.key_active(), "the key is up");
+}
+
 #[test]
 fn a_password_field_taking_focus_ends_a_tap_recording() {
     let mut t = tapping();

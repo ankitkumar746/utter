@@ -557,8 +557,6 @@ fn write_line<W: Write>(w: &mut W, line: &str, broken: &mut bool) -> io::Result<
     w.write_all(line.as_bytes()).inspect_err(|_| *broken = true)
 }
 
-/// Opens the log for appending, never through a link (which could send log lines into
-/// some other file).
 /// Shortens a file that others append to (launchd's `stderr.log`) to about its last `keep`
 /// bytes, from the start of a line, once it is over `max`. Whether it did. Programs that
 /// have it open must append (`O_APPEND`), or their next write leaves a hole.
@@ -583,6 +581,8 @@ pub fn shorten(path: &Path, max: u64, keep: u64) -> io::Result<bool> {
     Ok(true)
 }
 
+/// Opens the log for appending, never through a link (which could send log lines into
+/// some other file).
 fn open_log(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .create(true)
