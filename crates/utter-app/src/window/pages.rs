@@ -195,7 +195,10 @@ pub fn view(facts: &Facts, section: Section) -> View {
     }
     View {
         page: Page {
-            title: section.title(),
+            title: match section {
+                Section::Words => "Words (Beta)",
+                _ => section.title(),
+            },
             items,
         },
         status,
@@ -262,6 +265,14 @@ pub(super) fn speech_models() -> impl Iterator<Item = &'static Entry> {
         .filter(|e| e.kind == models::Kind::Speech)
 }
 
+/// The pairs with the same right word one below the other, else in the file's order.
+fn by_word(pairs: &[words::Entry]) -> Vec<words::Entry> {
+    let first = |pair: &words::Entry| pairs.iter().position(|p| p.typed == pair.typed);
+    let mut sorted = pairs.to_vec();
+    sorted.sort_by_cached_key(first);
+    sorted
+}
+
 /// The part where a pair is entered, with `pair` in it.
 fn new_word(words: &Words, pair: &words::Entry) -> NewWord {
     let new = |label, enabled, problem, hint: String| NewWord {
@@ -283,7 +294,7 @@ fn new_word(words: &Words, pair: &words::Entry) -> NewWord {
         new("Add", false, true, hint)
     };
     // As it would be on the list. Only this is shown: it has nothing that cannot be seen.
-    let checked = Words::new([(pair.heard.clone(), pair.typed.clone())]);
+    let checked = Words::new([(as_said(&pair.heard).to_owned(), pair.typed.clone())]);
     let entry = match checked.as_ref().map(|w| w.entries().first()) {
         Ok(Some(entry)) => entry,
         Ok(None) => return refused(words::Problem::NothingHeard),
@@ -291,6 +302,13 @@ fn new_word(words: &Words, pair: &words::Entry) -> NewWord {
     };
     let words::Entry { heard, typed } = entry;
     match words.find(heard) {
+        // Said into the field, a word that is on the list comes out right.
+        _ if heard == typed => new(
+            "Add",
+            false,
+            false,
+            "utter gets this right already. There is nothing to add.".into(),
+        ),
         Some(old) if old == entry => {
             new("Add", false, false, "This is already on your list.".into())
         }
@@ -559,17 +577,22 @@ impl Pages<'_> {
         };
         let list = if words.entries().is_empty() {
             let row = Row::new("Nothing is on the list yet.", Control::Nothing)
-                .sub("An example: utter hears “cube control”, and should type “kubectl”.");
+                .sub("An example: you say “kubectl”, and utter hears “cube control”.");
             group(None, vec![row])
         } else {
-            Item::Words(words.entries().to_vec())
+            Item::Words(by_word(words.entries()))
+        };
+        let press = match self.config.dictation_mode {
+            DictationMode::Hold => "hold your dictation key and say the word",
+            DictationMode::Tap => "tap your dictation key, say the word and tap again",
         };
         vec![
-            note(
-                "For names utter keeps getting wrong. Whenever utter hears the left side, it \
-                 types the right side. Only whole words count, and capitals on the left do not \
-                 matter.",
-            ),
+            note(format!(
+                "For names utter keeps getting wrong. Type the right word. Then click the \
+                 second field, {press}: utter writes there what it hears. If that is not what \
+                 you see in your dictations, change it by hand.\nThis page is new and may still \
+                 change."
+            )),
             list,
             Item::NewWord(new_word(words, &self.facts.draft)),
             note(format!(

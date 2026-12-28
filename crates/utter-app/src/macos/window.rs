@@ -646,7 +646,7 @@ impl Ui {
         self.draw();
         if added && self.page().pair().is_some_and(|p| p == Entry::default()) {
             // Ready for the next pair, unless that one was begun already.
-            self.type_in(Side::Heard);
+            self.type_in(Side::Typed);
         }
         if self.open.replace(true) {
             return;

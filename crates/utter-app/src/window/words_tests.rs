@@ -59,7 +59,7 @@ fn note(page: &Page) -> Option<(&str, Option<Press>)> {
 fn the_list_is_shown_in_the_files_order() {
     let pairs = [("cube control", "kubectl"), ("engine x", "nginx")];
     let page = page(&with(&pairs, Entry::default()));
-    assert_eq!(page.title, "Words");
+    assert_eq!(page.title, "Words (Beta)");
     let shown = page.items.iter().find_map(|item| match item {
         Item::Words(pairs) => Some(pairs.clone()),
         _ => None,
@@ -251,10 +251,73 @@ fn a_problem_is_over_when_the_user_types_on() {
 
 #[test]
 fn return_goes_to_the_side_that_is_empty() {
-    assert_eq!(missing(&pair(" ", "")), Some(Side::Heard));
+    assert_eq!(missing(&pair(" ", "")), Some(Side::Typed));
     assert_eq!(missing(&pair("", "x")), Some(Side::Heard));
+    assert_eq!(missing(&pair("", "")), Some(Side::Typed));
     assert_eq!(missing(&pair("x", " ")), Some(Side::Typed));
     assert_eq!(missing(&pair("x", "y")), None);
+}
+
+/// utter ends what it types with a full stop, also a single word.
+#[test]
+fn a_word_said_into_the_field_counts_anywhere_in_a_sentence() {
+    let said = pair("Cube control. ", "kubectl");
+    let new = form(&with(&[], said.clone()));
+    assert!(new.button.enabled && new.hint.contains("“Cube control” becomes"));
+    let added = job(Click::AddWord(said.clone()));
+    assert_eq!(added, Job::AddWord(pair("Cube control", "kubectl")));
+    let on_it = list(&[("Cube control", "kubectl")]);
+    assert_eq!(on_it.apply("Run cube control now."), "Run kubectl now.");
+    // The fields are empty again once it is on the list.
+    let mut now = with(&[("Cube control", "kubectl")], Entry::default());
+    now.added += 1;
+    now.keep_draft(&with(&[], said));
+    assert!(now.draft == Entry::default());
+    // Points that belong to the word, and nothing but points.
+    for (heard, kept) in [("Node.js", "Node.js"), (".NET", ".NET"), ("...", "...")] {
+        assert_eq!(as_said(heard), kept);
+    }
+}
+
+/// The list is used in the field too, so a word that is on it comes out right there.
+#[test]
+fn a_word_utter_gets_right_need_not_be_added() {
+    let new = form(&with(
+        &[("cube control", "kubectl")],
+        pair("kubectl.", "kubectl"),
+    ));
+    assert!(!new.button.enabled && !new.problem);
+    assert!(new.hint.contains("right already"), "{}", new.hint);
+    // Only capitals differ: that is something to correct.
+    assert!(form(&with(&[], pair("Github.", "GitHub"))).button.enabled);
+}
+
+#[test]
+fn several_ways_to_hear_a_word_are_shown_under_it_once() {
+    let pairs = [
+        ("cube control", "kubectl"),
+        ("engine x", "nginx"),
+        ("cube cuttle", "kubectl"),
+    ];
+    let page = page(&with(&pairs, Entry::default()));
+    let placed = place(&page, 620.0, &FakeRuler).pieces;
+    let shown: Vec<&str> = placed
+        .iter()
+        .filter_map(|(_, p)| match p {
+            Piece::Text(super::layout::Style::Body, text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            "kubectl",
+            "cube control",
+            "cube cuttle",
+            "nginx",
+            "engine x"
+        ]
+    );
 }
 
 /// Runs `jobs` beside a word list holding `text`; what was shown, and the list afterwards.

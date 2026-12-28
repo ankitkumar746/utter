@@ -195,10 +195,11 @@ impl Engine for TranscribeCpp {
         Ok(info)
     }
 
-    fn transcribe(
+    fn transcribe_until(
         &mut self,
         samples: &[i16],
         opts: &JobOptions,
+        stopped: &dyn Fn() -> bool,
     ) -> Result<Transcript, EngineError> {
         let Some(loaded) = self.loaded.as_mut() else {
             return Err(EngineError::Internal(WorkerText::new("no model loaded")));
@@ -244,7 +245,11 @@ impl Engine for TranscribeCpp {
         let vad = &mut loaded.vad;
         let (heard, missing) = hear_all(
             &audio,
-            |piece| hear(session, piece, &run),
+            // A piece is at most 30 seconds of audio: a second or two of work.
+            |piece| match stopped() {
+                true => Err(EngineError::Stopped(WorkerText::new("stopped"))),
+                false => hear(session, piece, &run),
+            },
             |piece| speech_in(vad.as_mut(), piece),
         )?;
         Ok(Transcript {
