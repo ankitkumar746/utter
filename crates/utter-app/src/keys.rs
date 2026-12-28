@@ -4,21 +4,24 @@
 
 use utter_core::config::DictationKey;
 
-use crate::ptt::Input;
+use crate::ptt::{Input, Quick};
 
-/// Every modifier key: its code and the flags bit macOS sets while it is down (the
-/// left/right bits are IOKit's NX_DEVICE masks; Fn has one bit). Caps Lock is left out.
-const MODIFIERS: [(i64, u64); 9] = [
+/// The modifier keys that can be the trigger, or another key: the code and the flags bit
+/// macOS sets while it is down (the left/right bits are IOKit's NX_DEVICE masks; Fn has one
+/// bit). Caps Lock is left out.
+const MODIFIERS: [(i64, u64); 5] = [
     (54, 0x10),   // Right Command
     (55, 0x08),   // Left Command
-    (56, 0x02),   // Left Shift
     (58, 0x20),   // Left Option
-    (59, 0x01),   // Left Control
-    (60, 0x04),   // Right Shift
     (61, 0x40),   // Right Option
-    (62, 0x2000), // Right Control
     (63, FN_BIT), // Fn
 ];
+/// Left and right Shift, and left and right Control.
+const SHIFT_KEYS: [i64; 2] = [56, 60];
+const CONTROL_KEYS: [i64; 2] = [59, 62];
+/// The bits of either Shift, and of either Control: macOS's own, and one for each side.
+const SHIFT_BITS: u64 = 0x2_0000 | 0x02 | 0x04;
+const CONTROL_BITS: u64 = 0x4_0000 | 0x01 | 0x2000;
 /// Fn's bit. macOS also sets it while an arrow key is down.
 const FN_BIT: u64 = 0x80_0000;
 
@@ -48,27 +51,39 @@ pub enum TapEvent {
     Disabled,
 }
 
-/// The input for `event` with trigger `key`, or `None` to ignore it. Events posted by
+/// The inputs for `event` with trigger `key`, in order; none to ignore it. Events posted by
 /// programs are ignored (utter's own ⌘V included): a filter for well-behaved tools, not
 /// a security boundary.
-pub fn classify(event: TapEvent, key: DictationKey) -> Option<Input> {
+pub fn classify(event: TapEvent, key: DictationKey) -> Vec<Input> {
     let (keycode, flags) = match event {
-        TapEvent::Disabled => return Some(Input::TapDisabled),
-        TapEvent::FlagsChanged { source_pid, .. } if source_pid != 0 => return None,
+        TapEvent::Disabled => return vec![Input::TapDisabled],
+        TapEvent::FlagsChanged { source_pid, .. } if source_pid != 0 => return vec![],
         TapEvent::FlagsChanged { keycode, flags, .. } => (keycode, flags),
     };
     let (trigger, bit) = code_and_bit(key);
     if keycode == trigger {
-        return Some(if flags & bit != 0 {
+        let input = if flags & bit != 0 {
             Input::TriggerDown
         } else {
             Input::TriggerUp
-        });
+        };
+        return vec![Input::Quick(quick(flags)), input];
     }
-    MODIFIERS
+    if SHIFT_KEYS.contains(&keycode) || CONTROL_KEYS.contains(&keycode) {
+        return vec![Input::Quick(quick(flags))];
+    }
+    let other = MODIFIERS
         .iter()
-        .any(|&(code, bit)| code == keycode && flags & bit != 0)
-        .then_some(Input::OtherKey)
+        .any(|&(code, bit)| code == keycode && flags & bit != 0);
+    if other { vec![Input::OtherKey] } else { vec![] }
+}
+
+/// Which of Shift and Control `flags` say are down.
+pub fn quick(flags: u64) -> Quick {
+    Quick {
+        shift: flags & SHIFT_BITS != 0,
+        control: flags & CONTROL_BITS != 0,
+    }
 }
 
 /// Whether the session's flags say the trigger `key` is held (the watchdog's check). An
@@ -85,8 +100,13 @@ mod tests {
 
     const OPTION: u64 = 0x0008_0000;
     const COMMAND: u64 = 0x0010_0000;
+    /// Neither Shift nor Control.
+    const UP: Input = Input::Quick(Quick {
+        shift: false,
+        control: false,
+    });
 
-    fn flags(key: DictationKey, keycode: i64, flags: u64, source_pid: i64) -> Option<Input> {
+    fn flags(key: DictationKey, keycode: i64, flags: u64, source_pid: i64) -> Vec<Input> {
         classify(
             TapEvent::FlagsChanged {
                 keycode,
@@ -111,12 +131,12 @@ mod tests {
         for (key, code, down) in ROWS {
             assert_eq!(
                 flags(key, code, down, 0),
-                Some(Input::TriggerDown),
+                [UP, Input::TriggerDown],
                 "{key:?}"
             );
             assert_eq!(
                 flags(key, code, 0x100, 0),
-                Some(Input::TriggerUp),
+                [UP, Input::TriggerUp],
                 "{key:?}"
             );
             assert!(held(down, key), "{key:?}");
@@ -129,8 +149,8 @@ mod tests {
         for (key, ..) in ROWS {
             for (other, code, down) in ROWS {
                 if other != key {
-                    assert_eq!(flags(key, code, down, 0), Some(Input::OtherKey));
-                    assert_eq!(flags(key, code, 0x100, 0), None, "its release is nothing");
+                    assert_eq!(flags(key, code, down, 0), [Input::OtherKey]);
+                    assert_eq!(flags(key, code, 0x100, 0), [], "its release is nothing");
                     assert!(!held(down, key), "{key:?} is not {other:?}");
                 }
             }
@@ -141,34 +161,49 @@ mod tests {
     fn the_same_key_on_the_other_side_still_held_does_not_hide_the_release() {
         assert_eq!(
             flags(DictationKey::RightOption, 61, OPTION | 0x20, 0),
-            Some(Input::TriggerUp)
+            [UP, Input::TriggerUp]
         );
         assert_eq!(
             flags(DictationKey::RightCommand, 54, COMMAND | 0x08, 0),
-            Some(Input::TriggerUp)
+            [UP, Input::TriggerUp]
         );
     }
 
     #[test]
-    fn another_modifier_joining_is_another_key_and_caps_lock_is_not() {
+    fn shift_and_control_are_told_whenever_one_changes_and_with_the_trigger() {
         let right = DictationKey::RightOption;
-        assert_eq!(flags(right, 56, 0x40 | 0x02, 0), Some(Input::OtherKey));
-        assert_eq!(flags(right, 56, 0x40, 0), None, "shift let go");
-        assert_eq!(flags(right, 57, 0x1_0000, 0), None, "caps lock");
+        let told = |shift, control| Input::Quick(Quick { shift, control });
+        for code in [56, 60] {
+            assert_eq!(flags(right, code, 0x2_0142, 0), [told(true, false)]);
+        }
+        for code in [59, 62] {
+            assert_eq!(flags(right, code, 0x4_0141, 0), [told(false, true)]);
+        }
+        assert_eq!(flags(right, 56, 0x40, 0), [UP], "shift let go");
+        assert_eq!(
+            flags(right, 56, 0x2_0144, 0),
+            [told(true, false)],
+            "the other shift is still down"
+        );
+        assert_eq!(
+            flags(right, 61, 0x6_0103, 0),
+            [told(true, true), Input::TriggerUp]
+        );
+        assert_eq!(flags(right, 57, 0x1_0000, 0), [], "caps lock");
     }
 
     #[test]
     fn a_trigger_without_its_marker_never_starts_dictation() {
         assert_eq!(
             flags(DictationKey::RightOption, 61, OPTION, 0),
-            Some(Input::TriggerUp)
+            [UP, Input::TriggerUp]
         );
     }
 
     #[test]
     fn events_posted_by_programs_are_ignored() {
         for (key, code, down) in ROWS {
-            assert_eq!(flags(key, code, down, 4242), None);
+            assert_eq!(flags(key, code, down, 4242), []);
         }
     }
 
@@ -176,7 +211,7 @@ mod tests {
     fn a_disabled_tap_is_reported() {
         assert_eq!(
             classify(TapEvent::Disabled, DictationKey::Fn),
-            Some(Input::TapDisabled)
+            [Input::TapDisabled]
         );
     }
 

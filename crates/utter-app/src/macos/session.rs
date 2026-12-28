@@ -12,7 +12,7 @@ use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGEventType};
 use objc2_foundation::{NSDictionary, NSNumber, NSString};
 
 use super::keytap::TriggerKey;
-use crate::keys::held;
+use crate::keys::{held, quick};
 use crate::ptt::{Counts, Input};
 
 /// The watch's period during a hold.
@@ -124,6 +124,9 @@ pub fn watch(
                 if slept || s.locked || !s.on_console {
                     sink(Input::SessionLost, counts);
                 } else if !key_held(&key) {
+                    // The keyboard's own state: keys held by programs do not count.
+                    let flags = CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState).0;
+                    sink(Input::Quick(quick(flags)), counts);
                     sink(Input::KeyNotHeld, counts);
                 }
                 sink(Input::Tick, counts);

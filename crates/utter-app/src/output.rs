@@ -109,7 +109,18 @@ impl Reach {
     }
 }
 
-/// What became of a ⌘V.
+/// What utter presses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    /// ⌘V: types the words.
+    Paste,
+    /// Return: sends them (only if the user asked with Shift).
+    Return,
+    /// ⌘Z: takes them back (only if the user asked with Control, or in the menu).
+    Undo,
+}
+
+/// What became of a key press.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Press {
     /// Sent.
@@ -124,8 +135,8 @@ pub enum Press {
 pub trait Poster {
     /// Whether macOS lets utter press keys in the app in front.
     fn may_post(&self) -> bool;
-    /// Presses ⌘V, unless something changed since the last look.
-    fn command_v(&self) -> Press;
+    /// Presses `key`, unless something changed since the last look.
+    fn press(&self, key: Key) -> Press;
 }
 
 /// Why the text was not typed.
@@ -250,7 +261,7 @@ impl Output {
         if pb.change_count() != written {
             return Pasted::NotDelivered(Reason::ClipboardChanged);
         }
-        match post.command_v() {
+        match post.press(Key::Paste) {
             Press::Sent => {
                 self.pending = Some((written, saved));
                 Pasted::Typed
@@ -415,7 +426,7 @@ mod tests {
         fn may_post(&self) -> bool {
             self.allowed
         }
-        fn command_v(&self) -> Press {
+        fn press(&self, _key: Key) -> Press {
             self.pressed.set(self.pressed.get() + 1);
             self.press
         }

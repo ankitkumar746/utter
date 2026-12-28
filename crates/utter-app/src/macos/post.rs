@@ -1,6 +1,7 @@
-//! Pressing ⌘V for utter, from a private event source (so the user's own modifier keys
-//! do not mix in), and the permission it needs. The V key is the one that types "v" with
-//! ⌘ in the current layout, else the QWERTY V position.
+//! Pressing keys for utter (⌘V; Return and ⌘Z only for quick actions), from a private event
+//! source (so the user's own modifier keys do not mix in), and the permission it needs. The
+//! V and Z keys are the ones that type "v" and "z" with ⌘ in the current layout, else their
+//! QWERTY positions.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,10 +11,13 @@ use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 
 use super::app_access;
 use crate::other_app::App;
-use crate::output::{Poster, Press, Reach};
+use crate::output::{Key, Poster, Press, Reach};
 
-/// The V key's QWERTY position (kVK_ANSI_V), when the layout cannot tell.
+/// The V and Z keys' QWERTY positions (kVK_ANSI_V, kVK_ANSI_Z), when the layout cannot tell.
 const KEY_V: u16 = 9;
+const KEY_Z: u16 = 6;
+/// The Return key, in every layout (kVK_Return).
+const KEY_RETURN: u16 = 36;
 
 /// Whether utter asked macOS for permission to press keys in this run.
 static ASKED: AtomicBool = AtomicBool::new(false);
@@ -77,21 +81,30 @@ impl Poster for Keys {
         false
     }
 
-    fn command_v(&self) -> Press {
+    fn press(&self, key: Key) -> Press {
         let Ok(source) = CGEventSource::new(CGEventSourceStateID::Private) else {
             return Press::Refused;
         };
-        let key = objc2::MainThreadMarker::new()
-            .and_then(super::keyboard_layout::command_v)
-            .unwrap_or(KEY_V);
+        let with_command = |letter, qwerty| {
+            let main = objc2::MainThreadMarker::new();
+            let code = main.and_then(|m| super::keyboard_layout::with_command(m, letter, qwerty));
+            (code.unwrap_or(qwerty), CGEventFlags::CGEventFlagCommand)
+        };
+        let (code, flags) = match key {
+            Key::Paste => with_command('v', KEY_V),
+            Key::Undo => with_command('z', KEY_Z),
+            // Never with Shift, though the user may still hold it: that is a new line in
+            // many chats.
+            Key::Return => (KEY_RETURN, CGEventFlags::CGEventFlagNull),
+        };
         let (Ok(down), Ok(up)) = (
-            CGEvent::new_keyboard_event(source.clone(), key, true),
-            CGEvent::new_keyboard_event(source, key, false),
+            CGEvent::new_keyboard_event(source.clone(), code, true),
+            CGEvent::new_keyboard_event(source, code, false),
         ) else {
             return Press::Refused;
         };
-        down.set_flags(CGEventFlags::CGEventFlagCommand);
-        up.set_flags(CGEventFlags::CGEventFlagCommand);
+        down.set_flags(flags);
+        up.set_flags(flags);
         // Saving the clipboard can take a moment, and focus may have moved meanwhile.
         if !super::session::session().may_paste() {
             return Press::Refused;
@@ -104,13 +117,17 @@ impl Poster for Keys {
             Reach::ThisApp => CGEventTapLocation::Session,
             Reach::No => {
                 // The user moved to another app just now.
-                self.went.replace(Some(Went::NotIn(app)));
+                if key == Key::Paste {
+                    self.went.replace(Some(Went::NotIn(app)));
+                }
                 return Press::NotAllowed;
             }
         };
         down.post(to);
         up.post(to);
-        self.went.replace(Some(Went::Sent(app)));
+        if key == Key::Paste {
+            self.went.replace(Some(Went::Sent(app)));
+        }
         Press::Sent
     }
 }

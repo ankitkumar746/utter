@@ -986,8 +986,9 @@ fn paste_lines(chosen_apps: bool) -> Vec<Line> {
             ]),
             Line::Text(
                 "**What it allows:** in the apps you add, utter may press keys and click. utter \
-                 only ever presses ⌘V, once per dictation. In every other app it copies your \
-                 words and you press ⌘V. You can add more apps later."
+                 presses ⌘V, once per dictation. Only if you turn on Quick actions does it also \
+                 press Return or ⌘Z, and only when you ask for it with Shift or Control. In every \
+                 other app it copies your words and you press ⌘V. You can add more apps later."
                     .into(),
             ),
         ];
@@ -1005,7 +1006,8 @@ fn paste_lines(chosen_apps: bool) -> Vec<Line> {
         ]),
         Line::Text(
             "**What it allows:** an app with Accessibility may press keys and click in every app. \
-             utter only ever presses ⌘V, once per dictation."
+             utter presses ⌘V, once per dictation. Only if you turn on Quick actions does it also \
+             press Return or ⌘Z, and only when you ask for it with Shift or Control."
                 .into(),
         ),
     ]

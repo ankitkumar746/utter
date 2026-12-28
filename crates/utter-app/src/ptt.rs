@@ -15,6 +15,10 @@
 //!                         |  TapDisabled: keeps recording;  TapGone: Stop
 //! ```
 //!
+//! Quick actions (each only while its switch is on): the dictation key let go with Shift down
+//! ends in StopSend, with Control down in Throw; Control + a short tap is Undo. Their keys
+//! joining a recording are then no "other key".
+//!
 //! "Other key" is another modifier, or the count of key presses having moved: utter never
 //! receives an ordinary key's event.
 
@@ -31,6 +35,20 @@ pub const GRACE: Duration = Duration::from_secs(1);
 /// The contract's longest recording: it is stopped here.
 pub const MAX_HOLD: Duration = Duration::from_secs(300);
 
+/// Shift or Control let go this long before the dictation key still counts: nobody lets go of
+/// two keys at the same instant.
+pub const LET_GO: Duration = Duration::from_millis(300);
+
+/// Shift and Control, on either side of the keyboard: which are down, or which do more than
+/// they do in other apps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Quick {
+    /// Shift: press Return after the words.
+    pub shift: bool,
+    /// Control: throw the words away.
+    pub control: bool,
+}
+
 /// What happened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
@@ -40,6 +58,9 @@ pub enum Input {
     TriggerUp,
     /// Another modifier key went down.
     OtherKey,
+    /// Which of Shift and Control are down now. Comes before the trigger's own inputs too, so
+    /// a release nobody saw is never taken for a key still down.
+    Quick(Quick),
     /// macOS switched the key tap off: the release may never be seen.
     TapDisabled,
     /// The key tap is gone for good.
@@ -73,6 +94,12 @@ pub enum Action {
     CancelQuiet,
     /// The dictation ended: close the microphone and transcribe.
     Stop,
+    /// As `Stop`, and press Return after the words.
+    StopSend,
+    /// The user threw the dictation away: close the microphone, drop the audio.
+    Throw,
+    /// Take back the last dictation.
+    Undo,
     /// Interrupted (locked, asleep, tap lost): close the microphone, drop the audio.
     Discard,
 }
@@ -82,6 +109,8 @@ pub enum Action {
 struct Press {
     down: Instant,
     counts: Counts,
+    /// Control was down already, and does more.
+    control: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +139,13 @@ enum State {
 pub struct Ptt {
     state: State,
     mode: Mode,
+    /// Which of Shift and Control do more.
+    quick: Quick,
+    /// Which of them are down.
+    down: Quick,
+    /// When each was let go, during this press of the trigger.
+    shift_up: Option<Instant>,
+    control_up: Option<Instant>,
 }
 
 impl Default for Ptt {
@@ -124,6 +160,31 @@ impl Ptt {
         Ptt {
             state: State::Idle,
             mode,
+            quick: Quick::default(),
+            down: Quick::default(),
+            shift_up: None,
+            control_up: None,
+        }
+    }
+
+    /// Changes which of Shift and Control do more, unless the key or a recording is on.
+    pub fn set_quick(&mut self, quick: Quick) {
+        if !self.active() {
+            self.quick = quick;
+        }
+    }
+
+    /// How the recording would end if the trigger key were let go now, if not as usual: for
+    /// the capsule, while Shift or Control is down.
+    pub fn will(&self) -> Option<Action> {
+        if !matches!(self.state, State::Held { .. } | State::Latched { .. }) {
+            None
+        } else if self.quick.control && self.down.control {
+            Some(Action::Throw)
+        } else if self.quick.shift && self.down.shift {
+            Some(Action::StopSend)
+        } else {
+            None
         }
     }
 
@@ -172,6 +233,11 @@ impl Ptt {
 
     /// Feeds one input with macOS's counts when it happened; returns the actions, in order.
     pub fn on(&mut self, input: Input, counts: Counts, now: Instant) -> Vec<Action> {
+        let input = match input {
+            Input::Quick(down) if !self.joined(down, now) => return vec![],
+            Input::Quick(_) => Input::OtherKey,
+            input => input,
+        };
         let watched = match self.state {
             State::Pending(press)
             | State::Held { press, grace: true }
@@ -190,13 +256,74 @@ impl Ptt {
             Some(press) if !lost && self.disturbed(press.counts, counts) => Input::OtherKey,
             _ => input,
         };
-        let press = Press { down: now, counts };
-        let (next, actions) = match self.mode {
+        let let_go = matches!(input, Input::TriggerUp | Input::KeyNotHeld);
+        if input == Input::TriggerDown {
+            (self.shift_up, self.control_up) = (None, None);
+        }
+        if let_go && let Some(actions) = self.undo(counts, now) {
+            self.state = State::Idle;
+            return actions;
+        }
+        let press = Press {
+            down: now,
+            counts,
+            control: self.quick.control && self.down.control,
+        };
+        let (next, mut actions) = match self.mode {
             Mode::Hold => hold(self.state, input, press),
             Mode::Tap => tap(self.state, input, press),
         };
         self.state = next;
+        for action in &mut actions {
+            if let_go && *action == Action::Stop {
+                *action = self.ending(now);
+            }
+        }
         actions
+    }
+
+    /// Notes which of Shift and Control are down; whether that is another key, as for a
+    /// shortcut, because one that went down does nothing more.
+    fn joined(&mut self, down: Quick, now: Instant) -> bool {
+        let was = std::mem::replace(&mut self.down, down);
+        if was.shift && !down.shift {
+            self.shift_up = Some(now);
+        }
+        if was.control && !down.control {
+            self.control_up = Some(now);
+        }
+        let shift = down.shift && !was.shift;
+        let control = down.control && !was.control;
+        // ⌥⇧ and ⌃⌥ alone are shortcuts too: they must not start a tap's recording.
+        let arming = matches!(self.state, State::Arming(_));
+        (shift && (arming || !self.quick.shift)) || (control && (arming || !self.quick.control))
+    }
+
+    /// How a recording ends whose key was let go just now.
+    fn ending(&self, now: Instant) -> Action {
+        let just = |up: Option<Instant>| up.is_some_and(|at| now.duration_since(at) <= LET_GO);
+        // Control wins: nothing typed is easier to put right than something sent.
+        if self.quick.control && (self.down.control || just(self.control_up)) {
+            Action::Throw
+        } else if self.quick.shift && (self.down.shift || just(self.shift_up)) {
+            Action::StopSend
+        } else {
+            Action::Stop
+        }
+    }
+
+    /// What to do if this release of the trigger ends Control + a short tap.
+    fn undo(&self, counts: Counts, now: Instant) -> Option<Vec<Action>> {
+        let held = |p: Press| now.duration_since(p.down);
+        match self.state {
+            State::Pending(p) if p.control && p.counts == counts && held(p) < TAP => {
+                Some(vec![Action::CancelQuiet, Action::Undo])
+            }
+            State::Arming(p) if p.control && p.counts == counts && held(p) <= TAP_MAX => {
+                Some(vec![Action::Undo])
+            }
+            _ => None,
+        }
     }
 }
 
@@ -294,6 +421,7 @@ mod tests {
     use super::Action::*;
     use super::Input::*;
     use super::*;
+    use crate::ptt::Quick;
 
     const MS: fn(u64) -> Duration = Duration::from_millis;
 
@@ -541,6 +669,193 @@ mod tests {
         );
         p.set_mode(Mode::Hold);
         assert_eq!(p.on(TriggerDown, keys(0), t0 + MS(9000)), [OpenMic]);
+    }
+
+    const NONE: Quick = Quick {
+        shift: false,
+        control: false,
+    };
+    const SHIFT: Input = Input::Quick(Quick {
+        shift: true,
+        control: false,
+    });
+    const CONTROL: Input = Input::Quick(Quick {
+        shift: false,
+        control: true,
+    });
+    const BOTH: Input = Input::Quick(Quick {
+        shift: true,
+        control: true,
+    });
+    const UP: Input = Input::Quick(NONE);
+
+    /// Every action of `steps` in `mode` with these switches, in one list, and the state after.
+    fn quick(mode: Mode, shift: bool, control: bool, steps: &[(Input, u64)]) -> (Ptt, Vec<Action>) {
+        let t0 = Instant::now();
+        let mut p = Ptt::new(mode);
+        p.set_quick(Quick { shift, control });
+        let done = steps
+            .iter()
+            .flat_map(|&(i, ms)| p.on(i, Counts::default(), t0 + MS(ms)))
+            .collect();
+        (p, done)
+    }
+
+    #[test]
+    fn shift_or_control_at_the_release_says_how_a_hold_ends() {
+        let start = [(TriggerDown, 0), (Tick, 250)];
+        for (keys, end) in [
+            (vec![(SHIFT, 2000), (TriggerUp, 3000)], StopSend),
+            (vec![(CONTROL, 2000), (TriggerUp, 3000)], Throw),
+            (vec![(BOTH, 2000), (TriggerUp, 3000)], Throw),
+            // Joining in the first second is no shortcut then.
+            (vec![(SHIFT, 400), (TriggerUp, 3000)], StopSend),
+            // Let go just before the trigger key, and too long before it.
+            (vec![(SHIFT, 2000), (UP, 2700), (TriggerUp, 3000)], StopSend),
+            (vec![(CONTROL, 2000), (UP, 2700), (TriggerUp, 3000)], Throw),
+            (vec![(SHIFT, 2000), (UP, 2699), (TriggerUp, 3000)], Stop),
+            (
+                vec![(BOTH, 2000), (SHIFT, 2100), (TriggerUp, 3000)],
+                StopSend,
+            ),
+            // The watch saw the release first.
+            (vec![(SHIFT, 2000), (KeyNotHeld, 3000)], StopSend),
+            (vec![(TriggerUp, 3000)], Stop),
+        ] {
+            let steps = [&start[..], &keys].concat();
+            let (p, done) = quick(Mode::Hold, true, true, &steps);
+            assert_eq!(done, [OpenMic, Confirm, end], "{keys:?}");
+            assert!(!p.active());
+        }
+        // Held from before the trigger key, and confirmed only at the release.
+        let (_, done) = quick(
+            Mode::Hold,
+            true,
+            true,
+            &[(SHIFT, 0), (TriggerDown, 100), (TriggerUp, 700)],
+        );
+        assert_eq!(done, [OpenMic, Confirm, StopSend]);
+    }
+
+    #[test]
+    fn a_switch_that_is_off_changes_nothing() {
+        for (shift, control, key) in [(false, true, SHIFT), (true, false, CONTROL)] {
+            let (_, early) = quick(
+                Mode::Hold,
+                shift,
+                control,
+                &[(TriggerDown, 0), (Tick, 250), (key, 400)],
+            );
+            assert_eq!(early, [OpenMic, Confirm, CancelQuiet], "a shortcut");
+            let (_, late) = quick(
+                Mode::Hold,
+                shift,
+                control,
+                &[
+                    (TriggerDown, 0),
+                    (Tick, 250),
+                    (Tick, 1000),
+                    (key, 2000),
+                    (TriggerUp, 3000),
+                ],
+            );
+            assert_eq!(late, [OpenMic, Confirm, Stop]);
+        }
+    }
+
+    #[test]
+    fn only_the_users_own_release_sends_or_throws_away() {
+        let start = [(TriggerDown, 0), (Tick, 250), (Tick, 1000), (SHIFT, 2000)];
+        let steps = [&start[..], &[(Tick, 300_000), (TriggerUp, 301_000)]].concat();
+        let (_, done) = quick(Mode::Hold, true, true, &steps);
+        assert_eq!(done, [OpenMic, Confirm, Stop], "the longest recording");
+        let steps = [&start[..], &[(SessionLost, 3000)]].concat();
+        let (_, done) = quick(Mode::Hold, true, true, &steps);
+        assert_eq!(done, [OpenMic, Confirm, Discard]);
+    }
+
+    #[test]
+    fn an_ordinary_key_still_makes_it_a_shortcut() {
+        // ⌥⇧←, and ⌃⌥← as window tools have it.
+        for key in [SHIFT, CONTROL] {
+            let t0 = Instant::now();
+            let mut p = Ptt::new(Mode::Hold);
+            p.set_quick(Quick {
+                shift: true,
+                control: true,
+            });
+            p.on(key, keys(1), t0);
+            p.on(TriggerDown, keys(1), t0 + MS(10));
+            assert_eq!(p.on(TriggerUp, keys(2), t0 + MS(150)), [CancelQuiet]);
+        }
+    }
+
+    #[test]
+    fn control_and_a_short_tap_takes_back_the_last_one() {
+        let tap = [(CONTROL, 0), (TriggerDown, 100), (TriggerUp, 200)];
+        let (p, done) = quick(Mode::Hold, false, true, &tap);
+        assert_eq!(done, [OpenMic, CancelQuiet, Undo]);
+        assert!(!p.active());
+        let (p, done) = quick(Mode::Tap, false, true, &tap);
+        assert_eq!(done, [Undo], "and records nothing");
+        assert!(!p.active());
+        // Switched off, or Control joining after the trigger key.
+        let (_, done) = quick(Mode::Hold, true, false, &tap);
+        assert_eq!(done, [OpenMic, CancelQuiet]);
+        let late = [(TriggerDown, 0), (CONTROL, 50), (TriggerUp, 200)];
+        let (_, done) = quick(Mode::Hold, true, true, &late);
+        assert_eq!(done, [OpenMic, CancelQuiet]);
+        let (p, done) = quick(Mode::Tap, true, true, &late);
+        assert_eq!(done, [], "⌃⌥ alone starts no recording");
+        assert!(!p.active());
+        // With a click in between it was for another app.
+        let t0 = Instant::now();
+        let mut p = Ptt::new(Mode::Hold);
+        p.set_quick(Quick {
+            shift: false,
+            control: true,
+        });
+        let c = |clicks| Counts { keys: 0, clicks };
+        p.on(CONTROL, c(1), t0);
+        p.on(TriggerDown, c(1), t0 + MS(100));
+        assert_eq!(p.on(TriggerUp, c(2), t0 + MS(200)), [CancelQuiet]);
+    }
+
+    #[test]
+    fn the_last_tap_says_how_a_taps_recording_ends() {
+        let start = [(TriggerDown, 0), (TriggerUp, 100)];
+        for (key, end) in [(SHIFT, StopSend), (CONTROL, Throw), (UP, Stop)] {
+            let before = [(key, 4900), (TriggerDown, 5000), (TriggerUp, 5100)];
+            let during = [(TriggerDown, 5000), (key, 5050), (TriggerUp, 5100)];
+            for last in [before, during] {
+                let steps = [&start[..], &last].concat();
+                let (p, done) = quick(Mode::Tap, true, true, &steps);
+                assert_eq!(done, [OpenMic, Confirm, end], "{last:?}");
+                assert!(!p.active());
+            }
+        }
+        // Capital letters typed while it records end nothing.
+        let steps = [&start[..], &[(SHIFT, 3000), (UP, 3100)]].concat();
+        let (p, done) = quick(Mode::Tap, true, true, &steps);
+        assert_eq!(done, [OpenMic, Confirm]);
+        assert!(p.recording());
+    }
+
+    #[test]
+    fn the_capsule_knows_how_it_will_end_while_the_key_is_down() {
+        let start = [(TriggerDown, 0), (Tick, 250)];
+        for (key, will) in [
+            (UP, None),
+            (SHIFT, Some(StopSend)),
+            (CONTROL, Some(Throw)),
+            (BOTH, Some(Throw)),
+        ] {
+            let steps = [&start[..], &[(key, 2000)]].concat();
+            assert_eq!(quick(Mode::Hold, true, true, &steps).0.will(), will);
+            let steps = [&start[..], &[(Tick, 1000), (key, 2000)]].concat();
+            assert_eq!(quick(Mode::Hold, false, false, &steps).0.will(), None);
+        }
+        assert_eq!(quick(Mode::Hold, true, true, &[(SHIFT, 0)]).0.will(), None);
     }
 
     #[test]

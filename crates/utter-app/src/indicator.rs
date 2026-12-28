@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
-use crate::dictation::{Failure, Phase};
+use crate::dictation::Phase;
+use crate::ptt::Action;
 
 /// Bars in the listening view.
 pub const BAR_COUNT: usize = 9;
@@ -39,8 +40,26 @@ pub const LOADING_TEXT: &str = "loading…";
 
 /// What to show for the dictation `phase` (`None`: dictation not running);
 /// `failed_recently`: the last failure is newer than the message time (setting
-/// `indicator_message_seconds`); `words`: there are live words.
-pub fn show(phase: Option<Phase>, failed_recently: bool, words: bool) -> Show {
+/// `indicator_message_seconds`); `words`: there are live words; `will`: how the recording
+/// ends if the key is let go now, if not as usual (seen before it happens).
+pub fn show(
+    phase: Option<Phase>,
+    failed_recently: bool,
+    words: bool,
+    will: Option<Action>,
+) -> Show {
+    if let Some(Phase::Loading | Phase::Listening) = phase
+        && let Some(text) = match will {
+            Some(Action::Throw) => Some("Throw away"),
+            Some(Action::StopSend) => Some("Return after"),
+            _ => None,
+        }
+    {
+        return Show::Message {
+            text,
+            failed: false,
+        };
+    }
     match phase {
         None | Some(Phase::Off | Phase::Idle) => Show::Hidden,
         Some(Phase::Loading) => Show::Loading,
@@ -49,8 +68,7 @@ pub fn show(phase: Option<Phase>, failed_recently: bool, words: bool) -> Show {
         Some(Phase::Transcribing) => Show::Transcribing,
         Some(Phase::Failed(f)) if failed_recently => Show::Message {
             text: crate::menu::failure_text(f),
-            // The text was typed (only the clipboard was not put back) or copied.
-            failed: !matches!(f, Failure::ClipboardNotRestored | Failure::Copied),
+            failed: !f.calm(),
         },
         Some(Phase::Failed(_)) => Show::Hidden,
     }
@@ -248,7 +266,7 @@ mod tests {
         (0..n).map(|i| amplitude * (i as f32 * 0.3).sin()).collect()
     }
 
-    use crate::dictation::MicError;
+    use crate::dictation::{Failure, MicError};
     use utter_daemon::dictation::DictationError;
 
     #[test]
@@ -262,13 +280,19 @@ mod tests {
 
     #[test]
     fn each_phase_has_its_view() {
-        assert_eq!(show(None, false, false), Show::Hidden);
-        assert_eq!(show(Some(Phase::Off), false, false), Show::Hidden);
-        assert_eq!(show(Some(Phase::Idle), false, false), Show::Hidden);
-        assert_eq!(show(Some(Phase::Loading), false, false), Show::Loading);
-        assert_eq!(show(Some(Phase::Listening), false, false), Show::Listening);
+        assert_eq!(show(None, false, false, None), Show::Hidden);
+        assert_eq!(show(Some(Phase::Off), false, false, None), Show::Hidden);
+        assert_eq!(show(Some(Phase::Idle), false, false, None), Show::Hidden);
         assert_eq!(
-            show(Some(Phase::Transcribing), false, false),
+            show(Some(Phase::Loading), false, false, None),
+            Show::Loading
+        );
+        assert_eq!(
+            show(Some(Phase::Listening), false, false, None),
+            Show::Listening
+        );
+        assert_eq!(
+            show(Some(Phase::Transcribing), false, false, None),
             Show::Transcribing
         );
     }
@@ -323,11 +347,11 @@ mod tests {
 
     #[test]
     fn live_words_change_the_capsule_only_while_listening() {
-        assert_eq!(show(Some(Phase::Listening), false, true), Show::Words);
+        assert_eq!(show(Some(Phase::Listening), false, true, None), Show::Words);
         for phase in [Phase::Idle, Phase::Loading, Phase::Transcribing] {
             assert_eq!(
-                show(Some(phase), false, true),
-                show(Some(phase), false, false)
+                show(Some(phase), false, true, None),
+                show(Some(phase), false, false, None)
             );
         }
         assert!(capsule_height(Show::Words) > capsule_height(Show::Listening));
@@ -340,13 +364,17 @@ mod tests {
     fn failures_show_the_menus_words_while_recent() {
         let empty = Phase::Failed(Failure::Daemon(DictationError::Empty));
         assert_eq!(
-            show(Some(empty), true, false),
+            show(Some(empty), true, false, None),
             Show::Message {
                 text: "Heard but no speech detected",
                 failed: true
             }
         );
-        assert_eq!(show(Some(empty), false, false), Show::Hidden, "after 5 s");
+        assert_eq!(
+            show(Some(empty), false, false, None),
+            Show::Hidden,
+            "after 5 s"
+        );
         for f in [
             Failure::SecureInput,
             Failure::Mic(MicError::NoSound),
@@ -354,7 +382,8 @@ mod tests {
             Failure::Daemon(DictationError::Busy),
             Failure::NotDelivered(crate::output::Reason::NoPostAccess),
         ] {
-            let Show::Message { text, failed } = show(Some(Phase::Failed(f)), true, false) else {
+            let Show::Message { text, failed } = show(Some(Phase::Failed(f)), true, false, None)
+            else {
                 panic!("{f:?} must show");
             };
             assert!(failed, "{f:?}");
@@ -365,7 +394,7 @@ mod tests {
     #[test]
     fn copied_text_is_not_shown_as_a_failure() {
         assert_eq!(
-            show(Some(Phase::Failed(Failure::Copied)), true, false),
+            show(Some(Phase::Failed(Failure::Copied)), true, false, None),
             Show::Message {
                 text: "Copied: press ⌘V to paste",
                 failed: false
@@ -380,6 +409,7 @@ mod tests {
             Some(Phase::Failed(Failure::ClipboardNotRestored)),
             true,
             false,
+            None,
         ) else {
             panic!("shown");
         };
@@ -529,5 +559,23 @@ mod tests {
         let (r0, _, _) = bar_colour(0);
         let (r4, _, _) = bar_colour(4);
         assert!(r4 > r0);
+    }
+
+    #[test]
+    fn the_capsule_says_how_it_will_end_before_the_key_is_let_go() {
+        for phase in [Phase::Loading, Phase::Listening] {
+            for (will, text) in [
+                (Action::StopSend, "Return after"),
+                (Action::Throw, "Throw away"),
+            ] {
+                let calm = Show::Message {
+                    text,
+                    failed: false,
+                };
+                assert_eq!(show(Some(phase), false, true, Some(will)), calm);
+            }
+        }
+        let after = show(Some(Phase::Transcribing), false, false, Some(Action::Throw));
+        assert_eq!(after, Show::Transcribing);
     }
 }

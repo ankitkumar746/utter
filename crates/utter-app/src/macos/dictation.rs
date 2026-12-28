@@ -27,6 +27,7 @@ use crate::other_app::{Answer, App, Offer, Offers};
 use crate::output::{Pasteboard, Poster};
 use crate::permissions::{self, Grant, Permissions};
 use crate::ptt::{Counts, Input};
+use crate::quick::Place;
 
 /// The shortest time between two changes of the live words.
 const WORDS_PAUSE: Duration = Duration::from_millis(50);
@@ -173,6 +174,20 @@ impl Env for MacEnv {
     fn restore_after(&mut self, delay: Duration, timer: u64) {
         super::indicator::after_main(delay, move || send(Event::RestoreDue(timer)));
     }
+    fn settle_after(&mut self, delay: Duration, seq: u64) {
+        super::indicator::after_main(delay, move || send(Event::Settled(seq)));
+    }
+    fn place(&self) -> Place {
+        let front = objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication();
+        Place {
+            app: front.map(|app| {
+                let id = app.bundleIdentifier();
+                let id = id.map(|id| id.to_string()).unwrap_or_default();
+                (app.processIdentifier(), id)
+            }),
+            counts: session::counts(),
+        }
+    }
 }
 
 struct Running {
@@ -229,9 +244,18 @@ fn send(event: Event) {
 
 fn handle(event: Event) {
     // A modifier pressed for something else, with no key or recording on: nothing to do.
-    if matches!(event, Event::Key(Input::OtherKey, _))
+    if let Event::Key(input @ (Input::OtherKey | Input::Quick(_)), counts) = event
         && RUNNING.with(|r| r.borrow().as_ref().is_some_and(|r| !r.flow.key_active()))
     {
+        // Shift and Control are only noted, for the dictation key that may follow.
+        if let Input::Quick(_) = input {
+            RUNNING.with(|r| {
+                if let Some(r) = r.borrow_mut().as_mut() {
+                    r.flow
+                        .handle(&mut r.env, Event::Key(input, counts), Instant::now());
+                }
+            });
+        }
         return;
     }
     let mut offer = None;
@@ -342,6 +366,7 @@ fn refresh_indicator() {
                     Some(r.flow.phase()),
                     r.flow.failed_within(Instant::now(), r.settings.message_for),
                     words.is_some(),
+                    r.flow.will(),
                 );
                 (what, words.unwrap_or_default().to_owned())
             }
@@ -512,6 +537,19 @@ pub fn unsent() -> Option<String> {
             .as_ref()
             .and_then(|r| r.flow.unsent().map(str::to_owned))
     })
+}
+
+/// The menu is opening, by a click: whether "Undo last dictation" can work (main thread).
+pub fn menu_opens() -> bool {
+    RUNNING.with(|r| match r.try_borrow_mut().ok().as_deref_mut() {
+        Some(Some(r)) => r.flow.menu_opens(&r.env, Instant::now()),
+        _ => false,
+    })
+}
+
+/// "Undo last dictation" was chosen; done once the menu is gone.
+pub fn undo() {
+    send(Event::Undo);
 }
 
 /// Before utter exits (main thread): drop any hold and put the clipboard back.

@@ -407,6 +407,8 @@ fn dictation_offers_what_the_menu_offers() {
             "Off",
             "Preview: see words as you speak",
             "Paste live: faster, more mistakes",
+            "Shift: send",
+            "Control: throw away",
             "With the text",
         ]
     );

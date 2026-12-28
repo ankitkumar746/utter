@@ -110,7 +110,8 @@ fn flags_thread(
             CGEventTapOptions::ListenOnly,
             vec![CGEventType::FlagsChanged],
             |_proxy, ty, event| {
-                if let Some(input) = tap_event(ty, event).and_then(|e| classify(e, key.get())) {
+                let inputs = tap_event(ty, event).map(|e| classify(e, key.get()));
+                for input in inputs.unwrap_or_default() {
                     sink(input, super::session::counts());
                     if input == Input::TapDisabled {
                         // Ends this run loop; the loop below makes a fresh tap.

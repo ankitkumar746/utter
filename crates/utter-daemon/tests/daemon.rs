@@ -1609,7 +1609,7 @@ async fn the_app_sees_whether_the_model_is_loaded() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_app_follows_the_dictation_settings() {
     let h = new_home(
-        "model = \"ok\"\nkeep_recordings = 3\ndictation = false\ndictation_key = \"fn\"\ndictation_mode = \"tap\"\ndictation_live = \"preview\"\nsounds = false\ndictation_output = \"clipboard\"\ndictation_indicator = false\nindicator_in_screen_capture = true\nindicator_message_seconds = 9\n",
+        "model = \"ok\"\nkeep_recordings = 3\ndictation = false\ndictation_key = \"fn\"\ndictation_mode = \"tap\"\ndictation_live = \"preview\"\ndictation_shift_sends = true\ndictation_control_undoes = true\nsounds = false\ndictation_output = \"clipboard\"\ndictation_indicator = false\nindicator_in_screen_capture = true\nindicator_message_seconds = 9\n",
         true,
     );
     let (d, link) = launch_with_app(options(&h.home)).await;
@@ -1619,6 +1619,7 @@ async fn the_app_follows_the_dictation_settings() {
     assert_eq!(s.dictation.key, utter_core::config::DictationKey::Fn);
     assert_eq!(s.dictation.mode, utter_core::config::DictationMode::Tap);
     assert_eq!(s.dictation.live, utter_core::config::DictationLive::Preview);
+    assert!(s.dictation.shift_sends && s.dictation.control_undoes);
     assert!(!s.dictation.sounds);
     assert_eq!(s.dictation.output, utter_core::config::Output::Clipboard);
     assert!(!s.dictation.indicator);

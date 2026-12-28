@@ -105,6 +105,11 @@ daemon reply ───────────┘                               
   daemon runs them as one job in the dictation's place in line, from the moment the hold is
   confirmed, and hands the job slot on to the full pass. `paste` uses the live text unless it
   failed, fell behind or is empty. `LiveText` hides its words in `Debug`.
+- Quick actions (`dictation_shift_sends`, `dictation_control_undoes`): `ptt.rs` decides from the
+  modifier events how a recording ends (`StopSend`, `Throw`) or that the last one is taken back
+  (`Undo`); `quick.rs` says whether Return or ⌘Z may still be pressed (same app in front, macOS's
+  counts of keys and clicks unmoved, utter's own presses allowed for). macOS may or may not count
+  utter's own ⌘V, so one key within 100 ms of it cannot be told from the user's.
 - The daemon side is `utter-daemon/src/dictation.rs`: the same checks and worker as an
   API request, waits up to 60 s behind another app's job, saved to history with
   `source = dictation` (client `utter`) unless nothing was heard. Quitting drops a
