@@ -151,7 +151,7 @@ app; [openapi.json](docs/openapi.json) describes it for tools.
 
 ## Privacy and security
 
-- Recordings and text stay on your Mac; the log has times and lengths, never audio or text.
+- Recordings and text stay on your Mac, unless you save a text in a folder that iCloud copies; the log has times and lengths, never audio or text.
 - The microphone is open only while you dictate.
 - Only your macOS user can reach utter's socket, and each app needs a token you can revoke.
 - The speech worker runs in a macOS sandbox: no network, no access to your files, the

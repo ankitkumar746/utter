@@ -73,12 +73,19 @@ pub enum Phase {
 }
 
 /// A saved text.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Saved {
     /// The file.
     pub path: PathBuf,
     /// The same, for people.
     pub shown: String,
+}
+
+/// Without its name, which is the recording's.
+impl std::fmt::Debug for Saved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Saved")
+    }
 }
 
 /// What the buttons of the page ask for.
@@ -103,14 +110,14 @@ impl std::fmt::Debug for Recording {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Recording({} of {:?} ms, {:?}, {} paragraphs, copied: {}, missing: {:?}, trouble: {:?})",
+            "Recording({} of {:?} ms, {:?}, {} paragraphs, copied: {}, missing: {:?}, trouble: {})",
             self.at_ms,
             self.length_ms,
             self.phase,
             self.text.len(),
             self.copied,
             self.missing,
-            self.trouble,
+            self.trouble.is_some(),
         )
     }
 }

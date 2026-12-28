@@ -307,7 +307,11 @@ impl<O: Outside> Thread<'_, O> {
     }
 
     fn save_again(&self, file: &Path) {
-        let Some(text) = self.change(|r| r.whole()) else {
+        // Not once more after a second click.
+        let unsaved = |r: &mut Recording| {
+            matches!(r.phase, Phase::Done { saved: None, .. }).then(|| r.whole())
+        };
+        let Some(text) = self.change(unsaved).flatten() else {
             return;
         };
         let done = self.save(file, &text);
@@ -363,6 +367,11 @@ fn for_people(path: &Path) -> String {
 }
 
 fn no_save(folder: &Path, e: &std::io::Error) -> String {
+    if let Some(disk) = missing_disk(folder) {
+        return format!(
+            "The disk “{disk}” is not connected. Connect it, or choose another folder."
+        );
+    }
     let folder = for_people(folder);
     if e.kind() == ErrorKind::PermissionDenied {
         format!(
@@ -385,6 +394,20 @@ fn try_folder(folder: &Path) -> Result<(), String> {
         std::fs::remove_file(&test)
     });
     tried.map_err(|e| no_save(folder, &e))
+}
+
+/// Sees to it that `file` is on its disk. Not every disk, such as one on the network, can be
+/// asked to empty its own memory too, as `sync_all` does; then it is enough that it has it.
+fn to_disk(file: &std::fs::File) -> std::io::Result<()> {
+    file.sync_all().or_else(|_| Ok(rustix::fs::fsync(file)?))
+}
+
+/// The name of the disk that `folder` is on, if that disk is not connected.
+fn missing_disk(folder: &Path) -> Option<String> {
+    let disks = Path::new("/Volumes");
+    let disk = folder.strip_prefix(disks).ok()?.components().next()?;
+    let there = disks.join(disk).exists();
+    (!there).then(|| printable(&disk.as_os_str().to_string_lossy()))
 }
 
 /// Writes `text` to a new file in `folder` that is called like the recording. One that is
@@ -414,7 +437,7 @@ fn save_new(folder: &Path, stem: &OsStr, text: &str) -> std::io::Result<PathBuf>
         let written = file
             .write_all(text.as_bytes())
             .and_then(|()| file.write_all(b"\n"))
-            .and_then(|()| file.sync_all());
+            .and_then(|()| to_disk(&file));
         if let Err(e) = written {
             let _ = std::fs::remove_file(&path);
             return Err(e);

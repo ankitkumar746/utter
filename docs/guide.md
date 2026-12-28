@@ -116,7 +116,7 @@ had stays.
 **Removing:** run `utter uninstall`. It lists what goes and asks once. Then it removes the
 login service, the permissions you gave utter, the app, the `utter` command, and `~/.utter`
 (models, tokens, settings and kept recordings), and the caches and preferences macOS keeps
-for utter. Last, it asks whether to delete the signing keychain too. You do not need the
+for utter. Texts of recordings that you saved stay. Last, it asks whether to delete the signing keychain too. You do not need the
 cloned folder.
 
 - `utter uninstall --yes` asks nothing, and keeps the signing keychain.
@@ -407,9 +407,11 @@ window or click **Choose…**, then **Start**. The text appears on the page whil
   it to the clipboard, or both.
 - A saved text gets the recording's name (`meeting.m4a` becomes `meeting.txt`) in the folder
   **Documents/utter**, or another one that you choose. An existing file is never overwritten: the
-  new one gets a number.
+  new one gets a number. If you let iCloud keep your Documents folder (System Settings, your name,
+  iCloud, iCloud Drive), these texts go to iCloud like everything in it: choose another folder if
+  you do not want that.
 - The page takes one file at a time. Closing the window ends the work; utter asks first if a text
-  would be lost.
+  would be lost. After **Cancel** it does not ask: copy the text first if you want it.
 - The Mac does not go to sleep by itself while a recording is worked on.
 
 The time it takes is a rough guess. utter keeps neither the recording nor its text in its own
@@ -600,7 +602,8 @@ is the same.
 
 ## Privacy and security
 
-- Recordings and text stay on your Mac. utter connects to the internet only when you ask:
+- Recordings and text stay on your Mac, except for texts you save in a folder that iCloud or
+  another service copies. utter connects to the internet only when you ask:
   to download a model, or to look for a new version (one request to GitHub that says
   nothing about you or your Mac beyond what any web request does).
 - Text that utter puts on the clipboard stays on this Mac: Universal Clipboard does not
@@ -623,7 +626,7 @@ is the same.
 - utter keeps your last 3 dictations and their text in `~/.utter/history/` so you can
   look back (`utter config set keep_recordings 0` keeps none). Recordings sent by other
   apps are never kept. The log has times and lengths, never audio or text.
-- **The speech worker is sandboxed.** The part that decodes audio and runs the model can
+- **The speech worker is sandboxed.** The part that runs the model and decodes what apps send can
   read only the model files and the few system values it needs (CPU, memory and OS
   version: not the computer's name or hardware ID), and write only its own GPU cache
   (`<user cache>/local.utter.worker`). It is refused the network, your files (tokens,
@@ -633,7 +636,9 @@ is the same.
   transcribing and says so; `utter doctor` explains, and only when the check could not
   run does it offer `utter config set worker_sandbox false`, at the cost of that
   protection (`utter status` and `utter doctor` show it while it is off). After a worker
-  crash its cache folder is emptied, so nothing it wrote is reused.
+  crash its cache folder is emptied, so nothing it wrote is reused. A sound or video file that you
+  choose yourself (`utter transcribe`, the Recordings page) is read outside that sandbox, mostly by
+  macOS's own reader.
 
 **What it cannot protect against:** other software already running as your user (it can
 read the token files and kept recordings), and the administrator (root). One speech worker serves

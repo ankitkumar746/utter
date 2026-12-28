@@ -332,9 +332,45 @@ fn a_text_that_could_not_be_saved_can_be_saved_again() {
     assert!(matches!(r.phase, Phase::Done { saved: None, .. }));
     assert!(r.trouble.is_some());
     page.set("file", &page.texts);
+    // Two quick clicks make one file.
     page.order(Order::Save);
+    let _ = page.d.act(Action::Recording(Order::Save));
     let r = page.wait(|r| matches!(r.phase, Phase::Done { saved: Some(_), .. }));
-    assert_eq!((r.trouble, page.saved()), (None, vec!["talk.txt".into()]));
+    assert_eq!(r.trouble, None);
+    page.open(&clip);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(page.saved(), ["talk.txt"]);
+}
+
+#[test]
+fn a_disk_that_is_not_connected_is_called_by_its_name() {
+    let folder = Path::new("/Volumes/No such disk of utter/Texts");
+    let why = try_folder(folder).expect_err("not there");
+    assert!(
+        why.contains("“No such disk of utter” is not connected"),
+        "{why}"
+    );
+    assert_eq!(missing_disk(Path::new("/Users/me/Volumes/x")), None);
+}
+
+#[test]
+fn utter_is_not_removed_while_a_text_would_be_lost() {
+    let (mut page, step) = stepwise("file");
+    let clip = clip(20);
+    let remove = |page: &mut Page| page.d.act(Action::Uninstall { keychain: false });
+    page.open(&clip);
+    page.order(Order::Go);
+    let why = remove(&mut page).expect_err("it runs");
+    assert!(why.contains("Finish or cancel it first"), "{why}");
+    wait_for(|| log(&page.d).contains(&"stay awake".to_owned()));
+    page.set("file", &clip.path);
+    step.send(()).expect("step");
+    page.wait(|r| matches!(r.phase, Phase::Done { saved: None, .. }));
+    let why = remove(&mut page).expect_err("not saved");
+    assert!(why.contains("Save or copy it first"), "{why}");
+    assert!(page.d.state().removal.is_none());
+    page.order(Order::Copy);
+    remove(&mut page).expect("nothing is lost");
 }
 
 #[test]

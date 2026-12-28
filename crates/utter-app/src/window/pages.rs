@@ -1222,8 +1222,8 @@ pub fn uninstall_sheet(facts: &Facts) -> Sheet {
             "It is only needed to install utter again. Leave it if you might.",
         ),
         stays: format!(
-            "**Not removed:** the source folder you downloaded (`{}`), and the build tools \
-             (Homebrew, Rust, cmake).",
+            "**Not removed:** the source folder you downloaded (`{}`), the build tools \
+             (Homebrew, Rust, cmake), and texts of recordings you saved.",
             facts.source
         ),
         buttons: [

@@ -7,6 +7,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
+use utter_app::window::recording::Unsaved;
 use utter_app::window::removal::{Removal, Rest};
 
 use super::*;
@@ -144,8 +145,19 @@ impl<O: Outside> RealDaemon<O> {
                 // It would go on writing in the folder that is being deleted.
                 return Err("A model is being downloaded. Cancel that first.".into());
             }
+            // Its text would be gone with the page.
+            match now.recording.as_ref().and_then(|(_, r)| r.unsaved()) {
+                None => {}
+                Some(Unsaved::Running | Unsaved::Stopped) => {
+                    return Err("A recording is not finished. Finish or cancel it first.".into());
+                }
+                Some(Unsaved::Done) => {
+                    return Err("A recording’s text is not saved. Save or copy it first.".into());
+                }
+            }
             now.removal = Some(Removal::Running);
         }
+        self.leave_recording();
         let thread = self.spawn(move |home, outside, now| {
             let done = outside.uninstall(home, keychain);
             let mut now = lock(now);

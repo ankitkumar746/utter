@@ -70,6 +70,10 @@ enum Kind {
 impl AudioFile {
     /// Opens the sound of the file at `path`.
     pub fn open(path: &Path) -> Result<AudioFile, AudioFileError> {
+        // Asked first: opening a pipe would wait for someone to write to it.
+        if !std::fs::metadata(path)?.is_file() {
+            return Err(AudioFileError::NotAFile);
+        }
         // Opened here for a plain reason (missing, no permission) when that fails.
         let mut file = std::fs::File::open(path)?;
         if !file.metadata()?.is_file() {
@@ -465,6 +469,13 @@ mod tests {
             assert!(matches!(refused(&path), AudioFileError::Unknown), "{name}");
         }
         assert!(matches!(refused(dir.path()), AudioFileError::NotAFile));
+        // A pipe that nobody writes to would never answer.
+        let pipe = dir.path().join("pipe.wav");
+        let made = std::process::Command::new("/usr/bin/mkfifo")
+            .arg(&pipe)
+            .status();
+        assert!(made.expect("mkfifo").success());
+        assert!(matches!(refused(&pipe), AudioFileError::NotAFile));
         assert!(matches!(
             refused(&dir.path().join("missing.m4a")),
             AudioFileError::Io(_)

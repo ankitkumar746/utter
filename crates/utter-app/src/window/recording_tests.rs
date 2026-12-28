@@ -275,8 +275,12 @@ fn a_dropped_file_and_a_chosen_folder_become_jobs() {
 
 #[test]
 fn a_recordings_words_and_name_are_never_in_a_debug_line() {
-    let shown = format!("{:?}", pretended(Pretend::RecordingDone));
-    assert!(!shown.contains("Good morning") && !shown.contains("meeting.m4a"));
+    for what in ALL {
+        let mut r = pretended(what);
+        r.trouble = Some("utter cannot read “meeting.m4a”".into());
+        let shown = format!("{r:?}");
+        assert!(!shown.contains("morning") && !shown.contains("meeting"));
+    }
 }
 
 #[test]
