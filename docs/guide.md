@@ -257,8 +257,12 @@ away. Both are off until you turn them on, in the window (Dictation > Quick acti
   both down, Control wins.
 - **In a terminal, Return runs what you said.**
 - Return is pressed only in the app where you ended the dictation, and only if you pressed no
-  key and did not click since. Otherwise your words are typed and the capsule says they were
-  not sent. Words that are only copied get no Return.
+  key and did not click since (one key in the 0.1 seconds after the words appear cannot be told
+  from utter's own). Otherwise your words are typed and the capsule says they were not sent.
+  Words that are only copied get no Return.
+- Shift or Control pressed together with another key or a click was meant for something else:
+  the dictation then ends as usual. So does one that utter ends itself, after 5 minutes or at a
+  password field, unless Control is down.
 - What you throw away while speaking is written down nowhere: no text, no history.
 - Taking back: if utter is still writing the text, it is never typed. If it is typed already,
   utter presses ⌘Z, which each app understands in its own way. It does so once, up to a minute later, in the same app, and only

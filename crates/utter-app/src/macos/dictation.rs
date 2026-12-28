@@ -242,7 +242,22 @@ fn send(event: Event) {
     DispatchQueue::main().exec_async(move || handle(event));
 }
 
+/// Hands a key input over with the time it happened: the main thread may be busy.
+fn send_key(input: Input, counts: Counts) {
+    let at = Instant::now();
+    DispatchQueue::main().exec_async(move || {
+        // Shift and Control are measured against each other only, so theirs may lag behind.
+        let at = matches!(input, Input::Quick(_)).then_some(at);
+        handle_at(Event::Key(input, counts), at);
+    });
+}
+
 fn handle(event: Event) {
+    handle_at(event, None);
+}
+
+/// `at`: when it happened, if not now.
+fn handle_at(event: Event, at: Option<Instant>) {
     // A modifier pressed for something else, with no key or recording on: nothing to do.
     if let Event::Key(input @ (Input::OtherKey | Input::Quick(_)), counts) = event
         && RUNNING.with(|r| r.borrow().as_ref().is_some_and(|r| !r.flow.key_active()))
@@ -251,8 +266,8 @@ fn handle(event: Event) {
         if let Input::Quick(_) = input {
             RUNNING.with(|r| {
                 if let Some(r) = r.borrow_mut().as_mut() {
-                    r.flow
-                        .handle(&mut r.env, Event::Key(input, counts), Instant::now());
+                    let at = at.unwrap_or_else(Instant::now);
+                    r.flow.handle(&mut r.env, Event::Key(input, counts), at);
                 }
             });
         }
@@ -265,7 +280,7 @@ fn handle(event: Event) {
         let now = Instant::now();
         let was_recent = r.flow.recent_failure(now);
         let was_active = r.flow.key_active();
-        r.flow.handle(&mut r.env, event, now);
+        r.flow.handle(&mut r.env, event, at.unwrap_or(now));
         match r.env.keys.take_went() {
             Some(Went::Sent(app)) => {
                 r.other_app = None;
@@ -458,16 +473,12 @@ pub fn start(
     // No prompt here: `utter setup` asks for every permission before utter starts, and
     // the menu's fix line opens Settings (user, 2026-12-12).
     let key = TriggerKey::new(first.dictation.key);
-    keytap::start(
-        key.clone(),
-        Arc::new(|input, counts| send(Event::Key(input, counts))),
-        |_why| {
-            // The key no longer works; the menu says dictation needs access or a restart.
-            // A hold is dropped; a tap's recording is typed.
-            TAP_STOPPED.store(true, Ordering::SeqCst);
-            send(Event::Key(Input::TapGone, Counts::default()));
-        },
-    )?;
+    keytap::start(key.clone(), Arc::new(send_key), |_why| {
+        // The key no longer works; the menu says dictation needs access or a restart.
+        // A hold is dropped; a tap's recording is typed.
+        TAP_STOPPED.store(true, Ordering::SeqCst);
+        send(Event::Key(Input::TapGone, Counts::default()));
+    })?;
     let mic = Mic::start(
         Arc::new(|id| mic_event(id, Event::MicReady, || {})),
         Arc::new(|id, e| mic_event(id, Event::MicFailed(e), || {})),
@@ -480,7 +491,7 @@ pub fn start(
     }
     let active = Arc::new(AtomicBool::new(false));
     let watch = session::watch(active.clone(), key.clone(), |input, counts| {
-        send(Event::Key(input, counts));
+        send_key(input, counts);
     });
     let mut running = Running {
         flow: Flow::default(),

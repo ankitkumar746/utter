@@ -16,9 +16,8 @@ const MODIFIERS: [(i64, u64); 5] = [
     (61, 0x40),   // Right Option
     (63, FN_BIT), // Fn
 ];
-/// Left and right Shift, and left and right Control.
-const SHIFT_KEYS: [i64; 2] = [56, 60];
-const CONTROL_KEYS: [i64; 2] = [59, 62];
+/// Left and right Shift, and left and right Control: the code, and its own side's bit.
+const QUICK_KEYS: [(i64, u64); 4] = [(56, 0x02), (60, 0x04), (59, 0x01), (62, 0x2000)];
 /// The bits of either Shift, and of either Control: macOS's own, and one for each side.
 const SHIFT_BITS: u64 = 0x2_0000 | 0x02 | 0x04;
 const CONTROL_BITS: u64 = 0x4_0000 | 0x01 | 0x2000;
@@ -69,8 +68,19 @@ pub fn classify(event: TapEvent, key: DictationKey) -> Vec<Input> {
         };
         return vec![Input::Quick(quick(flags)), input];
     }
-    if SHIFT_KEYS.contains(&keycode) || CONTROL_KEYS.contains(&keycode) {
-        return vec![Input::Quick(quick(flags))];
+    if let Some(&(_, side)) = QUICK_KEYS.iter().find(|&&(code, _)| code == keycode) {
+        let down = quick(flags);
+        let kind = if SHIFT_BITS & side != 0 {
+            SHIFT_BITS
+        } else {
+            CONTROL_BITS
+        };
+        let sides = kind & 0xffff;
+        // The second of two went down: told as let go and pressed, for it is a key pressed.
+        if flags & sides == sides {
+            return vec![Input::Quick(quick(flags & !kind)), Input::Quick(down)];
+        }
+        return vec![Input::Quick(down)];
     }
     let other = MODIFIERS
         .iter()
@@ -184,6 +194,15 @@ mod tests {
             flags(right, 56, 0x2_0144, 0),
             [told(true, false)],
             "the other shift is still down"
+        );
+        assert_eq!(
+            flags(right, 60, 0x2_0146, 0),
+            [UP, told(true, false)],
+            "the other side joins"
+        );
+        assert_eq!(
+            flags(right, 62, 0x6_2143, 0),
+            [told(true, false), told(true, true)]
         );
         assert_eq!(
             flags(right, 61, 0x6_0103, 0),

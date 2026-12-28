@@ -278,7 +278,7 @@ impl T {
         }
     }
     fn key(&mut self, i: Input) {
-        self.ev(Event::Key(i, Counts::default()));
+        self.ev(Event::Key(i, self.env.place().counts));
     }
     fn wait(&mut self, d: Duration) {
         self.now += d;
@@ -1490,5 +1490,55 @@ fn neither_return_nor_undo_in_a_password_field_or_a_locked_screen() {
         t.ev(Event::Undo);
         assert_eq!(pressed(), [Key::Paste]);
         assert_eq!(t.told(), Failure::NotUndone(NotUndone::NotPressed));
+    }
+}
+
+#[test]
+fn a_password_field_while_control_is_down_throws_the_dictation_away() {
+    let mut t = quick_on();
+    PRESSED.take();
+    t.key(Input::TriggerDown);
+    t.wait(TAP);
+    t.key(Input::Quick(CONTROL));
+    t.env.secure = true;
+    t.key(Input::Tick);
+    assert_eq!(t.told(), Failure::Thrown);
+    assert!(t.env.has(&Call::MicDiscard) && !t.env.has(&Call::MicStop));
+}
+
+#[test]
+fn a_second_undo_reaches_the_dictation_before_that_is_still_written() {
+    let mut t = quick_on();
+    PRESSED.take();
+    t.dictate_with(Quick::default());
+    t.typed(1, "typed");
+    t.ev(Event::RestoreDue(1));
+    t.dictate_with(Quick::default());
+    t.dictate_with(Quick::default());
+    t.control_tap();
+    t.control_tap();
+    t.typed(2, "two");
+    t.typed(3, "three");
+    assert_eq!(
+        pressed(),
+        [Key::Paste],
+        "neither typed, and the first one left alone"
+    );
+}
+
+#[test]
+fn a_key_pressed_between_two_dictations_is_seen_before_return() {
+    for counts_ours in [true, false] {
+        let mut t = quick_on();
+        PRESSED.take();
+        t.env.counts_ours = counts_ours;
+        t.dictate_with(Quick::default());
+        t.dictate_with(SHIFT);
+        t.typed(1, "first");
+        t.env.typed += 1;
+        t.ev(Event::RestoreDue(1));
+        t.typed(2, "second");
+        assert_eq!(pressed(), [Key::Paste, Key::Paste]);
+        assert_eq!(t.told(), Failure::NotSent(Some(Moved::Typed)));
     }
 }

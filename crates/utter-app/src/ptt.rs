@@ -49,6 +49,27 @@ pub struct Quick {
     pub control: bool,
 }
 
+impl Quick {
+    /// What both say is down.
+    pub fn and(self, other: Quick) -> Quick {
+        Quick {
+            shift: self.shift && other.shift,
+            control: self.control && other.control,
+        }
+    }
+}
+
+/// Shift or Control since the trigger went down, or since it went down itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Side {
+    /// When it was let go.
+    up: Option<Instant>,
+    /// macOS's counts at the start, and whether they moved while it was down: then it is part
+    /// of a shortcut or a click, and asks utter for nothing.
+    from: Counts,
+    used: bool,
+}
+
 /// What happened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
@@ -143,9 +164,10 @@ pub struct Ptt {
     quick: Quick,
     /// Which of them are down.
     down: Quick,
-    /// When each was let go, during this press of the trigger.
-    shift_up: Option<Instant>,
-    control_up: Option<Instant>,
+    shift: Side,
+    control: Side,
+    /// When they were last told.
+    told: Option<Instant>,
 }
 
 impl Default for Ptt {
@@ -162,8 +184,9 @@ impl Ptt {
             mode,
             quick: Quick::default(),
             down: Quick::default(),
-            shift_up: None,
-            control_up: None,
+            shift: Side::default(),
+            control: Side::default(),
+            told: None,
         }
     }
 
@@ -179,9 +202,9 @@ impl Ptt {
     pub fn will(&self) -> Option<Action> {
         if !matches!(self.state, State::Held { .. } | State::Latched { .. }) {
             None
-        } else if self.quick.control && self.down.control {
+        } else if self.quick.control && self.down.control && !self.control.used {
             Some(Action::Throw)
-        } else if self.quick.shift && self.down.shift {
+        } else if self.quick.shift && self.down.shift && !self.shift.used {
             Some(Action::StopSend)
         } else {
             None
@@ -218,23 +241,31 @@ impl Ptt {
         self.state = State::Idle;
     }
 
-    /// Ends a dictation whose key or tap has not ended it. True: it was one, and is to be
-    /// typed. False: not yet a dictation, or nothing records. A key still held is waited
-    /// for, so its release starts and ends nothing.
-    pub fn cut(&mut self) -> bool {
+    /// Ends a dictation whose key or tap has not ended it: `Stop` to type it, `Throw` if that
+    /// is what the user is asking for. `None`: not yet a dictation, or nothing records. A key
+    /// still held is waited for, so its release starts and ends nothing.
+    pub fn cut(&mut self) -> Option<Action> {
+        let throws = self.will() == Some(Action::Throw);
         let next = match self.state {
             State::Held { .. } => State::WaitRelease,
             State::Latched { .. } => State::Idle,
-            _ => return false,
+            _ => return None,
         };
         self.state = next;
-        true
+        Some(if throws { Action::Throw } else { Action::Stop })
     }
 
     /// Feeds one input with macOS's counts when it happened; returns the actions, in order.
     pub fn on(&mut self, input: Input, counts: Counts, now: Instant) -> Vec<Action> {
+        for (side, down) in [
+            (&mut self.shift, self.down.shift),
+            (&mut self.control, self.down.control),
+        ] {
+            side.used |= down && side.from != counts;
+        }
+        let throws = self.will() == Some(Action::Throw);
         let input = match input {
-            Input::Quick(down) if !self.joined(down, now) => return vec![],
+            Input::Quick(down) if !self.joined(down, counts, now) => return vec![],
             Input::Quick(_) => Input::OtherKey,
             input => input,
         };
@@ -258,7 +289,11 @@ impl Ptt {
         };
         let let_go = matches!(input, Input::TriggerUp | Input::KeyNotHeld);
         if input == Input::TriggerDown {
-            (self.shift_up, self.control_up) = (None, None);
+            let start = Side {
+                from: counts,
+                ..Side::default()
+            };
+            (self.shift, self.control) = (start, start);
         }
         if let_go && let Some(actions) = self.undo(counts, now) {
             self.state = State::Idle;
@@ -276,7 +311,10 @@ impl Ptt {
         self.state = next;
         for action in &mut actions {
             if let_go && *action == Action::Stop {
-                *action = self.ending(now);
+                *action = self.ending();
+            } else if throws && *action == Action::Stop {
+                // Stopped by utter (the longest recording) while the capsule says "Throw away".
+                *action = Action::Throw;
             }
         }
         actions
@@ -284,13 +322,21 @@ impl Ptt {
 
     /// Notes which of Shift and Control are down; whether that is another key, as for a
     /// shortcut, because one that went down does nothing more.
-    fn joined(&mut self, down: Quick, now: Instant) -> bool {
+    fn joined(&mut self, down: Quick, counts: Counts, now: Instant) -> bool {
+        self.told = Some(now);
         let was = std::mem::replace(&mut self.down, down);
-        if was.shift && !down.shift {
-            self.shift_up = Some(now);
-        }
-        if was.control && !down.control {
-            self.control_up = Some(now);
+        for (side, was, down) in [
+            (&mut self.shift, was.shift, down.shift),
+            (&mut self.control, was.control, down.control),
+        ] {
+            if was && !down {
+                side.up = Some(now);
+            } else if down && !was {
+                *side = Side {
+                    from: counts,
+                    ..Side::default()
+                };
+            }
         }
         let shift = down.shift && !was.shift;
         let control = down.control && !was.control;
@@ -300,12 +346,18 @@ impl Ptt {
     }
 
     /// How a recording ends whose key was let go just now.
-    fn ending(&self, now: Instant) -> Action {
-        let just = |up: Option<Instant>| up.is_some_and(|at| now.duration_since(at) <= LET_GO);
+    fn ending(&self) -> Action {
+        // Told with the trigger's own release. A key first seen up then was let go at a time
+        // nobody knows: not "just now".
+        let just = |up: Option<Instant>| {
+            up.zip(self.told)
+                .is_some_and(|(up, told)| up < told && told.duration_since(up) <= LET_GO)
+        };
+        let asks = |down: bool, side: Side| !side.used && (down || just(side.up));
         // Control wins: nothing typed is easier to put right than something sent.
-        if self.quick.control && (self.down.control || just(self.control_up)) {
+        if self.quick.control && asks(self.down.control, self.control) {
             Action::Throw
-        } else if self.quick.shift && (self.down.shift || just(self.shift_up)) {
+        } else if self.quick.shift && asks(self.down.shift, self.shift) {
             Action::StopSend
         } else {
             Action::Stop
@@ -694,11 +746,66 @@ mod tests {
         let t0 = Instant::now();
         let mut p = Ptt::new(mode);
         p.set_quick(Quick { shift, control });
-        let done = steps
-            .iter()
-            .flat_map(|&(i, ms)| p.on(i, Counts::default(), t0 + MS(ms)))
-            .collect();
+        let mut done = vec![];
+        for &(input, ms) in steps {
+            // The trigger's own event tells them again, as in `keys.rs`.
+            if matches!(input, TriggerDown | TriggerUp | KeyNotHeld) {
+                done.extend(p.on(Input::Quick(p.down), Counts::default(), t0 + MS(ms)));
+            }
+            done.extend(p.on(input, Counts::default(), t0 + MS(ms)));
+        }
         (p, done)
+    }
+
+    #[test]
+    fn shift_with_a_key_or_a_click_was_for_something_else() {
+        // ⌥⇧ and a click held for a second, and a shortcut in the middle of a dictation.
+        for key in [SHIFT, CONTROL] {
+            for moved in [Counts { keys: 0, clicks: 1 }, Counts { keys: 1, clicks: 0 }] {
+                let t0 = Instant::now();
+                let mut p = Ptt::new(Mode::Hold);
+                p.set_quick(Quick {
+                    shift: true,
+                    control: true,
+                });
+                let mut on = |i, c, ms| p.on(i, c, t0 + MS(ms));
+                on(TriggerDown, Counts::default(), 0);
+                on(Tick, Counts::default(), 250);
+                on(Tick, Counts::default(), 1100);
+                on(key, Counts::default(), 2000);
+                on(Tick, moved, 2100);
+                on(key, moved, 2900);
+                assert_eq!(on(TriggerUp, moved, 2900), [Stop], "{key:?} {moved:?}");
+                assert_eq!(p.will(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_release_first_seen_with_the_triggers_is_not_just_now() {
+        let steps = [
+            (TriggerDown, 0),
+            (Tick, 250),
+            (SHIFT, 1500),
+            (UP, 3000),
+            (TriggerUp, 3000),
+        ];
+        assert_eq!(
+            quick(Mode::Hold, true, true, &steps).1,
+            [OpenMic, Confirm, Stop]
+        );
+    }
+
+    #[test]
+    fn what_is_being_thrown_away_is_never_typed_when_utter_ends_it() {
+        let hold = [(TriggerDown, 0), (Tick, 250), (Tick, 1000), (CONTROL, 2000)];
+        let steps = [&hold[..], &[(Tick, 300_000)]].concat();
+        let (_, done) = quick(Mode::Hold, true, true, &steps);
+        assert_eq!(done, [OpenMic, Confirm, Throw]);
+        let (mut p, _) = quick(Mode::Hold, true, true, &hold);
+        assert_eq!(p.cut(), Some(Throw));
+        let (mut p, _) = quick(Mode::Hold, true, true, &hold[..3]);
+        assert_eq!(p.cut(), Some(Stop));
     }
 
     #[test]

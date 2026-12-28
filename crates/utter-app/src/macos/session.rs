@@ -13,7 +13,7 @@ use objc2_foundation::{NSDictionary, NSNumber, NSString};
 
 use super::keytap::TriggerKey;
 use crate::keys::{held, quick};
-use crate::ptt::{Counts, Input};
+use crate::ptt::{Counts, Input, Quick};
 
 /// The watch's period during a hold.
 const HELD_PERIOD: Duration = Duration::from_millis(50);
@@ -77,6 +77,11 @@ pub fn session() -> Session {
     }
 }
 
+/// Which of Shift and Control are down on the keyboard itself: held by a program does not count.
+pub fn keyboard() -> Quick {
+    quick(CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState).0)
+}
+
 /// Whether the session's flags say the trigger key is down.
 fn key_held(key: &TriggerKey) -> bool {
     let flags = CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState).0;
@@ -124,9 +129,7 @@ pub fn watch(
                 if slept || s.locked || !s.on_console {
                     sink(Input::SessionLost, counts);
                 } else if !key_held(&key) {
-                    // The keyboard's own state: keys held by programs do not count.
-                    let flags = CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState).0;
-                    sink(Input::Quick(quick(flags)), counts);
+                    sink(Input::Quick(keyboard()), counts);
                     sink(Input::KeyNotHeld, counts);
                 }
                 sink(Input::Tick, counts);

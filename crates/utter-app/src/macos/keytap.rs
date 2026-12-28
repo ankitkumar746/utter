@@ -112,6 +112,11 @@ fn flags_thread(
             |_proxy, ty, event| {
                 let inputs = tap_event(ty, event).map(|e| classify(e, key.get()));
                 for input in inputs.unwrap_or_default() {
+                    let input = match input {
+                        // A program's Shift may be in the flags of a real key's event.
+                        Input::Quick(down) => Input::Quick(down.and(super::session::keyboard())),
+                        input => input,
+                    };
                     sink(input, super::session::counts());
                     if input == Input::TapDisabled {
                         // Ends this run loop; the loop below makes a fresh tap.

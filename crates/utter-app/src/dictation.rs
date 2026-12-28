@@ -245,6 +245,8 @@ pub struct Flow {
     typed: Option<Typed>,
     /// How many keys utter pressed.
     presses: u32,
+    /// macOS's counts at the last key event.
+    counts: Counts,
     failed: Option<Failure>,
     /// When `failed` happened (for the icon); `None` before any `handle` call set it.
     failed_at: Option<Instant>,
@@ -292,6 +294,7 @@ impl Default for Flow {
             sends: Vec::new(),
             typed: None,
             presses: 0,
+            counts: Counts::default(),
             failed: None,
             failed_at: None,
             now: None,
@@ -396,6 +399,7 @@ impl Flow {
             typed.mark = Mark {
                 place,
                 presses: self.presses,
+                since: None,
             };
         }
         true
@@ -409,8 +413,8 @@ impl Flow {
 
     /// The newest dictation still being written that will be typed.
     fn writing(&self) -> Option<u64> {
-        let last = self.waiting.iter().max().copied()?;
-        (last > self.drop_upto && !self.thrown.contains(&last)).then_some(last)
+        let typed = |s: &u64| *s > self.drop_upto && !self.thrown.contains(s);
+        self.waiting.iter().copied().filter(typed).max()
     }
 
     fn on(&self) -> bool {
@@ -469,6 +473,7 @@ impl Flow {
     fn step(&mut self, env: &mut dyn Env, event: Event, now: Instant) {
         match event {
             Event::Key(input, counts) => {
+                self.counts = counts;
                 if (!self.on() || self.stopping()) && self.hold == Hold::None {
                     return;
                 }
@@ -482,8 +487,8 @@ impl Flow {
                 {
                     if !env.session_ok() {
                         input = Input::SessionLost;
-                    } else if self.ptt.cut() {
-                        self.act(env, Action::Stop);
+                    } else if let Some(end) = self.ptt.cut() {
+                        self.act(env, end);
                         if matches!(input, Input::TriggerUp | Input::KeyNotHeld) {
                             self.ptt.on(input, counts, now);
                         }
@@ -534,7 +539,8 @@ impl Flow {
                     let samples = env.mic_stop().unwrap_or_default();
                     self.fail(env, Failure::Mic(e));
                     // Only real sound is worth sending; else the mic's failure stands.
-                    if samples.iter().any(|&s| s != 0) {
+                    let thrown = self.ptt.will() == Some(Action::Throw);
+                    if !thrown && samples.iter().any(|&s| s != 0) {
                         self.send(env, samples, None);
                     } else {
                         env.live_drop();
@@ -663,9 +669,14 @@ impl Flow {
                 let was = self.hold;
                 self.hold = Hold::None;
                 if let Hold::Recording { .. } = was {
+                    // Before the microphone: closing it may take a while.
+                    let send = (action == Action::StopSend).then(|| {
+                        let mut mark = self.mark(env);
+                        mark.place.counts = self.counts;
+                        mark
+                    });
                     let samples = env.mic_stop();
                     self.play(env, Sound::Stop);
-                    let send = (action == Action::StopSend).then(|| self.mark(env));
                     match samples {
                         Ok(samples) => self.send(env, samples, send),
                         Err(e) => self.fail(env, Failure::Mic(e)),
@@ -696,6 +707,16 @@ impl Flow {
         Mark {
             place: env.place(),
             presses: self.presses,
+            since: None,
+        }
+    }
+
+    /// What the user did while dictations that end with Return were on their way.
+    fn look(&mut self, place: &Place) {
+        let waiting = self.sends.iter_mut().map(|(_, mark)| mark);
+        let queued = self.queued.iter_mut().filter_map(|w| w.send.as_mut());
+        for mark in waiting.chain(queued) {
+            mark.look(place, self.presses);
         }
     }
 
@@ -764,6 +785,7 @@ impl Flow {
     /// The app had time to take the paste of dictation `seq`: Return, if asked for.
     fn settled(&mut self, env: &mut dyn Env, seq: u64) {
         let place = env.place();
+        self.look(&place);
         let presses = self.presses;
         let Some(typed) = self.typed.as_mut().filter(|t| t.seq == seq) else {
             return;
@@ -771,7 +793,8 @@ impl Flow {
         let moved = typed.mark.moved(&place, presses, 0);
         if moved.is_none() {
             // From here on every key counts, utter's own ⌘V no more.
-            typed.mark = Mark { place, presses };
+            typed.mark.place = place;
+            typed.mark.presses = presses;
         }
         if !std::mem::take(&mut typed.send) {
             return;
@@ -783,7 +806,9 @@ impl Flow {
         if let Some(typed) = &mut self.typed {
             typed.sent = sent;
         }
-        if !sent {
+        if sent {
+            env.settle_after(SETTLE, seq);
+        } else {
             self.fail(env, Failure::NotSent(None));
         }
     }
@@ -852,7 +877,11 @@ impl Flow {
             self.unsent = Some(text);
             return self.fail(env, Failure::SecureInput);
         }
-        let before = (send.is_some() || self.quick().control).then(|| self.mark(env));
+        let on = send.is_some() || self.quick() != Quick::default();
+        let before = on.then(|| self.mark(env));
+        if let Some(now) = &before {
+            self.look(&now.place);
+        }
         let (pb, post) = env.output();
         let keep = self
             .status
