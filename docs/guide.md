@@ -396,7 +396,13 @@ are not noticed.
 
 ## Your word list
 
-For names and terms utter keeps getting wrong: you say what it hears and what it should type.
+For names and terms utter keeps getting wrong. This is a beta: it is new and may still change.
+
+In [the window](#utters-window), open **Words** and type the right word, such as `kubectl`. Then click
+the second field, hold your dictation key and say the word: utter writes there what it hears, such
+as "Cube control". You can also type that yourself. From then on you get `kubectl`.
+
+The same in the Terminal, first what utter hears, then the right word:
 
 ```sh
 utter words add "cube control" kubectl
@@ -405,14 +411,12 @@ utter words try "ask cube control"   # what becomes of a text: "ask kubectl"
 utter words remove "cube control"
 ```
 
-The same is in [the window](#utters-window) under **Words**.
-
 - Only whole words count, and capitals do not matter in what is heard: "Cube Control" matches,
   "cube controls" does not. A hyphen or a point ends a word: with "get" on the list, "non-get"
   and "get.com" change too.
-- The right side is typed exactly as you wrote it, also at the start of a sentence.
+- The right word is typed exactly as you wrote it, also at the start of a sentence.
 - Every dictation is changed, so do not list an ordinary word: "get" for "git" changes every "get".
-- If utter hears a name in several ways, add a line for each.
+- If utter hears a name in several ways, add each of them. The window shows them under one word.
 - The longest match wins, and what was put in is not changed again.
 - Live words, `utter transcribe` and your last dictations use the list. Other apps get their
   text unchanged unless they ask for it.

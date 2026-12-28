@@ -435,10 +435,11 @@ impl Facts {
     /// Takes over what was being entered in `before`, unless it is on the list now.
     pub fn keep_draft(&mut self, before: &Facts) {
         let words::Entry { heard, typed } = &before.draft;
+        let heard = as_said(heard);
         let listed = self.added != before.added
             && self.words.as_ref().is_ok_and(|w| {
                 w.find(heard)
-                    .is_some_and(|e| e.heard == heard.trim() && e.typed == typed.trim())
+                    .is_some_and(|e| e.heard == heard && e.typed == typed.trim())
             });
         if !listed {
             self.draft = before.draft.clone();
@@ -473,8 +474,8 @@ impl Side {
     /// What goes in its field, for the field itself and for VoiceOver.
     pub fn name(self) -> &'static str {
         match self {
-            Side::Heard => "What utter hears",
-            Side::Typed => "What to type",
+            Side::Heard => "How utter hears it",
+            Side::Typed => "The right word",
         }
     }
 }
@@ -482,11 +483,20 @@ impl Side {
 /// The first side of `pair` that is still empty.
 pub fn missing(pair: &words::Entry) -> Option<Side> {
     let empty = |text: &str| text.trim().is_empty();
-    if empty(&pair.heard) {
-        Some(Side::Heard)
+    if empty(&pair.typed) {
+        Some(Side::Typed)
     } else {
-        empty(&pair.typed).then_some(Side::Typed)
+        empty(&pair.heard).then_some(Side::Heard)
     }
+}
+
+/// `heard` without the full stop that utter puts after a word dictated into its field: with it,
+/// the pair would only count at the end of a sentence.
+pub(crate) fn as_said(heard: &str) -> &str {
+    let heard = heard.trim();
+    let said = heard.trim_end_matches(['.', ',', '!', '?', '…', '。', '，', '！', '？']);
+    // Of "..." nothing would be left.
+    if said.is_empty() { heard } else { said }
 }
 
 /// The part of the Words page where a pair is entered.
@@ -831,7 +841,10 @@ pub fn job(click: Click) -> Job {
         Click::Press(Press::ShowFile) => Job::ShowFile,
         Click::Press(Press::Reset) => Job::Reset,
         Click::Press(Press::ShowWords) => Job::ShowWords,
-        Click::AddWord(pair) => Job::AddWord(pair),
+        Click::AddWord(pair) => Job::AddWord(words::Entry {
+            heard: as_said(&pair.heard).to_owned(),
+            typed: pair.typed,
+        }),
         Click::RemoveWord(heard) => Job::RemoveWord(heard),
         // The window itself does these, or knows which pair they are about.
         Click::Press(Press::Answer(_) | Press::Quit | Press::AddWord | Press::RemoveWord) => {

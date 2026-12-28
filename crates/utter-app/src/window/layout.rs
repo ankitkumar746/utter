@@ -556,15 +556,15 @@ impl<'a> Placer<'a> {
                 .0
         };
         let buttons = button("Remove", Look::Small).max(button("Replace", Look::Plain));
-        let heard = self.left + ROW_LEFT;
+        let typed = self.left + ROW_LEFT;
         let right = self.left + width - ROW_RIGHT;
         let gaps = 2.0 * CONTROL_GAP + ROW_GAP;
-        let side = ((right - heard - ARROW - gaps - buttons) / 2.0).floor();
-        let arrow = heard + side + CONTROL_GAP;
+        let side = ((right - typed - ARROW - gaps - buttons) / 2.0).floor();
+        let arrow = typed + side + CONTROL_GAP;
         Columns {
-            heard,
+            typed,
             arrow,
-            typed: arrow + ARROW + CONTROL_GAP,
+            heard: arrow + ARROW + CONTROL_GAP,
             side,
             right,
         }
@@ -578,16 +578,21 @@ impl<'a> Placer<'a> {
         let size = self.ruler.button(&remove);
         let mut y = top;
         for (i, pair) in pairs.iter().enumerate() {
-            if i > 0 {
-                self.put(at.heard, y, (at.right - at.heard, 1.0), Piece::Line);
+            // Another way in which utter hears the word above.
+            let again = i > 0 && pairs[i - 1].typed == pair.typed;
+            if i > 0 && !again {
+                self.put(at.typed, y, (at.right - at.typed, 1.0), Piece::Line);
             }
             let tall = |text: &str| self.ruler.text(Style::Body, text, at.side).1;
-            let (heard, typed) = (tall(&pair.heard), tall(&pair.typed));
+            let right_word = if again { "" } else { &pair.typed };
+            let (heard, typed) = (tall(&pair.heard), tall(right_word));
             let height = (heard.max(typed).max(size.1) + 2.0 * WORD_PAD).max(WORD_MIN);
             let middle = |h: f64| y + ((height - h) / 2.0).round();
-            self.text(Style::Body, &pair.heard, at.heard, middle(heard), at.side);
+            if !again {
+                self.text(Style::Body, right_word, at.typed, middle(typed), at.side);
+            }
             self.arrow(at.arrow, y, height);
-            self.text(Style::Body, &pair.typed, at.typed, middle(typed), at.side);
+            self.text(Style::Body, &pair.heard, at.heard, middle(heard), at.side);
             let button = Piece::Button(remove, pair.heard.clone());
             self.put(at.right - size.0, middle(size.1), size, button);
             y += height;
@@ -597,9 +602,9 @@ impl<'a> Placer<'a> {
 
     /// Puts the arrow between the two sides of a pair down, in the middle of `height`.
     fn arrow(&mut self, x: f64, y: f64, height: f64) {
-        let h = self.ruler.text(Style::Unit, "→", ARROW).1;
+        let h = self.ruler.text(Style::Unit, "←", ARROW).1;
         let y = y + ((height - h) / 2.0).round();
-        self.text(Style::Unit, "→", x, y, ARROW);
+        self.text(Style::Unit, "←", x, y, ARROW);
     }
 
     /// Puts the two fields for a pair down, with their button and what it would do; the y
@@ -613,11 +618,11 @@ impl<'a> Placer<'a> {
         let middle = |h: f64| y + ((height - h) / 2.0).round();
         let field = (at.side, WORD_FIELD);
         let NewWord { pair, .. } = new;
-        let heard = Piece::WordField(Side::Heard, pair.heard.clone());
-        self.put(at.heard, middle(WORD_FIELD), field, heard);
-        self.arrow(at.arrow, y, height);
         let typed = Piece::WordField(Side::Typed, pair.typed.clone());
         self.put(at.typed, middle(WORD_FIELD), field, typed);
+        self.arrow(at.arrow, y, height);
+        let heard = Piece::WordField(Side::Heard, pair.heard.clone());
+        self.put(at.heard, middle(WORD_FIELD), field, heard);
         let button = Piece::Button(new.button, String::new());
         self.put(at.right - size.0, middle(size.1), size, button);
         let y = y + height + CONTROL_GAP;
@@ -627,7 +632,7 @@ impl<'a> Placer<'a> {
         } else {
             Style::Quiet
         };
-        let y = y + self.text(style, &new.hint, at.heard, y, at.right - at.heard);
+        let y = y + self.text(style, &new.hint, at.typed, y, at.right - at.typed);
         self.background(background, top, width, y + ROW_PAD)
     }
 
@@ -806,11 +811,11 @@ impl<'a> Placer<'a> {
 
 /// Where the parts of a pair on the word list are.
 struct Columns {
-    /// The left edge of what utter hears.
-    heard: f64,
-    arrow: f64,
-    /// The left edge of what it types.
+    /// The left edge of what utter types.
     typed: f64,
+    arrow: f64,
+    /// The left edge of what it hears.
+    heard: f64,
     /// The width of each side.
     side: f64,
     /// Where the row ends.
