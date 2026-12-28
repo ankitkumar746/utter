@@ -1267,10 +1267,14 @@ async fn only_a_listed_verified_model_loads() {
             .is_some_and(|s| s.contains("not checked; run `utter models download ok`")),
         "{err}"
     );
+    // The log is written by a thread of its own, so its line may come after the state.
+    let refusals = || log_count(&h.home, "\"reason\":\"not_verified\"");
+    wait_until("the refusal in the log", || refusals() > 0).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
-        log_count(&h.home, "\"reason\":\"not_verified\""),
+        refusals(),
         1,
-        "the refusal is logged once"
+        "logged once, not at every look at the folder"
     );
     let (status, _) = transcribe(&h.home, &h.token, &wav(&[0; 16_000])).await;
     assert_eq!(status, 503, "an unverified file is never loaded");

@@ -100,7 +100,7 @@ async fn start_with(model: Option<&str>, settings: ApiSettings) -> Env {
         speed: Default::default(),
         bad: Default::default(),
         draining: Default::default(),
-        last_job: Default::default(),
+        last_jobs: Default::default(),
         dictating: std::sync::atomic::AtomicBool::new(false),
         requests: Default::default(),
     });
@@ -1303,6 +1303,34 @@ async fn status_shows_whether_the_worker_is_sandboxed() {
         r.body["sandbox"],
         serde_json::json!({"on": false, "check": "not_run"}),
         "no sandbox in these tests: {r:?}"
+    );
+}
+
+/// How long someone spoke, and when, is not for the other apps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_shows_an_app_only_its_own_last_job() {
+    let env = start("ok.gguf").await;
+    let cli = env.token.clone();
+    let app = add_client(&env, "notes");
+    let auth = |token: &str| format!("Authorization: Bearer {token}\r\n");
+    transcribe(&env, &plain_wav()).await;
+    let r = get(&env, "/v1/status", &auth(&app)).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    assert!(r.body["last_job"].is_null(), "another app's job: {r:?}");
+
+    let own = Env {
+        token: app.clone(),
+        ..env
+    };
+    transcribe(&own, &wav(&[300; 32_000])).await;
+    let r = get(&own, "/v1/status", &auth(&app)).await;
+    assert_eq!(r.body["last_job"]["audio_ms"], 2000, "its own: {r:?}");
+
+    transcribe(&own, &wav(&[300; 48_000])).await;
+    let r = get(&own, "/v1/status", &auth(&cli)).await;
+    assert_eq!(
+        r.body["last_job"]["audio_ms"], 3000,
+        "`utter status` shows the last one of all: {r:?}"
     );
 }
 

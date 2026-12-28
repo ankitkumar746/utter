@@ -1150,6 +1150,9 @@ fn run_daemon_here(launchd: bool, menu: bool) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if launchd {
+        service::shorten_error_file(&home);
+    }
     let program = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {

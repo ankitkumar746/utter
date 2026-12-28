@@ -398,7 +398,7 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
         speed: Arc::new(crate::speed::Active::default()),
         bad: crate::badjobs::BadJobs::default(),
         draining: std::sync::atomic::AtomicBool::new(false),
-        last_job: Mutex::new(None),
+        last_jobs: Default::default(),
         dictating: std::sync::atomic::AtomicBool::new(false),
         requests: Default::default(),
     });

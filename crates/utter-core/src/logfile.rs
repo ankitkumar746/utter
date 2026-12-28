@@ -563,6 +563,30 @@ fn write_line<W: Write>(w: &mut W, line: &str, broken: &mut bool) -> io::Result<
     w.write_all(line.as_bytes()).inspect_err(|_| *broken = true)
 }
 
+/// Shortens a file that others append to (launchd's `stderr.log`) to about its last `keep`
+/// bytes, from the start of a line, once it is over `max`. Whether it did. Programs that
+/// have it open must append (`O_APPEND`), or their next write leaves a hole.
+pub fn shorten(path: &Path, max: u64, keep: u64) -> io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() <= max {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::Start(meta.len().saturating_sub(keep)))?;
+    let mut last = Vec::new();
+    (&mut file).take(keep).read_to_end(&mut last)?;
+    let line = last.iter().position(|&b| b == b'\n').map_or(0, |i| i + 1);
+    file.set_len(0)?;
+    file.write_all(&last[line..])?;
+    Ok(true)
+}
+
 /// Opens the log for appending, never through a link (which could send log lines into
 /// some other file).
 fn open_log(path: &Path) -> io::Result<File> {
@@ -841,6 +865,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_long_error_file_keeps_its_last_whole_lines() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("stderr.log");
+        let text: String = (0..1000).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(&path, &text).expect("write");
+        // launchd's descriptor, open all along.
+        let mut open = OpenOptions::new().append(true).open(&path).expect("open");
+        assert!(!shorten(&path, text.len() as u64, 100).expect("not over"));
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), text);
+
+        assert!(shorten(&path, 1000, 100).expect("shorten"));
+        open.write_all(b"after\n").expect("write");
+        let now = std::fs::read_to_string(&path).expect("read");
+        assert!(now.starts_with("line 9"), "a whole line: {now:?}");
+        assert!(now.ends_with("line 999\nafter\n"), "{now:?}");
+        assert!(now.len() <= 106);
+
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&path, &link).expect("link");
+        assert!(shorten(&link, 1, 1).is_err(), "never through a link");
     }
 
     #[test]

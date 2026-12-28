@@ -459,10 +459,8 @@ async fn dictate(
         error
     })?;
     let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    *app.last_job
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-        Some((info.duration_ms, ms, std::time::Instant::now()));
+    app.last_jobs
+        .ended(&utter_core::clients::reserved(), info.duration_ms, ms);
     // Finishing live words says nothing about the speed of a full pass.
     if !was_live
         && app

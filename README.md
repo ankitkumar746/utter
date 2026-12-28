@@ -114,8 +114,7 @@ Hold **Right Option** and speak; let go and utter types the text.
 - utter keeps getting a name wrong? Put it on your [word list](docs/guide.md#your-word-list), in
   the window under **Words**.
 - Sounds say when it is listening, when it stops, and when something went wrong.
-- utter does not start recording in a password field. In tap mode it also stops if one takes
-  focus.
+- utter does not start recording in a password field, and stops if one takes focus.
 - To type, utter pastes the text and puts your clipboard back half a second later.
   `utter config set dictation_output clipboard` only copies it instead.
 
