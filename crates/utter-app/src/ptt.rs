@@ -157,6 +157,19 @@ impl Ptt {
         self.state = State::Idle;
     }
 
+    /// Ends a dictation whose key or tap has not ended it. True: it was one, and is to be
+    /// typed. False: not yet a dictation, or nothing records. A key still held is waited
+    /// for, so its release starts and ends nothing.
+    pub fn cut(&mut self) -> bool {
+        let next = match self.state {
+            State::Held { .. } => State::WaitRelease,
+            State::Latched { .. } => State::Idle,
+            _ => return false,
+        };
+        self.state = next;
+        true
+    }
+
     /// Feeds one input with macOS's counts when it happened; returns the actions, in order.
     pub fn on(&mut self, input: Input, counts: Counts, now: Instant) -> Vec<Action> {
         let watched = match self.state {
