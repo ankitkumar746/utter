@@ -41,8 +41,8 @@ pub struct Entry {
     pub licence: &'static str,
     /// Where to read the licence.
     pub licence_url: &'static str,
-    /// The languages it writes in utter (speech models). Some know more of them, but utter
-    /// cannot be told yet which one you speak.
+    /// The languages utter is tested with it in (speech models). Some know more of them: an
+    /// app that asks for one of those gets it.
     pub languages: &'static [&'static str],
     /// Whether it uses vocabulary hints.
     pub hints: bool,
@@ -59,15 +59,15 @@ pub struct Entry {
     pub in_setup: bool,
     /// Memory in use while this model is loaded, in MB, rounded up: the graphics
     /// memory it holds (macOS counts it as wired, not in the worker's footprint) plus the
-    /// worker's peak footprint. Measured 2026-12-06 (blueprints research note).
+    /// worker's peak footprint. Measured with `just golden` (blueprints research notes).
     pub memory_mb: u32,
     /// The part of `memory_mb` the graphics processor holds while loaded (wired memory,
-    /// not in the worker's footprint), in MB. Measured 2026-12-06.
+    /// not in the worker's footprint), in MB.
     pub graphics_mb: u32,
     /// Engine versions it was tested with (`utter_engine::ENGINE_VERSION`).
     pub engines: &'static [&'static str],
     /// Words wrong per thousand on the public golden clips (`just golden`; 13 is 1.3%),
-    /// with the first engine in `engines`; `None` until measured. Measured 2026-12-07.
+    /// with the first engine in `engines`; `None` until measured.
     pub words_wrong_per_mille: Option<u16>,
 }
 
@@ -224,7 +224,7 @@ pub const LIST: &[Entry] = &[
         memory_mb: 400,
         graphics_mb: 0,
         engines: ENGINES,
-        words_wrong_per_mille: Some(37),
+        words_wrong_per_mille: Some(41),
     },
     Entry {
         id: SILENCE,
@@ -277,6 +277,11 @@ pub const LIST: &[Entry] = &[
         words_wrong_per_mille: None,
     },
 ];
+
+/// Megabytes as Finder shows them (1,000,000 bytes, rounded).
+pub fn mb(bytes: u64) -> u64 {
+    bytes.saturating_add(500_000) / 1_000_000
+}
 
 /// The listed entry with this ID.
 pub fn find(id: &str) -> Option<&'static Entry> {
@@ -339,6 +344,8 @@ mod tests {
                     "gguf"
                 };
                 assert_eq!(e.file, format!("{}.{ending}", e.id));
+                assert_eq!(e.on_cpu, e.repo == TINY_REPO, "{}", e.id);
+                assert_eq!(e.needs_silence, e.repo == TINY_REPO, "{}", e.id);
                 assert!(!e.name.is_empty() && !e.about.is_empty(), "{}", e.id);
                 assert_eq!(e.on_cpu, e.graphics_mb == 0, "{}", e.id);
                 assert!(!e.languages.is_empty() && e.memory_mb > 0, "{}", e.id);
@@ -381,6 +388,11 @@ mod tests {
             ]
         );
         assert_eq!(in_setup(LIST).next(), Some(default_model()));
+    }
+
+    #[test]
+    fn sizes_are_rounded() {
+        assert_eq!([527_797_280, 731_357_568, 499_999].map(mb), [528, 731, 0]);
     }
 
     #[test]

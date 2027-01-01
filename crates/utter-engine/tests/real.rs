@@ -579,6 +579,12 @@ fn every_other_model_that_is_here_does_what_the_list_says() {
         let t = engine.transcribe(&sentence, &opts(true)).expect("sentence");
         let wrong = wer(SENTENCE, &t.raw);
         assert!(wrong <= 0.2, "{}: {wrong:.2} for {:?}", e.id, t.raw);
+        // Cut off in the middle of a sentence: no dots for what was not said.
+        let cut = &sentence[..sentence.len() / 2];
+        let t = engine
+            .transcribe(cut, &opts(true))
+            .expect("half a sentence");
+        assert!(!t.raw.contains("..."), "{}: {:?}", e.id, t.raw);
 
         let start = Instant::now();
         let t = engine.transcribe(&long, &opts(true)).expect("long");
@@ -592,6 +598,9 @@ fn every_other_model_that_is_here_does_what_the_list_says() {
             score.words
         );
         assert!(!t.incomplete, "{}", e.id);
+        assert!(t.gaps.is_empty(), "{}: {:?}", e.id, t.gaps);
+        let dots = t.raw.matches("...").count();
+        assert_eq!(dots, 0, "{}: dots nobody said", e.id);
         assert!(score.rate() < 0.08, "{}: {:.3}", e.id, score.rate());
 
         if e.live {

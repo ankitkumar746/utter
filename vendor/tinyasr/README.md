@@ -9,5 +9,12 @@ The library that runs the TinyASR speech model, by its authors, under the Apache
 - Why a copy: the version on crates.io (0.1.0) cannot read today's model files, and the
   repository is more than 1 GB, which everyone who builds utter would have to download.
 
-To update: replace `src/` and `LICENSE` from a newer commit, change the commit above, and run
-`just check`. Once crates.io has a version that reads the models, use that and delete this folder.
+To update: replace `src/` and `LICENSE` from a newer commit, read what changed, change the
+commit above and in `Cargo.toml`'s version, write the new checksums, and run `just check`:
+
+```sh
+cd vendor/tinyasr
+LC_ALL=C; shasum -a 256 $(find Cargo.toml LICENSE src -type f | sort) > SHA256SUMS
+```
+
+Once crates.io has a version that reads the models, use that and delete this folder.

@@ -233,7 +233,7 @@ preview`, to see your words in the capsule while you speak:
 
 - Not every [model](#models) can do this. With one that cannot, you see the bars, and your
   dictation works as with `off`.
-- In utter's own test of the recommended model (1,148 words of public recordings), 1.8% of live words came out wrong,
+- In utter's own test of the recommended model (public recordings), 1.8% of live words came out wrong,
   against 1.1% for the accurate text: about 60% more mistakes. Your own speech may do better or worse. The menu says so before it turns
   `paste` on, until you tick "Don't show this again".
 - The first words come after about two seconds, later if the model is still loading.
@@ -599,14 +599,15 @@ utter models remove <model>       # delete a model you no longer use (not the ac
 |---|---|---|---|---|
 | **Parakeet Unified** (recommended)<br>`parakeet-unified-en-0.6b-Q8_0` | 731 MB | about 1 GB | 1.3% | yes |
 | **Parakeet Unified, small**<br>`parakeet-unified-en-0.6b-Q4_K_M` | 477 MB | about 720 MB | 1.3% | yes |
-| **Cohere Transcribe 2 Nano**<br>`cohere-transcribe-2.0-nano-Q8_0` | 527 MB | about 800 MB | 1.4% | no |
-| **Granite Speech 5**<br>`granite-speech-5.0-470m-turboctc-Q8_0` | 505 MB | about 800 MB | 3.5% | no |
-| **TinyASR**<br>`tinyasr-en-ru-uk` | 33 MB | about 400 MB | 3.7% | yes |
+| **Cohere Transcribe 2 Nano**<br>`cohere-transcribe-2.0-nano-Q8_0` | 528 MB | about 800 MB | 1.4% | no |
+| **Granite Speech 5**<br>`granite-speech-5.0-470m-turboctc-Q8_0` | 506 MB | about 800 MB | 3.5% | no |
+| **TinyASR**<br>`tinyasr-en-ru-uk` | 33 MB | about 400 MB | 4.1% | yes |
 
-- utter uses all of them for English only, also those that know more languages.
+- utter uses all of them for English, also those that know more languages. Only an app that
+  asks for another language gets it, if the model knows it; utter is not tested with those.
 - Cohere Transcribe 2 Nano sets commas and full stops best. Granite Speech 5 writes none.
 - TinyASR runs on the processor, not the graphics processor. It is the one for a Mac with
-  little memory to spare.
+  little memory to spare. Of an app's word hints it uses the first 64, and none for live words.
 - The test clips are short, clear public recordings (1,159 words); your own voice may do
   better or worse.
 

@@ -235,7 +235,7 @@ pub(super) fn languages(entry: &Entry) -> String {
 
 /// A size as people read it: "731 MB", "1.2 GB".
 pub(super) fn mb(bytes: u64) -> String {
-    let mb = bytes / 1_000_000;
+    let mb = models::mb(bytes);
     if mb < 1000 {
         return format!("{mb} MB");
     }

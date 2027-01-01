@@ -77,9 +77,10 @@ Every test runs headless (tests use their own `UTTER_HOME`).
 - Menu texts are fixed per state (`menu::view`); the menu is changed only where a value
   changed (`menu::changes`). The icons are `crates/utter-app/assets/menu-*.png`, drawn by
   `python3 packaging/icon/draw.py --menu <dir>`.
-- Unsafe code: `crates/utter/tests/no_unsafe.rs` allows it only in `peer.rs`,
-  `memory.rs` and `utter-app/src/macos/keyboard_layout.rs` (Carbon's layout lookup for
-  ⌘V), and bans the objc2 macros that hide it (plan C10).
+- Unsafe code: `crates/utter/tests/no_unsafe.rs` allows it only in the files it lists, each
+  with its reason, and bans the objc2 macros that hide it (plan C10). `vendor/` holds code by
+  others, which has unsafe code of its own: the same test pins every file of it by its checksum
+  (`vendor/tinyasr/SHA256SUMS`).
 
 ## Dictation
 

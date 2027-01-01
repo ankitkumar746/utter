@@ -1,7 +1,7 @@
 # utter's own manifest for this copy; see README.md. The sources are unchanged.
 [package]
 name = "tinyasr"
-version = "0.1.0"
+version = "0.1.0+caecfc0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Lightweight speech recognition with quantized INT4 models"

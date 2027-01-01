@@ -11,8 +11,8 @@ use tinyasr::{DEFAULT_BEAM, Event, Files, Models, Options, Session, Transcriptio
 use tinyasr::{Vad, VadState};
 use utter_core::verified::FileCheck;
 
-use crate::job::{self, Able, Hear, MIN_SILENCE_MS, SPEECH_PAD_MS, Told, to_f32};
-use crate::prep::Heard;
+use crate::job::{self, Able, Hear, MIN_SILENCE_MS, SPEECH_PAD_MS, Told, stopped_early, to_f32};
+use crate::prep::{Heard, Said, in_a_row};
 use crate::{
     Engine, EngineError, EngineInfo, JobOptions, LiveEnd, LiveInput, LiveIo, LoadSpec, Transcript,
     WorkerText,
@@ -68,22 +68,28 @@ fn unpack(path: &Path, check: Option<&FileCheck>) -> Result<Vec<u8>, EngineError
     .map_err(|e| load_error(e.to_string()))?;
     let mut bytes = Vec::new();
     flate2::read::GzDecoder::new(file.take(MAX_BYTES))
-        .take(MAX_BYTES)
+        .take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| load_error(e.to_string()))?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(load_error("its file is too large"));
+    }
     Ok(bytes)
 }
 
 /// The words as text.
 fn join<'a>(words: impl IntoIterator<Item = &'a Word>) -> String {
-    let mut text = String::new();
-    for word in words {
-        if !text.is_empty() && !word.join {
-            text.push(' ');
-        }
-        text.push_str(&word.text);
+    in_a_row(words.into_iter().map(|w| (w.text.as_str(), w.join)))
+}
+
+/// The library ends a recording with "..." where it thinks the speaker had more to say. Nobody
+/// said that: a full stop, as the other models write.
+fn no_dots(last: Option<&mut Word>) {
+    if let Some(word) = last
+        && let Some(text) = word.text.strip_suffix("...")
+    {
+        word.text = format!("{text}.");
     }
-    text
 }
 
 /// The stretches of speech, in samples, from how likely each step of [`STEP`] samples is
@@ -116,8 +122,15 @@ fn stretches(likely: &[f32], len: usize) -> Vec<(usize, usize)> {
     out
 }
 
-impl Hear for Loaded {
-    fn hear(&mut self, piece: &[f32], told: &Told) -> Result<Heard, EngineError> {
+impl Loaded {
+    /// Every word of `audio`. The library hears it a sentence at a time, at most 20 seconds,
+    /// and `stopped` is asked before each.
+    fn words(
+        &self,
+        audio: &[f32],
+        told: &Told,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Vec<Word>, EngineError> {
         let language = told.language.as_deref().unwrap_or_default();
         let mut job = Transcription::new(&self.models, language, DEFAULT_BEAM)
             .map_err(|e| EngineError::Internal(WorkerText::new(e)))?;
@@ -125,14 +138,44 @@ impl Hear for Loaded {
             let hints: Vec<&str> = told.hints.iter().map(String::as_str).collect();
             job.set_context_phrases(&hints, 0.0);
         }
-        job.push(piece);
+        job.push(audio);
         job.finish();
-        let words: Vec<Word> = job.by_ref().flatten().collect();
+        let mut words = Vec::new();
+        loop {
+            if stopped() {
+                return Err(stopped_early());
+            }
+            match job.next() {
+                Some(more) => words.extend(more),
+                None => break,
+            }
+        }
+        no_dots(words.last_mut());
+        Ok(words)
+    }
+}
+
+impl Hear for Loaded {
+    fn hear(&mut self, piece: &[f32], told: &Told) -> Result<Heard, EngineError> {
         Ok(Heard {
-            text: join(&words),
-            language: None,
-            incomplete: false,
+            text: join(&self.words(piece, told, &|| false)?),
+            ..Heard::default()
         })
+    }
+
+    fn hear_long(
+        &mut self,
+        audio: &[f32],
+        told: &Told,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Option<Vec<Said>>, EngineError> {
+        let words = self.words(audio, told, stopped)?;
+        let said = words.into_iter().map(|word| Said {
+            at: (word.start.max(0.0) * 16_000.0) as usize,
+            text: word.text,
+            join: word.join,
+        });
+        Ok(Some(said.collect()))
     }
 
     fn speech_in(&mut self, audio: &[f32]) -> Option<Vec<(usize, usize)>> {
@@ -255,6 +298,10 @@ impl Engine for TinyAsr {
                 }
                 LiveInput::Finish => {
                     shown.take(session.finish());
+                    no_dots(match shown.rest.is_empty() {
+                        true => shown.fixed.last_mut(),
+                        false => shown.rest.last_mut(),
+                    });
                     return Ok(LiveEnd::Finished(Transcript {
                         raw: shown.text(),
                         lang: language,
@@ -306,6 +353,21 @@ mod tests {
             tail: vec![word("Next", false), word(",", true)],
         }]);
         assert_eq!(shown.text(), "Hello. Next,");
+    }
+
+    #[test]
+    fn a_recording_does_not_end_in_dots() {
+        for (written, kept) in [("on...", "on."), ("on.", "on."), ("on?", "on?")] {
+            let mut word = word(written, false);
+            no_dots(Some(&mut word));
+            assert_eq!(word.text, kept);
+        }
+    }
+
+    #[test]
+    fn the_version_utter_tells_is_the_librarys() {
+        let told = format!("tinyasr {}", tinyasr::version());
+        assert!(crate::ENGINE_VERSION.ends_with(&told), "{told}");
     }
 
     #[test]

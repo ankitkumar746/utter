@@ -289,11 +289,16 @@ impl<O: Outside> RealDaemon<O> {
         if matches!(action, Action::ChooseModel(_)) && lock(&self.now).getting.is_some() {
             return Err("utter is downloading a model. Cancel that first.".into());
         }
+        let shown = self.model_to_get().map(|e| e.id);
         self.keep_progress(|p| match action {
             Action::Back => p.step = p.step.back().unwrap_or(p.step),
             Action::Later(what) => p.leave(what),
             Action::ChooseModel(id) => p.choose(id),
-            Action::Accept(on) => p.accepted = on,
+            Action::Accept(on) => {
+                // For the model on screen, also if the settings name another one later.
+                p.model = p.model.or(shown);
+                p.accepted = on;
+            }
             Action::AtLoginLater(on) => p.login = on,
             _ => {}
         })
@@ -468,6 +473,16 @@ mod tests {
         d.act(Action::Next).expect("model");
         let config = load_config(&d.home.config_file()).expect("valid");
         assert_eq!(config.model.expect("chosen").as_str(), "m-other");
+    }
+
+    #[test]
+    fn the_tick_holds_for_the_model_that_was_on_screen() {
+        let (_dir, mut d) = new_mac(all());
+        at_the_model(&mut d);
+        d.act(Action::Accept(true)).expect("ticked");
+        std::fs::write(d.home.config_file(), "model = \"m-other\"\n").expect("changed elsewhere");
+        let setup = d.setup_state().expect("setup");
+        assert_eq!((setup.model, setup.progress.accepted), ("m-small", true));
     }
 
     #[test]

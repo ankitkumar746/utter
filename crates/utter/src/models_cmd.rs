@@ -74,10 +74,7 @@ fn compatible(engine: &str, e: &Entry) -> Result<(), CmdError> {
     }
 }
 
-/// Megabytes as Finder shows them (1,000,000 bytes, rounded).
-pub(crate) fn mb(bytes: u64) -> u64 {
-    bytes.saturating_add(500_000) / 1_000_000
-}
+pub(crate) use utter_core::models::mb;
 
 /// A listed model's state on this Mac.
 struct State {
@@ -359,13 +356,21 @@ pub fn use_model(ctx: &mut Ctx<'_>, id: &str) -> Result<(), CmdError> {
     Ok(())
 }
 
+/// Whether `e` can be used: its checked file is here, and so is the silence detector's if the
+/// model does not load without it.
+pub(crate) fn is_ready(home: &UtterHome, list: &[Entry], e: &Entry) -> bool {
+    let silence =
+        || models::silence_for(list, e).is_some_and(|silence| download::is_verified(home, silence));
+    download::is_verified(home, e) && (!e.needs_silence || silence())
+}
+
 /// Makes a downloaded model the active one.
 pub fn activate(ctx: &Ctx<'_>, id: &str) -> Result<(), CmdError> {
     let e = speech(ctx.list, id)?;
     compatible(ctx.engine, e)?;
     // Nothing removes or replaces the file between this check and the switch.
     let _hold = download::hold(ctx.home)?;
-    if !download::is_verified(ctx.home, e) {
+    if !is_ready(ctx.home, ctx.list, e) {
         return Err(CmdError(format!(
             "'{id}' is not downloaded (or changed since); run `utter models download {id}`"
         )));
@@ -382,19 +387,24 @@ pub fn remove(ctx: &mut Ctx<'_>, id: &str) -> Result<(), CmdError> {
             "'{id}' is the active model; switch first with `utter models use <other>`"
         )));
     }
+    let chosen = active(ctx.home)?.and_then(|id| ctx.list.iter().find(|m| m.id == id));
+    let its_user = chosen.filter(|m| m.silence == Some(e.id));
+    if let Some(chosen) = its_user.filter(|m| m.needs_silence) {
+        return Err(CmdError(format!(
+            "'{}', the active model, needs '{id}'; switch first with `utter models use <other>`",
+            chosen.id
+        )));
+    }
     if !download::remove(ctx.home, e)? {
         writeln!(ctx.out, "{id}: was not downloaded")?;
         return Ok(());
     }
     writeln!(ctx.out, "{id}: removed")?;
-    let chosen = active(ctx.home)?.and_then(|id| ctx.list.iter().find(|m| m.id == id));
-    if let Some(chosen) = chosen.filter(|m| m.silence == Some(e.id)) {
-        let what = if chosen.needs_silence {
-            "Your model does not work"
-        } else {
-            "Recordings are no longer trimmed"
-        };
-        writeln!(ctx.out, "{what} until it is downloaded again.")?;
+    if its_user.is_some() {
+        writeln!(
+            ctx.out,
+            "Recordings are no longer trimmed until it is downloaded again."
+        )?;
     }
     Ok(())
 }
@@ -702,6 +712,45 @@ pub(crate) mod tests {
         assert!(r.result.is_ok());
         assert!(r.out.contains("no longer trimmed"));
         assert!(!home.models_dir().join("vad.bin").exists());
+    }
+
+    /// The test list with models that do not load without their silence detector.
+    pub(crate) fn needy_list() -> Vec<Entry> {
+        let mut list = test_list();
+        for e in list.iter_mut().filter(|e| e.kind == Kind::Speech) {
+            e.needs_silence = true;
+        }
+        list
+    }
+
+    #[test]
+    fn a_model_that_needs_its_silence_detector_is_never_active_without_it() {
+        let base = server();
+        let (_d, home) = home();
+        let list = needy_list();
+        run(&home, &list, "", false, &base, |c| {
+            download(c, Some("m-small"), true)
+        })
+        .result
+        .expect("download");
+        let r = run(&home, &list, "", false, &base, |c| remove(c, "vad"));
+        assert!(r.result.is_ok(), "no model is active");
+        let r = run(&home, &list, "", false, &base, |c| use_model(c, "m-small"));
+        assert!(
+            r.result
+                .is_err_and(|e| e.0.contains("utter models download m-small"))
+        );
+        run(&home, &list, "", false, &base, |c| {
+            download(c, Some("m-small"), true)
+        })
+        .result
+        .expect("download again");
+        run(&home, &list, "", false, &base, |c| use_model(c, "m-small"))
+            .result
+            .expect("use");
+        let r = run(&home, &list, "", false, &base, |c| remove(c, "vad"));
+        assert!(r.result.is_err_and(|e| e.0.contains("needs 'vad'")));
+        assert!(home.models_dir().join("vad.bin").exists());
     }
 
     #[test]

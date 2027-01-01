@@ -326,7 +326,7 @@ fn four_models_are_offered_and_the_first_is_picked() {
     assert_eq!(offered(&shown(&f)), all);
     let s = words(&shown(&f));
     assert!(
-        s.contains("527 MB to download") && s.contains("No live words"),
+        s.contains("528 MB to download") && s.contains("No live words"),
         "{s}"
     );
     // One that is only in Settings stays to be seen when it is the one in use.
