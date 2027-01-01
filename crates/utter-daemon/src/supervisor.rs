@@ -445,7 +445,7 @@ enum Request {
     SelfTest {
         jobs: Vec<Job>,
         permit: Permit,
-        reply: Reply<Vec<JobResult>>,
+        reply: Reply<Option<Vec<JobResult>>>,
     },
     FailSelfTest(oneshot::Sender<()>),
     Shutdown(oneshot::Sender<()>),
@@ -704,8 +704,10 @@ impl Supervisor {
     }
 
     /// Runs the self-test's jobs one after another with the model loaded first, while
-    /// health says `loading` and other jobs are refused with `NotReady(Loading)`.
-    pub async fn self_test(&self, jobs: Vec<Job>) -> Result<Vec<JobResult>, JobError> {
+    /// health says `loading` and other jobs are refused with `NotReady(Loading)`. `None`:
+    /// stopped because a dictation wants the model. That stays loaded, except on a Mac so busy
+    /// that the worker does not stop in time ([`HANG_UP_WAIT`]).
+    pub async fn self_test(&self, jobs: Vec<Job>) -> Result<Option<Vec<JobResult>>, JobError> {
         let permit = self.admit()?;
         let (reply, answer) = oneshot::channel();
         self.send(Request::SelfTest {
@@ -1355,7 +1357,7 @@ impl Owner {
                 permit,
                 reply,
             } => {
-                let result = self.self_test(&jobs).await;
+                let result = self.self_test(&jobs, &permit).await;
                 self.publish();
                 drop(permit);
                 let _ = reply.send(result);
@@ -1762,33 +1764,46 @@ impl Owner {
         result
     }
 
-    /// The self-test: each job in turn, state `loading` throughout.
-    async fn self_test(&mut self, jobs: &[Job]) -> Result<Vec<JobResult>, JobError> {
+    /// The self-test: each job in turn, state `loading` throughout. `None` if it gave way.
+    async fn self_test(
+        &mut self,
+        jobs: &[Job],
+        permit: &Permit,
+    ) -> Result<Option<Vec<JobResult>>, JobError> {
         if let Some(reason) = self.error {
             return Err(JobError::NotReady(NotReadyWhy::Error(reason)));
         }
         self.loading = true;
         self.publish();
         let mut results = Vec::with_capacity(jobs.len());
-        let mut outcome = Ok(());
+        let mut outcome = Ok(true);
         for job in jobs {
-            // Nobody waits on this reply; keeping its receiver means "not cancelled".
-            let (mut reply, _keep) = oneshot::channel();
-            match self.serve(job, &mut reply).await {
+            // Nobody waits on this reply; dropping its receiver stops the job.
+            let (mut reply, keep) = oneshot::channel();
+            let give_way = async {
+                permit.wanted().await;
+                drop(keep);
+                std::future::pending::<std::convert::Infallible>().await
+            };
+            let served = tokio::select! {
+                served = self.serve(job, &mut reply) => served,
+                never = give_way => match never {},
+            };
+            match served {
                 Some(Ok(result)) => results.push(result),
                 Some(Err(e)) => {
                     outcome = Err(e);
                     break;
                 }
                 None => {
-                    outcome = Err(JobError::Failed(FailCause::Crashed));
+                    outcome = Ok(false);
                     break;
                 }
             }
         }
         self.loading = false;
         self.publish();
-        outcome.map(|()| results)
+        outcome.map(|finished| finished.then_some(results))
     }
 
     /// Starts a worker if none runs, then loads the model. Returns the load time.

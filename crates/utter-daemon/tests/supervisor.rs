@@ -1062,6 +1062,7 @@ async fn self_test_runs_its_jobs_while_loading_and_refuses_others() {
         Err(JobError::NotReady(NotReadyWhy::Loading))
     ));
     let results = task.await.expect("join").expect("self-test");
+    let results = results.expect("nothing stopped it");
     assert_eq!(results.len(), 2);
     assert_eq!(results[1].transcript.raw, "fake transcript of 1000 ms");
     assert!(results[0].compute_ms >= 300, "{}", results[0].compute_ms);

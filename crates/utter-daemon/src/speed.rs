@@ -43,8 +43,10 @@ pub struct SelfTestRecord {
     pub build: String,
     /// The model file it ran on (size and change time), so a replaced file is tested again.
     pub model_file: String,
-    /// Seconds of compute per second of audio on the long run.
-    pub long_rate: f64,
+    /// Seconds of compute per second of audio on the long run. `None`: the words were
+    /// right, but the Mac was too busy to measure.
+    #[serde(default)]
+    pub long_rate: Option<f64>,
 }
 
 /// One model's speed file.
@@ -81,7 +83,8 @@ impl SpeedRecord {
         let floor = self
             .self_test
             .as_ref()
-            .map(|t| t.long_rate * SPREAD)
+            .and_then(|t| t.long_rate)
+            .map(|rate| rate * SPREAD)
             .filter(|f| f.is_finite() && *f > 0.0);
         let base = if self.samples.len() >= ENOUGH {
             p90(&self.samples)
@@ -96,6 +99,13 @@ impl SpeedRecord {
         self.self_test
             .as_ref()
             .is_none_or(|t| t.build != build || t.model_file != model_file)
+    }
+
+    /// Whether some build of utter has passed the self-test on this model file here.
+    pub fn has_passed(&self, model_file: &str) -> bool {
+        self.self_test
+            .as_ref()
+            .is_some_and(|t| t.model_file == model_file)
     }
 }
 
@@ -204,7 +214,7 @@ mod tests {
             self_test: Some(SelfTestRecord {
                 build: "b".into(),
                 model_file: "m".into(),
-                long_rate,
+                long_rate: Some(long_rate),
             }),
         }
     }
@@ -291,6 +301,24 @@ mod tests {
         assert!(r.needs_self_test("b2", "m"));
         assert!(r.needs_self_test("b", "m2"));
         assert!(SpeedRecord::default().needs_self_test("b", "m"));
+        assert!(r.has_passed("m") && !r.has_passed("m2"));
+        assert!(!SpeedRecord::default().has_passed("m"));
+    }
+
+    #[test]
+    fn a_pass_without_a_measure_counts_but_plans_nothing() {
+        let mut r = tested(0.05);
+        r.self_test.as_mut().expect("test").long_rate = None;
+        assert!(!r.needs_self_test("b", "m"));
+        assert_eq!(r.speed(), SpeedRecord::default().speed());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p = dir.path().join("speed-x.json");
+        save(&p, &r).expect("save");
+        assert_eq!(load(&p), r);
+        // A file from before, where it was always a number.
+        let old = br#"{"samples":[],"self_test":{"build":"b","model_file":"m","long_rate":0.05}}"#;
+        std::fs::write(&p, old).expect("old");
+        assert_eq!(load(&p), tested(0.05));
     }
 
     #[test]

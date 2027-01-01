@@ -133,9 +133,63 @@ pub fn judge(clips: &Clips, results: &[JobResult]) -> Verdict {
 /// Word error rate of `hyp` against `reference` (shared with the golden set).
 pub use utter_core::wer::wer;
 
+/// The self-test that is going on, for everyone who shows it.
+#[derive(Debug, Default)]
+pub struct Checking {
+    now: std::sync::Mutex<Option<Check>>,
+}
+
+/// What [`Checking`] tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Check {
+    /// When it began.
+    pub since: std::time::Instant,
+    /// This model file never passed here: dictation waits for the result. Otherwise the
+    /// test gives way to a dictation.
+    pub first: bool,
+}
+
+impl Checking {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Check>> {
+        self.now
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The self-test going on now.
+    pub fn now(&self) -> Option<Check> {
+        *self.lock()
+    }
+
+    /// One begins.
+    pub fn begin(&self, first: bool) -> Check {
+        let since = std::time::Instant::now();
+        *self.lock().insert(Check { since, first })
+    }
+
+    /// `check` is over, however it ended. The next one may have begun already.
+    pub fn end(&self, check: Check) {
+        let mut now = self.lock();
+        if *now == Some(check) {
+            *now = None;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_end_of_one_test_does_not_hide_the_next() {
+        let checking = Checking::default();
+        let old = checking.begin(true);
+        let new = checking.begin(true);
+        checking.end(old);
+        assert_eq!(checking.now(), Some(new));
+        checking.end(new);
+        assert_eq!(checking.now(), None);
+    }
     use utter_core::types::Transcript;
 
     fn wav(seconds: usize) -> Arc<[u8]> {

@@ -47,6 +47,9 @@ pub struct AppStatus {
     pub loaded: bool,
     /// The model is being loaded ahead of a dictation.
     pub warming: bool,
+    /// The self-test is going on. `Some(true)`: this model was never tested here, and
+    /// dictation waits for the result; otherwise the test gives way to a dictation.
+    pub checking: Option<bool>,
     /// The worker runs in its sandbox (the menu warns when it does not).
     pub sandbox_on: bool,
     /// The dictation settings, as applied.

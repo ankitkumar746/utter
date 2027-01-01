@@ -115,6 +115,12 @@ utter yourself, in the folder you cloned, run `git pull && ./install.sh`, and ch
 **Update**. It asks for the signing password, and restarts utter if it is running. If the update fails, the utter you
 had stays.
 
+**The check of the speech model:** utter tests a model on two built-in clips when it is new on
+your Mac, and once after each update. This usually takes less than half a minute, longer while
+the Mac is busy. Dictation waits for the test of a new model; after an update it does not: the
+test stops when you press the key, and runs later. Going back to a model that was tested does
+not test it again.
+
 **Removing:** run `utter uninstall`. It lists what goes and asks once. Then it removes the
 login service, the permissions you gave utter, the app, the `utter` command, and `~/.utter`
 (models, tokens, settings and kept recordings), and the caches and preferences macOS keeps

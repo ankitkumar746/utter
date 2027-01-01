@@ -356,6 +356,29 @@ fn the_state_row_says_what_utter_can_do_now() {
 }
 
 #[test]
+fn the_check_of_the_model_says_what_it_means_for_dictation() {
+    let mut f = facts(&format!("model = \"{BIG}\""));
+    let name = utter_core::models::find(BIG).expect("listed").name;
+    let mut at = |first, long| {
+        f.state.unready = Some(Unready::Checking { first, long });
+        let v = view(&f, Section::General);
+        assert!(v.status.running);
+        assert_eq!(v.status.detail, "Checking the model…");
+        let general = words(&v.page);
+        let page = view(&f, Section::Model).page;
+        assert_eq!(row(&page, name).control, Control::Spinner, "not in use yet");
+        (general, words(&page))
+    };
+    for (first, long) in [(true, false), (true, true), (false, false), (false, true)] {
+        for text in <[String; 2]>::from(at(first, long)) {
+            assert_eq!(text.contains("Dictation is off"), first, "{text}");
+            assert_eq!(text.contains("You can dictate"), !first, "{text}");
+            assert_eq!(text.contains("Your Mac seems busy"), long, "{text}");
+        }
+    }
+}
+
+#[test]
 fn another_build_running_is_told() {
     let mut f = facts("");
     f.state.other_build = Some("1.0.7".into());

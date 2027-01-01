@@ -130,6 +130,27 @@ pub(super) fn trouble(text: String) -> Item {
     }
 }
 
+/// What the test of the model means for the user.
+pub(super) fn checking(first: bool, long: bool) -> &'static str {
+    match (first, long) {
+        (true, false) => {
+            "Checking the speech model. Dictation is off until that is done, usually in less than \
+             half a minute."
+        }
+        (true, true) => {
+            "Your Mac seems busy: checking the speech model takes longer than usual. Dictation is \
+             off until that is done."
+        }
+        (false, false) => {
+            "Checking the speech model after an update. You can dictate: the check then waits."
+        }
+        (false, true) => {
+            "Your Mac seems busy: checking the speech model takes longer than usual. You can \
+             dictate: the check then waits."
+        }
+    }
+}
+
 /// The window for `facts` with `section` chosen.
 pub fn view(facts: &Facts, section: Section) -> View {
     let (title, detail) = match facts.state.run {
@@ -138,6 +159,7 @@ pub fn view(facts: &Facts, section: Section) -> View {
             match &facts.state.unready {
                 Some(Unready::Trouble(_)) => "It cannot transcribe",
                 Some(Unready::Loading) => "Getting ready…",
+                Some(Unready::Checking { .. }) => "Checking the model…",
                 None if model_loaded => "Model loaded",
                 None => "Model not loaded",
             },
@@ -319,6 +341,9 @@ impl Pages<'_> {
             }
             (Run::Running { .. }, Some(Unready::Loading)) => {
                 "It is getting the speech model ready. This can take half a minute."
+            }
+            (Run::Running { .. }, Some(Unready::Checking { first, long })) => {
+                checking(*first, *long)
             }
             (Run::Running { .. }, None) if config.dictation => {
                 "Ready to dictate. Stop turns dictation off until you start utter again."
@@ -579,6 +604,7 @@ impl Pages<'_> {
             Disk::Missing => one(Button::act("Download", Action::Download(entry.id))),
             Disk::Getting(_) => one(Button::act("Cancel", Action::StopDownload)),
             Disk::Checking => Control::Spinner,
+            Disk::Here if on && self.getting_ready() => Control::Spinner,
             Disk::Here if on => Control::Badge(Mark::Good, "In use".into()),
             Disk::Here => one(Button::act("Remove…", Action::RemoveModel(entry.id))),
         };
@@ -598,11 +624,27 @@ impl Pages<'_> {
             mb(u64::from(entry.memory_mb) * 1_000_000),
             wrong.unwrap_or_default(),
             match disk {
-                Disk::Getting(_) => ".\nClosing this window stops the download.",
-                _ => "",
+                Disk::Getting(_) => ".\nClosing this window stops the download.".to_owned(),
+                Disk::Here if on => match &self.facts.state.unready {
+                    Some(Unready::Checking { first, long }) => {
+                        format!(".\n**{}**", checking(*first, *long))
+                    }
+                    Some(Unready::Loading) => ".\n**utter is getting it ready…**".to_owned(),
+                    _ => String::new(),
+                },
+                _ => String::new(),
             }
         ))
         .enabled(self.usable && disk == Disk::Here && !busy)
+    }
+
+    /// utter runs, and is not yet done with the model in use.
+    fn getting_ready(&self) -> bool {
+        matches!(self.facts.state.run, Run::Running { .. })
+            && matches!(
+                self.facts.state.unready,
+                Some(Unready::Loading | Unready::Checking { .. })
+            )
     }
 
     fn model(&self, status: Status) -> Vec<Item> {

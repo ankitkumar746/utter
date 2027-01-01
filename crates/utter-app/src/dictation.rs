@@ -69,6 +69,8 @@ pub enum Failure {
     Mic(MicError),
     /// A password field has focus (macOS secure input): nothing is recorded.
     SecureInput,
+    /// utter is testing a model that is new on this Mac: nothing is recorded.
+    Checking,
     /// The daemon gave no text.
     Daemon(DictationError),
     /// The text was not typed (it is in history: Copy last transcript).
@@ -587,6 +589,8 @@ impl Flow {
                     .map_or(DictationLive::Off, |s| crate::live::wanted(&s.dictation));
                 self.hold = if env.secure_input() {
                     Hold::Refused(Failure::SecureInput)
+                } else if self.status.as_ref().and_then(|s| s.checking) == Some(true) {
+                    Hold::Refused(Failure::Checking)
                 } else {
                     match env.mic_open(self.live != DictationLive::Off) {
                         Ok(()) => Hold::Recording {
@@ -607,11 +611,13 @@ impl Flow {
                         ready,
                         started: false,
                     };
+                    // A Warm also stops the test of the model, which is loaded then.
+                    let testing = self.status.as_ref().is_some_and(|s| s.checking.is_some());
                     // A dictation in flight already loads the model, and a Warm would
                     // take the daemon's one queue slot from the next recording.
                     if self.live != DictationLive::Off {
                         env.live_begin(self.sent);
-                    } else if !self.loaded() && self.waiting.is_empty() {
+                    } else if (testing || !self.loaded()) && self.waiting.is_empty() {
                         env.warm();
                     }
                     self.maybe_start(env);

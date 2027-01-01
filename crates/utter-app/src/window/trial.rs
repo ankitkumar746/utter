@@ -48,6 +48,8 @@ pub enum Pretend {
     Trouble,
     /// The check for problems found some.
     Problems,
+    /// The model is being tested.
+    Checking,
     /// Setup's first screen, on a Mac without utter.
     SetupWelcome,
     /// Its permissions, none asked for yet.
@@ -72,6 +74,10 @@ pub enum Pretend {
     SetupDownloading,
     /// It is here.
     SetupDownloaded,
+    /// The model is being tested, before the first dictation.
+    SetupChecking,
+    /// The same on a busy Mac.
+    SetupCheckingLong,
     /// The first dictation.
     SetupTry,
     /// The same, with pasting skipped.
@@ -100,7 +106,7 @@ pub enum Pretend {
 
 impl Pretend {
     /// Setup's screens, in order.
-    pub const SETUP: [Pretend; 15] = [
+    pub const SETUP: [Pretend; 17] = [
         Pretend::SetupWelcome,
         Pretend::SetupPermissions,
         Pretend::SetupWaiting,
@@ -113,6 +119,8 @@ impl Pretend {
         Pretend::SetupOtherModel,
         Pretend::SetupDownloading,
         Pretend::SetupDownloaded,
+        Pretend::SetupChecking,
+        Pretend::SetupCheckingLong,
         Pretend::SetupTry,
         Pretend::SetupTryCopies,
         Pretend::SetupWorked,
@@ -206,7 +214,10 @@ fn setup(what: Pretend) -> Setup {
         | Pretend::SetupOtherModel
         | Pretend::SetupDownloading
         | Pretend::SetupDownloaded => (Step::Model, grants(true, true, true)),
-        Pretend::SetupTry | Pretend::SetupWorked => (Step::TryIt, grants(true, true, true)),
+        Pretend::SetupTry
+        | Pretend::SetupWorked
+        | Pretend::SetupChecking
+        | Pretend::SetupCheckingLong => (Step::TryIt, grants(true, true, true)),
         Pretend::SetupTryCopies => (Step::TryIt, grants(true, true, false)),
         _ => (Step::Welcome, grants(false, false, false)),
     };
@@ -341,6 +352,12 @@ impl TrialDaemon {
                 ));
             }
             Pretend::Problems => d.state.checkup = problems(),
+            Pretend::Checking => {
+                d.state.unready = Some(Unready::Checking {
+                    first: true,
+                    long: false,
+                });
+            }
             Pretend::NothingYet => {
                 d.state.run = Run::Running {
                     model_loaded: false,
@@ -412,7 +429,17 @@ impl TrialDaemon {
                 self.getting = Some((model, since.unwrap_or_else(Instant::now)));
             }
             Pretend::SetupDownloaded => self.put(model, Disk::Here),
-            Pretend::SetupTry | Pretend::SetupTryCopies | Pretend::SetupWorked => {
+            Pretend::SetupTry
+            | Pretend::SetupTryCopies
+            | Pretend::SetupWorked
+            | Pretend::SetupChecking
+            | Pretend::SetupCheckingLong => {
+                if matches!(what, Pretend::SetupChecking | Pretend::SetupCheckingLong) {
+                    self.state.unready = Some(Unready::Checking {
+                        first: true,
+                        long: what == Pretend::SetupCheckingLong,
+                    });
+                }
                 self.put(model, Disk::Here);
                 self.state.run = Run::Running {
                     model_loaded: false,

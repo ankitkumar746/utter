@@ -6,12 +6,13 @@
 //! most `max` app tickets in all (utter's own dictation is not counted). Once its audio is
 //! read the ticket waits for its turn until a deadline. The slot goes to the dictation
 //! first, then to apps in the order they arrived; a running job is never stopped. Model
-//! warm-ups and the self-test take the slot only when nobody is waiting.
+//! warm-ups and the self-test take the slot only when nobody is waiting, and the self-test
+//! gives it back when a dictation wants it ([`Permit::wanted`]).
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio::time::Instant;
 use utter_core::clients::ClientName;
 
@@ -51,12 +52,16 @@ pub enum Missed {
 #[derive(Clone, Debug)]
 pub struct Queue {
     inner: Arc<Mutex<Inner>>,
+    /// Wakes [`Permit::wanted`].
+    wants: Arc<Notify>,
 }
 
 #[derive(Debug)]
 struct Inner {
     max: usize,
     held: bool,
+    /// A dictation wants the slot from whoever holds it now.
+    wanted: bool,
     shut: bool,
     next: u64,
     /// Every ticket still alive (uploading, waiting, or turned away but not yet
@@ -72,6 +77,14 @@ struct Waiter {
     ready: bool,
     estimate: Duration,
     grant: oneshot::Sender<Grant>,
+}
+
+impl Inner {
+    /// The slot is taken.
+    fn take(&mut self) {
+        self.held = true;
+        self.wanted = self.waiters.iter().any(|w| w.who == Who::Dictation);
+    }
 }
 
 impl Waiter {
@@ -108,11 +121,13 @@ impl Queue {
             inner: Arc::new(Mutex::new(Inner {
                 max,
                 held: false,
+                wanted: false,
                 shut: false,
                 next: 0,
                 live: Vec::new(),
                 waiters: Vec::new(),
             })),
+            wants: Arc::default(),
         }
     }
 
@@ -147,6 +162,9 @@ impl Queue {
         }
         let id = inner.next;
         inner.next += 1;
+        if who == Who::Dictation {
+            self.want(&mut inner);
+        }
         inner.live.push((id, who.clone()));
         let (grant, rx) = oneshot::channel();
         inner.waiters.push(Waiter {
@@ -163,6 +181,17 @@ impl Queue {
         })
     }
 
+    /// A dictation (or a change of model) needs the slot soon: the self-test, if it holds
+    /// the slot, gives it back. Anything else goes on.
+    pub fn want_slot(&self) {
+        self.want(&mut self.lock());
+    }
+
+    fn want(&self, inner: &mut Inner) {
+        inner.wanted = inner.held;
+        self.wants.notify_waiters();
+    }
+
     /// The slot now, for a warm-up or the self-test: only when it is free and nobody is
     /// waiting for it.
     pub fn try_take(&self) -> Option<Permit> {
@@ -170,7 +199,7 @@ impl Queue {
         if inner.held || inner.shut || inner.waiters.iter().any(|w| w.ready) {
             return None;
         }
-        inner.held = true;
+        inner.take();
         Some(Permit {
             queue: self.clone(),
         })
@@ -234,8 +263,9 @@ fn pick(inner: &mut Inner) -> Option<oneshot::Sender<Grant>> {
         .filter(|(_, w)| w.ready)
         .min_by_key(|(_, w)| w.rank())
         .map(|(i, _)| i)?;
-    inner.held = true;
-    Some(inner.waiters.remove(at).grant)
+    let grant = inner.waiters.remove(at).grant;
+    inner.take();
+    Some(grant)
 }
 
 impl Ticket {
@@ -271,6 +301,21 @@ impl Ticket {
                     .sum();
                 Err(Missed::TimedOut { ahead })
             }
+        }
+    }
+}
+
+impl Permit {
+    /// Returns once a dictation wants the slot this permit holds.
+    pub async fn wanted(&self) {
+        loop {
+            let mut told = std::pin::pin!(self.queue.wants.notified());
+            // Listening before looking, so nothing is missed between the two.
+            told.as_mut().enable();
+            if self.queue.lock().wanted {
+                return;
+            }
+            told.await;
         }
     }
 }
@@ -495,5 +540,32 @@ mod tests {
             q.reserve(app("a")).is_ok(),
             "freed once its handler is done"
         );
+    }
+
+    async fn is_wanted(permit: &Permit) -> bool {
+        tokio::time::timeout(Duration::from_millis(20), permit.wanted())
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn only_a_dictation_wants_the_slot_back() {
+        let q = Queue::new(3);
+        // Nobody held it then: the next holder is not asked to leave.
+        q.want_slot();
+        let test = q.try_take().expect("slot");
+        let _app = q.reserve(app("a")).expect("ticket");
+        assert!(!is_wanted(&test).await);
+        let dictation = q.reserve(Who::Dictation).expect("ticket");
+        assert!(is_wanted(&test).await);
+        // It came before the slot was taken, and is still there.
+        drop(test);
+        let test = q.try_take().expect("nobody is ready");
+        assert!(is_wanted(&test).await);
+        drop((dictation, test));
+        let test = q.try_take().expect("slot");
+        assert!(!is_wanted(&test).await, "that dictation is over");
+        let (wanted, ()) = tokio::join!(is_wanted(&test), async { q.want_slot() });
+        assert!(wanted, "told while it waits");
     }
 }

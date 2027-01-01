@@ -1024,6 +1024,36 @@ fn install_sh_ends_with_the_version_that_is_now_installed() {
     );
 }
 
+/// After an update utter checks its model; the installer does not end before that, except on
+/// a busy Mac.
+#[test]
+fn install_sh_waits_for_the_check_of_the_model() {
+    let mac = Mac::new();
+    let text = mac.script("install.sh", &[], "y\n").ok();
+    assert!(
+        !text.contains("Checking the speech model"),
+        "none yet: {text}"
+    );
+    let mac = Mac::new();
+    let app = mac.app("Applications", "0.9.0");
+    mac.set_up(&app);
+    for (code, says) in [
+        ("0", "✓ utter is ready to dictate"),
+        ("3", "Your Mac seems busy"),
+        ("4", "utter is not running"),
+        ("1", "not ready to dictate"),
+    ] {
+        mac.write("model", code);
+        let text = mac.script("install.sh", &[], "1\nn\n").ok();
+        let at = |what: &str| {
+            text.find(what)
+                .unwrap_or_else(|| panic!("no {what}: {text}"))
+        };
+        assert!(at("Checking the speech model…") < at(says), "{text}");
+        assert!(at(says) < at("✓ utter 1.0.0 is now installed"), "{text}");
+    }
+}
+
 /// Setup is in utter's window. In the Terminal only where no window can be shown.
 #[test]
 fn install_sh_ends_by_opening_the_window() {

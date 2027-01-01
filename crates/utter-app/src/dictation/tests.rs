@@ -261,6 +261,7 @@ fn status(loaded: bool) -> AppStatus {
         has_last: false,
         loaded,
         warming: false,
+        checking: None,
         sandbox_on: true,
         dictation: DictationSettings::default(),
         idle_unload_minutes: 5,
@@ -369,6 +370,34 @@ fn the_start_sound_waits_for_the_model() {
     assert_eq!(t.flow.phase(), Phase::Listening);
     t.ev(Event::Status(status(true)));
     assert_eq!(t.env.sounds(), vec![Sound::Start], "played once");
+}
+
+/// A model that is new here is tested first: nothing is recorded that could not become
+/// text. One that passed here before gives way.
+#[test]
+fn the_key_waits_for_the_test_of_a_new_model() {
+    let mut t = T::new(true);
+    let with = |checking| {
+        Event::Status(AppStatus {
+            checking,
+            ..status(true)
+        })
+    };
+    t.ev(with(Some(true)));
+    t.key(Input::TriggerDown);
+    t.wait(Duration::from_millis(400));
+    assert_eq!(t.flow.phase(), Phase::Failed(Failure::Checking));
+    assert!(!t.env.calls.contains(&Call::MicOpen));
+    t.key(Input::TriggerUp);
+    t.ev(with(Some(false)));
+    t.key(Input::TriggerDown);
+    assert!(t.env.calls.contains(&Call::MicOpen));
+    assert!(!t.env.has(&Call::Warm));
+    t.wait(Duration::from_millis(400));
+    assert!(
+        t.env.has(&Call::Warm),
+        "stops the test, though the model is loaded"
+    );
 }
 
 #[test]

@@ -93,7 +93,8 @@ pub enum LogEvent {
     },
     /// The self-test finished.
     SelfTestDone {
-        /// "passed", "slow", "wrong_text", "stopped", "error" or "bad_clip".
+        /// "passed", "slow", "wrong_text", "gave_way", "stopped", "timeout", "error" or
+        /// "bad_clip".
         result: &'static str,
         /// Milliseconds of compute per second of audio on the long run, when measured.
         ms_per_s: Option<u64>,

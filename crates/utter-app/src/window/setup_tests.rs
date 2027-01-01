@@ -464,6 +464,53 @@ fn the_try_step_names_the_key_and_what_will_happen() {
     assert_eq!(button(&s, "Done"), (Press::Act(Action::Next), true));
 }
 
+/// No box to dictate in before the model was tested: the words would not come.
+#[test]
+fn the_box_comes_when_the_model_was_tested() {
+    let mut f = at(Step::TryIt);
+    f.state.grants = ALL;
+    f.state.run = Run::Running { model_loaded: true };
+    let boxed = |f: &Facts| {
+        let parts = shown(f).parts;
+        let lines = parts.iter().filter_map(|p| match p {
+            Part::Lines(lines) => Some(lines),
+            _ => None,
+        });
+        lines.flatten().any(|l| matches!(l, Line::TryBox))
+    };
+    assert!(boxed(&f));
+    for (unready, says) in [
+        (Unready::Loading, "getting the speech model ready"),
+        (
+            Unready::Checking {
+                first: true,
+                long: false,
+            },
+            "checking the speech model",
+        ),
+        (
+            Unready::Checking {
+                first: false,
+                long: true,
+            },
+            "Your Mac seems busy. The check is taking longer than usual.",
+        ),
+    ] {
+        f.state.unready = Some(unready);
+        setup(&mut f).progress.tried = false;
+        assert!(!boxed(&f));
+        let s = words(&shown(&f));
+        assert!(s.contains(says) && !s.contains("Hold the"), "{s}");
+        // Once it worked, the box stays: the user may be writing in it.
+        setup(&mut f).progress.tried = true;
+        assert!(boxed(&f));
+    }
+    f.state.unready = None;
+    f.state.run = Run::Changing(Change::Start);
+    setup(&mut f).progress.tried = false;
+    assert!(!boxed(&f));
+}
+
 #[test]
 fn the_step_is_kept_for_the_next_window() {
     let dir = tempfile::tempdir().expect("dir");

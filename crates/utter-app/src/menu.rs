@@ -135,6 +135,9 @@ pub fn view(status: &AppStatus, dictation: &Dictation) -> MenuView {
     };
     let (text, icon) = match status.phase {
         DaemonPhase::Starting => ("utter: starting…", Icon::Idle),
+        DaemonPhase::Loading | DaemonPhase::Ready if status.checking.is_some() => {
+            ("utter: checking the model…", Icon::Idle)
+        }
         DaemonPhase::Loading => ("utter: loading model…", Icon::Idle),
         DaemonPhase::Ready if off => ("utter: ready — sandbox OFF", Icon::Idle),
         DaemonPhase::Ready => ("utter: ready", Icon::Idle),
@@ -149,7 +152,10 @@ pub fn view(status: &AppStatus, dictation: &Dictation) -> MenuView {
         DaemonPhase::Stopping => ("utter: stopping…", Icon::Idle),
         DaemonPhase::Error(fault) => (error_text(fault), Icon::Attention),
     };
-    let (line, own_icon) = dictation_line(dictation, &status.dictation);
+    let (mut line, own_icon) = dictation_line(dictation, &status.dictation);
+    if status.checking == Some(true) && dictation.keys && dictation.phase == Some(Phase::Idle) {
+        line = "Dictation waits for that";
+    }
     let stopping = status.phase == DaemonPhase::Stopping;
     MenuView {
         status: text,
@@ -242,6 +248,7 @@ pub(crate) fn failure_text(f: Failure) -> &'static str {
         Failure::Mic(MicError::Muted) => "The mic is silent: muted?",
         Failure::Mic(MicError::Failed) => "The mic stopped working",
         Failure::SecureInput => "Not dictating into a password field",
+        Failure::Checking => "Still checking the model: try again soon",
         Failure::Daemon(DictationError::Empty) => "Heard but no speech detected",
         Failure::Daemon(DictationError::Busy) => "Dictation failed: utter was busy",
         Failure::Daemon(DictationError::TooLong) => "Dictation failed: over 5 minutes",
@@ -635,6 +642,7 @@ mod tests {
             has_last: false,
             loaded: true,
             warming: false,
+            checking: None,
             sandbox_on: true,
             dictation: Default::default(),
             idle_unload_minutes: 5,
@@ -650,6 +658,30 @@ mod tests {
             },
             &Dictation::default(),
         )
+    }
+
+    #[test]
+    fn the_model_check_is_named_and_whether_dictation_waits() {
+        let d = Dictation {
+            phase: Some(Phase::Idle),
+            keys: true,
+            ..Dictation::default()
+        };
+        let at = |checking| {
+            let status = AppStatus {
+                phase: DaemonPhase::Loading,
+                checking,
+                ..ready()
+            };
+            view(&status, &d)
+        };
+        let v = at(Some(true));
+        assert_eq!(v.status, "utter: checking the model…");
+        assert_eq!(v.dictation, "Dictation waits for that");
+        let v = at(Some(false));
+        assert_eq!(v.status, "utter: checking the model…");
+        assert_eq!(v.dictation, "Hold right ⌥ to dictate");
+        assert_eq!(at(None).status, "utter: loading model…");
     }
 
     fn dictating(phase: Phase) -> MenuView {
@@ -866,6 +898,10 @@ mod tests {
             (Failure::Mic(MicError::Muted), "The mic is silent: muted?"),
             (Failure::Mic(MicError::Failed), "The mic stopped working"),
             (Failure::SecureInput, "Not dictating into a password field"),
+            (
+                Failure::Checking,
+                "Still checking the model: try again soon",
+            ),
             (
                 Failure::Daemon(DictationError::Empty),
                 "Heard but no speech detected",

@@ -98,6 +98,7 @@ async fn start_with(model: Option<&str>, settings: ApiSettings) -> Env {
         history,
         logger: logger.clone(),
         speed: Default::default(),
+        checking: Default::default(),
         bad: Default::default(),
         draining: Default::default(),
         last_jobs: Default::default(),

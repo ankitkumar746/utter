@@ -1,5 +1,7 @@
 //! `utter status`: what the running utter says about itself.
 
+use std::time::{Duration, Instant};
+
 use serde_json::{Value, json};
 use utter_core::models::Entry;
 use utter_core::paths::UtterHome;
@@ -203,6 +205,9 @@ fn write_details(
     if let Some(detail) = s["detail"].as_str() {
         writeln!(w, "  problem    {}", crate::cmd::printable(detail))?;
     }
+    if let Some(seconds) = s["checking"]["seconds"].as_u64() {
+        writeln!(w, "  checking   the speech model, for {}", minutes(seconds))?;
+    }
     let model = &s["model"];
     let loaded = model["loaded"].as_bool() == Some(true);
     match model["id"].as_str() {
@@ -271,6 +276,9 @@ fn write_details(
     let speed = &s["speed"];
     if let Some(ms) = speed["ms_per_s"].as_u64() {
         let source = match speed["samples"].as_u64() {
+            Some(0) | None if speed["self_test"]["ms_per_s"].is_null() => {
+                "a guess until it has done a few jobs".to_owned()
+            }
             Some(0) | None => "from the self-test".to_owned(),
             Some(n) => format!("over the last {n} jobs"),
         };
@@ -295,6 +303,58 @@ fn minutes(secs: u64) -> String {
         60..3600 => format!("{} min", secs / 60),
         _ => format!("{} h {} min", secs / 3600, secs % 3600 / 60),
     }
+}
+
+/// The test of a model takes less than this, unless the Mac is busy (on an M-series Mac, 10
+/// to 25 s).
+pub const CHECK_IS_SHORT: Duration = Duration::from_secs(30);
+
+/// How waiting for the model ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelWait {
+    /// utter can transcribe.
+    Ready,
+    /// It is still testing the model (or loading it).
+    StillAtIt,
+    /// It cannot transcribe.
+    Trouble,
+    /// It does not run.
+    NotRunning,
+}
+
+/// Waits until utter has tested the model in the settings, at most `limit`.
+pub fn wait_for_model(home: &UtterHome, limit: Duration) -> ModelWait {
+    /// utter reads new settings within this.
+    const READS: Duration = Duration::from_secs(5);
+    let began = Instant::now();
+    let client = Client::with_token(home.socket(), None);
+    loop {
+        let health = match client.get("/v1/health", QUICK) {
+            Ok(reply) => reply.body,
+            Err(ClientError::NotRunning) => return ModelWait::NotRunning,
+            Err(_) => return ModelWait::Trouble,
+        };
+        let other = other_model(home, &health);
+        match health["state"].as_str() {
+            Some("ready") if !other => return ModelWait::Ready,
+            Some("ready" | "loading" | "starting") => {}
+            Some("error") if other && began.elapsed() < READS => {}
+            _ => return ModelWait::Trouble,
+        }
+        if began.elapsed() >= limit {
+            return ModelWait::StillAtIt;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// What utter says of its health is about another model than the one in the settings: it has
+/// not read them yet.
+pub fn other_model(home: &UtterHome, health: &Value) -> bool {
+    utter_core::config::load_config(&home.config_file())
+        .ok()
+        .and_then(|config| config.model)
+        .is_some_and(|chosen| health["models"][0]["id"] != chosen.as_str())
 }
 
 #[cfg(test)]
@@ -323,9 +383,64 @@ mod tests {
             "model": {"id": "parakeet-unified-en-0.6b-Q8_0", "loaded": true},
             "busy": false, "unload_in_s": 250,
             "memory": {"daemon_mb": 12, "worker_mb": 190, "pressure": "normal"},
-            "speed": {"ms_per_s": 57, "samples": 0},
+            "speed": {"ms_per_s": 57, "samples": 0, "self_test": {"ms_per_s": 36}},
             "last_job": {"audio_ms": 62155, "ms": 1608, "age_s": 200},
         })
+    }
+
+    #[test]
+    fn status_tells_of_the_check_and_of_a_speed_never_measured() {
+        let mut body = status_body(utter_core::BUILD_ID);
+        body["checking"] = json!({"seconds": 75, "first": true});
+        body["speed"]["self_test"]["ms_per_s"] = Value::Null;
+        let f = fake_utter(move |_| json_reply(200, &body));
+        let home = UtterHome::at(f.socket.parent().expect("dir"));
+        let c = Client::with_token(f.socket.clone(), Some("t".into()));
+        let (list, view) = (utter_core::models::LIST, View::default());
+        let (out, _, r) = run(|io| status(&home, &c, list, io, false, &view));
+        r.expect("status");
+        assert!(
+            out.contains("checking   the speech model, for 1 min"),
+            "{out}"
+        );
+        assert!(out.contains("57 ms per second of audio, a guess"), "{out}");
+    }
+
+    /// Waits while utter answers with `states` in turn (the last one again and again).
+    fn waits(limit: Duration, config: &str, states: &[&'static str]) -> ModelWait {
+        let left = std::sync::Mutex::new(states.to_vec());
+        let f = fake_utter(move |_| {
+            let mut left = left.lock().expect("left");
+            let state = if left.len() > 1 {
+                left.remove(0)
+            } else {
+                left[0]
+            };
+            json_reply(200, &json!({"state": state, "models": [{"id": "m-one"}]}))
+        });
+        let home = UtterHome::at(f.socket.parent().expect("dir"));
+        std::fs::write(home.config_file(), config).expect("write");
+        wait_for_model(&home, limit)
+    }
+
+    #[test]
+    fn waiting_for_the_model_ends_with_it_or_at_the_limit() {
+        let long = Duration::from_secs(20);
+        let short = Duration::from_millis(300);
+        let one = "model = \"m-one\"\n";
+        assert_eq!(
+            waits(long, one, &["starting", "loading", "ready"]),
+            ModelWait::Ready
+        );
+        assert_eq!(waits(short, one, &["loading"]), ModelWait::StillAtIt);
+        assert_eq!(waits(long, one, &["loading", "error"]), ModelWait::Trouble);
+        // It has not read the settings yet, and tells about the model before.
+        let two = "model = \"m-two\"\n";
+        assert_eq!(waits(short, two, &["ready"]), ModelWait::StillAtIt);
+        assert_eq!(waits(short, two, &["error"]), ModelWait::StillAtIt);
+        let dir = tempfile::tempdir().expect("dir");
+        let nobody = UtterHome::at(dir.path());
+        assert_eq!(wait_for_model(&nobody, long), ModelWait::NotRunning);
     }
 
     #[test]

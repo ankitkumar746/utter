@@ -257,6 +257,7 @@ enum WindowState {
     Downloading,
     Stopped,
     NothingYet,
+    Checking,
     SetupWelcome,
     SetupPermissions,
     SetupWaiting,
@@ -269,6 +270,8 @@ enum WindowState {
     SetupOtherModel,
     SetupDownloading,
     SetupDownloaded,
+    SetupChecking,
+    SetupCheckingLong,
     SetupTry,
     SetupTryCopies,
     SetupWorked,
@@ -293,6 +296,11 @@ enum ServiceCmd {
     /// `scripts/bundle.sh`).
     #[command(hide = true)]
     Refresh,
+    /// Waits until utter has checked its speech model, at most half a minute; exits with 3
+    /// if that is not done by then, with 4 if utter does not run, with 1 if it cannot
+    /// transcribe (used by `install.sh`).
+    #[command(hide = true)]
+    AwaitModel,
     /// Shows whether utter starts at login and whether it is running.
     Status {
         /// Machine-readable output.
@@ -470,6 +478,7 @@ fn main() -> ExitCode {
                 WindowState::Downloading => Pretend::Downloading,
                 WindowState::Stopped => Pretend::Stopped,
                 WindowState::NothingYet => Pretend::NothingYet,
+                WindowState::Checking => Pretend::Checking,
                 WindowState::SetupWelcome => Pretend::SetupWelcome,
                 WindowState::SetupPermissions => Pretend::SetupPermissions,
                 WindowState::SetupWaiting => Pretend::SetupWaiting,
@@ -482,6 +491,8 @@ fn main() -> ExitCode {
                 WindowState::SetupOtherModel => Pretend::SetupOtherModel,
                 WindowState::SetupDownloading => Pretend::SetupDownloading,
                 WindowState::SetupDownloaded => Pretend::SetupDownloaded,
+                WindowState::SetupChecking => Pretend::SetupChecking,
+                WindowState::SetupCheckingLong => Pretend::SetupCheckingLong,
                 WindowState::SetupTry => Pretend::SetupTry,
                 WindowState::SetupTryCopies => Pretend::SetupTryCopies,
                 WindowState::SetupWorked => Pretend::SetupWorked,
@@ -523,11 +534,14 @@ fn main() -> ExitCode {
         Some(Cmd::Service {
             cmd: ServiceCmd::Refresh,
         }) => refresh_service(),
+        Some(Cmd::Service {
+            cmd: ServiceCmd::AwaitModel,
+        }) => await_model(),
         Some(Cmd::Service { cmd }) => with_service(|svc, io| match cmd {
             ServiceCmd::Install => svc.install(io),
             ServiceCmd::Uninstall => svc.uninstall(io),
             // Answered above.
-            ServiceCmd::Refresh | ServiceCmd::Status { .. } => Ok(()),
+            ServiceCmd::Refresh | ServiceCmd::AwaitModel | ServiceCmd::Status { .. } => Ok(()),
         }),
         Some(Cmd::Config { cmd }) => run(|home, io| match cmd {
             ConfigCmd::Get { key } => config_cmd::get(home, &key, io),
@@ -831,6 +845,17 @@ fn refresh_service() -> ExitCode {
         service::require_default_home(home)?;
         service_parts()?.service(home).refresh(io)
     })
+}
+
+/// `utter service await-model`: silent, `install.sh` has the words.
+fn await_model() -> ExitCode {
+    use running::ModelWait;
+    match home().map(|home| running::wait_for_model(&home, running::CHECK_IS_SHORT)) {
+        Ok(ModelWait::Ready) => ExitCode::SUCCESS,
+        Ok(ModelWait::StillAtIt) => ExitCode::from(3),
+        Ok(ModelWait::NotRunning) => ExitCode::from(4),
+        Ok(ModelWait::Trouble) | Err(_) => ExitCode::from(1),
+    }
 }
 
 /// `utter uninstall`: the script `just uninstall` runs, carried in this program so that

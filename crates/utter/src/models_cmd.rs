@@ -351,7 +351,8 @@ pub fn use_model(ctx: &mut Ctx<'_>, id: &str) -> Result<(), CmdError> {
     writeln!(
         ctx.out,
         "Active model: {id}. A running utter switches within a few seconds (after the \
-         transcription in progress, if any) and tests it first (about half a minute)."
+         transcription in progress, if any). A model that is new to it is checked first: \
+         dictation is off until then, usually for less than half a minute."
     )?;
     Ok(())
 }

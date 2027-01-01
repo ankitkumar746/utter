@@ -92,7 +92,7 @@ curl --unix-socket ~/.utter/utter.sock http://utter/v1/health
 ```
 
 ```json
-{"api": ["v1"], "version": "1.3.0", "build": "3f2c1ab9e0d4", "state": "ready",
+{"api": ["v1"], "version": "1.3.1", "build": "3f2c1ab9e0d4", "state": "ready",
  "models": [{"id": "parakeet-unified-en-0.6b-Q8_0", "loaded": true,
              "languages": ["en"], "hints": false}],
  "busy": false, "queued": 0,
@@ -377,9 +377,10 @@ waiting in line get 503 at once, and a running job has about 15 seconds to finis
 ## Cold starts
 
 - The first time utter runs after it is installed or updated, or after the model file
-  changes, it tests the model on two built-in clips. This takes about half a minute,
-  during which health says `loading` and transcriptions get 503. Retry when health says
-  `ready`.
+  changes, it tests the model on two built-in clips. This usually takes less than half a
+  minute (longer on a busy Mac), during which health says `loading` and transcriptions get
+  503. Retry when health says `ready`. Each model is tested once, not again when the user
+  goes back to it.
 - After an idle unload, the next request loads the model again first (under a second
   normally, a few seconds if macOS dropped the model file from its cache).
 

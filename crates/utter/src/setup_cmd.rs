@@ -6,6 +6,7 @@
 //! terminal.
 
 use std::io::Write;
+use std::time::Duration;
 
 use utter_app::window::setup::MAX_TRIES;
 use utter_core::download::Done;
@@ -202,6 +203,9 @@ pub fn setup(
         // The window need not go on with a setup it began.
         utter_app::window::setup::Progress::forget(&ctx.home.state_dir())?;
         section(ctx, "READY")?;
+        if ready {
+            wait_for_model(ctx)?;
+        }
         let try_it = if ready {
             let then = if copies { "\nThen press ⌘V." } else { "" };
             format!(" Try it: {}{then}", how_to(ctx.home))
@@ -220,6 +224,27 @@ pub fn setup(
         }
     }
     Ok(())
+}
+
+/// The first dictation waits for the test of the model; so does the invitation to it.
+fn wait_for_model(ctx: &mut Ctx<'_>) -> Result<(), CmdError> {
+    use crate::running::{CHECK_IS_SHORT, ModelWait, wait_for_model};
+    if wait_for_model(ctx.home, Duration::ZERO) != ModelWait::StillAtIt {
+        return Ok(());
+    }
+    say(ctx, PAD, "Checking the speech model…")?;
+    let _ = ctx.out.flush();
+    let text = match wait_for_model(ctx.home, CHECK_IS_SHORT) {
+        ModelWait::Ready => return Ok(()),
+        ModelWait::StillAtIt => {
+            "Your Mac seems busy: the check is taking longer than usual.\nDictation starts to \
+             work when it is done (see `utter status`).\n"
+        }
+        ModelWait::Trouble | ModelWait::NotRunning => {
+            "utter is not ready to dictate. To see why, run `utter status`.\n"
+        }
+    };
+    say(ctx, PAD, text)
 }
 
 /// How to dictate with the settings now, as an invitation.
