@@ -19,8 +19,8 @@ pub const GAP: f64 = 12.0;
 pub const DOWN: f64 = 52.0;
 /// System Settings may take this long to open.
 const OPENS: Duration = Duration::from_secs(60);
-/// How long the box says that it is done.
-const SAYS_DONE: Duration = Duration::from_secs(5);
+/// Once it is allowed, a user who is elsewhere for this long has gone on.
+const WENT_ON: Duration = Duration::from_secs(60);
 
 /// Whether there is a box for `what`. For the mic macOS has a window of its own.
 pub fn has(what: Permission) -> bool {
@@ -28,7 +28,8 @@ pub fn has(what: Permission) -> bool {
 }
 
 /// What the box says. `chosen_apps`: macOS lets the user pick the apps (27.3 and later);
-/// `done`: it is allowed.
+/// `done`: it is allowed. The steps stay then, for the user who wants to add more apps or to
+/// change how one is set (user, 2027-01-01).
 pub fn screen(what: Permission, chosen_apps: bool, done: bool) -> Screen {
     let (title, text) = match what {
         Permission::Mic => ("Let utter hear you", "In the list Microphone"),
@@ -45,20 +46,21 @@ pub fn screen(what: Permission, chosen_apps: bool, done: bool) -> Screen {
         text: text.into(),
         state: Shown::Nothing,
     };
-    let mut lines = Vec::new();
-    if done {
-        let text = if what == Permission::Paste && chosen_apps {
-            // macOS says so after the first app.
-            "**Done.** You can add more apps, or close System Settings."
-        } else {
-            "**Done.** You can close System Settings."
-        };
-        lines.push(Line::Sign(Mark::Good, text.into()));
+    let mut lines = steps(what, chosen_apps);
+    lines.push(if !done {
+        Line::Wait("Waiting for you".into())
+    } else if what == Permission::Paste && chosen_apps {
+        // macOS says yes after the first app, and not how that one is set.
+        let text = "**Done:** an app is added. To add more apps, go on from step 3.";
+        Line::Sign(Mark::Good, text.into())
     } else {
-        lines.extend(steps(what, chosen_apps));
-        lines.push(Line::Wait("Waiting for you".into()));
-    }
-    let close = Button::new("Close", Press::Answer(false), Size::Small);
+        Line::Sign(
+            Mark::Good,
+            "**Done.** You can close System Settings.".into(),
+        )
+    });
+    let label = if done { "Done" } else { "Close" };
+    let close = Button::new(label, Press::Answer(false), Size::Small);
     lines.push(Line::Buttons(vec![close]));
     Screen {
         parts: vec![Part::Lines(vec![head]), Part::Lines(lines)],
@@ -77,7 +79,9 @@ fn steps(what: Permission, chosen_apps: bool) -> Vec<Line> {
                 "Click **+**.",
                 "Pick **utter** under Recently Requested.",
                 "Click **Choose Apps**.",
-                "Add the apps you dictate into, and set each one to **Always**.",
+                "Add the apps you dictate into.",
+                "Choose for each app. **Always**: utter pastes for you. **Ask First**: utter only \
+                 copies, and you press ⌘V yourself.",
             ],
             "No utter in step 2? Click **Choose App…** and pick it in Applications.",
         ),
@@ -179,8 +183,8 @@ pub struct Watch {
     seen: bool,
     /// It was the last ordinary app in front: a question of macOS's is about it, then.
     near: bool,
-    /// Since when it is allowed.
-    done: Option<Instant>,
+    /// Since when it is allowed and the user is elsewhere.
+    left: Option<Instant>,
 }
 
 impl Watch {
@@ -191,7 +195,7 @@ impl Watch {
             start: now,
             seen: false,
             near: false,
-            done: None,
+            left: None,
         }
     }
 
@@ -201,23 +205,22 @@ impl Watch {
         if look.front != Front::System {
             self.near = look.front == Front::Settings;
         }
-        if look.allowed {
-            let done = *self.done.get_or_insert(now);
-            if now.duration_since(done) >= SAYS_DONE {
-                return Next::Close;
-            }
-        } else {
-            self.done = None;
-        }
         let over = if self.seen {
             !look.runs
         } else {
             now.duration_since(self.start) >= OPENS
         };
-        match look.window {
-            _ if over => Next::Close,
-            Some(window) if self.near => Next::Show(window),
-            _ => Next::Hide,
+        let here = look.window.filter(|_| self.near);
+        if here.is_some() || !look.allowed {
+            self.left = None;
+        } else {
+            self.left.get_or_insert(now);
+        }
+        let went_on = (self.left).is_some_and(|left| now.duration_since(left) >= WENT_ON);
+        match here {
+            _ if over || went_on => Next::Close,
+            Some(window) => Next::Show(window),
+            None => Next::Hide,
         }
     }
 }

@@ -34,6 +34,18 @@ fn numbered(s: &Screen) -> Vec<&'static str> {
         .collect()
 }
 
+/// The one button of the box.
+fn button(s: &Screen) -> &'static str {
+    let Some(Part::Lines(lines)) = s.parts.last() else {
+        panic!("{s:?}");
+    };
+    let Some(Line::Buttons(buttons)) = lines.last() else {
+        panic!("{lines:?}");
+    };
+    assert_eq!(buttons.len(), 1);
+    buttons[0].label
+}
+
 #[test]
 fn only_the_two_that_need_clicks_in_settings_have_a_box() {
     assert!(!has(Permission::Mic), "macOS has its own window for it");
@@ -55,14 +67,28 @@ fn the_steps_name_what_is_on_screen() {
 }
 
 #[test]
-fn once_allowed_there_are_no_steps_left() {
+fn each_app_can_stay_at_ask_first() {
+    let paste = numbered(&screen(Permission::Paste, true, false));
+    let choice = paste.last().expect("steps");
+    // macOS starts with this one. It asks nothing then: utter can only copy.
+    assert!(choice.contains("**Ask First**") && choice.contains("press ⌘V yourself"));
+    assert!(choice.contains("**Always**") && choice.contains("utter pastes"));
+}
+
+#[test]
+fn once_allowed_the_steps_stay_with_a_tick_below() {
     for what in [Permission::Keys, Permission::Paste] {
-        let done = screen(what, true, true);
-        assert!(numbered(&done).is_empty());
-        assert!(words(&done).contains("Done"));
+        for chosen_apps in [true, false] {
+            let before = screen(what, chosen_apps, false);
+            let done = screen(what, chosen_apps, true);
+            assert_eq!(numbered(&done), numbered(&before));
+            assert!(words(&done).contains("Sign(Good, \"**Done"), "{done:?}");
+            assert!(!words(&done).contains("Waiting for you"));
+            assert_eq!((button(&before), button(&done)), ("Close", "Done"));
+        }
     }
     // One app is enough for macOS, but perhaps not for the user.
-    let more = "add more apps";
+    let more = "To add more apps";
     assert!(words(&screen(Permission::Paste, true, true)).contains(more));
     assert!(!words(&screen(Permission::Paste, false, true)).contains(more));
     assert!(!words(&screen(Permission::Keys, true, true)).contains(more));
@@ -71,7 +97,7 @@ fn once_allowed_there_are_no_steps_left() {
 #[test]
 fn everything_fits_in_the_box() {
     for what in [Permission::Keys, Permission::Paste] {
-        for (chosen_apps, done) in [(true, false), (false, false), (true, true)] {
+        for (chosen_apps, done) in [(true, false), (false, false), (true, true), (false, true)] {
             let placed = place_screen(&screen(what, chosen_apps, done), WIDTH, PAD, &FakeRuler);
             tidy(&placed.pieces, WIDTH, placed.height);
             let close = placed
@@ -210,15 +236,67 @@ fn it_goes_when_settings_quits() {
 }
 
 #[test]
-fn once_allowed_it_says_so_for_a_moment_and_goes() {
+fn once_allowed_it_stays_while_settings_is_in_front() {
     let start = Instant::now();
-    let mut w = Watch::new(Permission::Keys, start);
-    w.look(start, there(Front::Settings));
-    let allowed = Look {
+    let mut w = Watch::new(Permission::Paste, start);
+    let allowed = |front| Look {
         allowed: true,
-        ..there(Front::Settings)
+        ..there(front)
     };
-    assert_eq!(w.look(after(start, 5), allowed), Next::Show(WINDOW));
-    assert_eq!(w.look(after(start, 6), allowed), Next::Show(WINDOW));
-    assert_eq!(w.look(after(start, 20), allowed), Next::Close);
+    assert_eq!(w.look(start, allowed(Front::Settings)), Next::Show(WINDOW));
+    // The user may add more apps, however long that takes, and try one in between.
+    for (secs, front) in [(3600, Front::Settings), (3601, Front::System)] {
+        assert_eq!(
+            w.look(after(start, secs), allowed(front)),
+            Next::Show(WINDOW)
+        );
+    }
+    assert_eq!(
+        w.look(after(start, 3610), allowed(Front::Other)),
+        Next::Hide
+    );
+    assert_eq!(
+        w.look(after(start, 3660), allowed(Front::Other)),
+        Next::Hide
+    );
+    assert_eq!(
+        w.look(after(start, 3665), allowed(Front::Settings)),
+        Next::Show(WINDOW)
+    );
+    // The minute starts anew.
+    assert_eq!(
+        w.look(after(start, 3670), allowed(Front::Other)),
+        Next::Hide
+    );
+    assert_eq!(
+        w.look(after(start, 3729), allowed(Front::Other)),
+        Next::Hide
+    );
+}
+
+#[test]
+fn once_allowed_it_is_over_when_the_user_went_on() {
+    let start = Instant::now();
+    let away = [
+        there(Front::Other),
+        // In the Dock.
+        Look {
+            window: None,
+            ..there(Front::Settings)
+        },
+    ];
+    for away in away {
+        let mut w = Watch::new(Permission::Paste, start);
+        w.look(start, there(Front::Settings));
+        // Not allowed yet: the user may still come back to the steps.
+        assert_eq!(w.look(after(start, 1), away), Next::Hide);
+        assert_eq!(w.look(after(start, 900), away), Next::Hide);
+        // Allowed: utter does not go on looking for ever.
+        let away = Look {
+            allowed: true,
+            ..away
+        };
+        assert_eq!(w.look(after(start, 901), away), Next::Hide);
+        assert_eq!(w.look(after(start, 961), away), Next::Close);
+    }
 }
