@@ -34,6 +34,18 @@ fn numbered(s: &Screen) -> Vec<&'static str> {
         .collect()
 }
 
+/// The one button of the box.
+fn button(s: &Screen) -> &'static str {
+    let Some(Part::Lines(lines)) = s.parts.last() else {
+        panic!("{s:?}");
+    };
+    let Some(Line::Buttons(buttons)) = lines.last() else {
+        panic!("{lines:?}");
+    };
+    assert_eq!(buttons.len(), 1);
+    buttons[0].label
+}
+
 #[test]
 fn only_the_two_that_need_clicks_in_settings_have_a_box() {
     assert!(!has(Permission::Mic), "macOS has its own window for it");
@@ -55,14 +67,28 @@ fn the_steps_name_what_is_on_screen() {
 }
 
 #[test]
-fn once_allowed_there_are_no_steps_left() {
+fn each_app_can_stay_at_ask_first() {
+    let paste = numbered(&screen(Permission::Paste, true, false));
+    let choice = paste.last().expect("steps");
+    // macOS starts with this one. It asks nothing then: utter can only copy.
+    assert!(choice.contains("**Ask First**") && choice.contains("press ⌘V yourself"));
+    assert!(choice.contains("**Always**") && choice.contains("utter pastes"));
+}
+
+#[test]
+fn once_allowed_the_steps_stay_with_a_tick_below() {
     for what in [Permission::Keys, Permission::Paste] {
-        let done = screen(what, true, true);
-        assert!(numbered(&done).is_empty());
-        assert!(words(&done).contains("Done"));
+        for chosen_apps in [true, false] {
+            let before = screen(what, chosen_apps, false);
+            let done = screen(what, chosen_apps, true);
+            assert_eq!(numbered(&done), numbered(&before));
+            assert!(words(&done).contains("Sign(Good, \"**Done"), "{done:?}");
+            assert!(!words(&done).contains("Waiting for you"));
+            assert_eq!((button(&before), button(&done)), ("Close", "Done"));
+        }
     }
     // One app is enough for macOS, but perhaps not for the user.
-    let more = "add more apps";
+    let more = "To add more apps";
     assert!(words(&screen(Permission::Paste, true, true)).contains(more));
     assert!(!words(&screen(Permission::Paste, false, true)).contains(more));
     assert!(!words(&screen(Permission::Keys, true, true)).contains(more));
@@ -144,7 +170,6 @@ fn there(front: Front) -> Look {
         runs: true,
         window: Some(WINDOW),
         front,
-        allowed: false,
     }
 }
 
@@ -210,15 +235,13 @@ fn it_goes_when_settings_quits() {
 }
 
 #[test]
-fn once_allowed_it_says_so_for_a_moment_and_goes() {
+fn it_never_goes_by_itself_while_settings_is_there() {
     let start = Instant::now();
-    let mut w = Watch::new(Permission::Keys, start);
+    let mut w = Watch::new(Permission::Paste, start);
     w.look(start, there(Front::Settings));
-    let allowed = Look {
-        allowed: true,
-        ..there(Front::Settings)
-    };
-    assert_eq!(w.look(after(start, 5), allowed), Next::Show(WINDOW));
-    assert_eq!(w.look(after(start, 6), allowed), Next::Show(WINDOW));
-    assert_eq!(w.look(after(start, 20), allowed), Next::Close);
+    // The user may add more apps, however long that takes.
+    assert_eq!(
+        w.look(after(start, 3600), there(Front::Settings)),
+        Next::Show(WINDOW)
+    );
 }
