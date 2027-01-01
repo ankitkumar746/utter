@@ -21,7 +21,7 @@ const CHECK: Duration = Duration::from_secs(2);
 /// A pretended download gets this much a second.
 const MB_PER_SECOND: u32 = 40;
 /// The pretended newer version.
-const NEWER: &str = "1.2.0";
+const NEWER: &str = "1.4.0";
 
 /// A state to start in, to look at it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

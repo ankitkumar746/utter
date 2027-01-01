@@ -318,7 +318,7 @@ stands beside System Settings and says what to click. It only shows text. Once i
 steps stay with a tick below them, so you can add more apps. To follow System Settings, utter
 asks macOS a few times a second where the windows on screen are and which app is in front, until
 you click Done or Close, or System Settings or utter's window is closed. Once it is allowed, it
-also ends when you have been in another app for a minute.
+also ends when you have been away from System Settings for a minute.
 It uses the place of System Settings and forgets the rest; it does not ask for the titles or
 contents of windows.
 

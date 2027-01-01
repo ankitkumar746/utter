@@ -10,7 +10,9 @@ through a small private API.
   only when you ask: to download a model, or to look for a new version.
 - **Fast.** A short sentence is typed about a second after you let go: 0.1 to
   0.2 s of work per second of speech on an 8 GB Apple Silicon MacBook, with 1.3% of
-  words wrong on the public test clips.
+  words wrong on the public test clips (with the recommended model).
+- **Your choice of model.** The setup offers four, from 33 MB to 731 MB to download and from
+  about 400 MB to 1 GB of memory while in use. You can switch at any time.
 - **For your apps too.** A local API over a socket only your user can reach, with a token
   per app you can revoke ([integration guide](docs/integration.md)).
 - **Careful with your Mac.** The model is unloaded when idle, the part that runs it is
