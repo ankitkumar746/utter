@@ -167,6 +167,8 @@ fn it_waits_for_settings_to_open_but_not_for_ever() {
         Next::Show(WINDOW)
     );
     let mut w = Watch::new(Permission::Keys, start);
+    // The user may read macOS's own question first.
+    assert_eq!(w.look(after(start, 50), nothing), Next::Hide);
     assert_eq!(w.look(after(start, 60), nothing), Next::Close);
 }
 
@@ -177,7 +179,11 @@ fn it_is_there_only_while_settings_is_in_front() {
     assert_eq!(w.look(start, there(Front::Settings)), Next::Show(WINDOW));
     assert_eq!(w.look(start, there(Front::Other)), Next::Hide);
     // macOS asks for the password: the steps stay.
+    assert_eq!(w.look(start, there(Front::Settings)), Next::Show(WINDOW));
     assert_eq!(w.look(start, there(Front::System)), Next::Show(WINDOW));
+    // A question that came up in another app is not about these steps.
+    assert_eq!(w.look(start, there(Front::Other)), Next::Hide);
+    assert_eq!(w.look(start, there(Front::System)), Next::Hide);
     // In the Dock or on another desktop, for however long.
     let away = Look {
         window: None,

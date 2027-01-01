@@ -18,7 +18,7 @@ pub const GAP: f64 = 12.0;
 /// The box starts this far below the top of System Settings.
 pub const DOWN: f64 = 52.0;
 /// System Settings may take this long to open.
-const OPENS: Duration = Duration::from_secs(20);
+const OPENS: Duration = Duration::from_secs(60);
 /// How long the box says that it is done.
 const SAYS_DONE: Duration = Duration::from_secs(5);
 
@@ -177,6 +177,8 @@ pub struct Watch {
     start: Instant,
     /// System Settings was there.
     seen: bool,
+    /// It was the last ordinary app in front: a question of macOS's is about it, then.
+    near: bool,
     /// Since when it is allowed.
     done: Option<Instant>,
 }
@@ -188,6 +190,7 @@ impl Watch {
             what,
             start: now,
             seen: false,
+            near: false,
             done: None,
         }
     }
@@ -195,6 +198,9 @@ impl Watch {
     /// What to do now.
     pub fn look(&mut self, now: Instant, look: Look) -> Next {
         self.seen |= look.window.is_some();
+        if look.front != Front::System {
+            self.near = look.front == Front::Settings;
+        }
         if look.allowed {
             let done = *self.done.get_or_insert(now);
             if now.duration_since(done) >= SAYS_DONE {
@@ -210,7 +216,7 @@ impl Watch {
         };
         match look.window {
             _ if over => Next::Close,
-            Some(window) if look.front != Front::Other => Next::Show(window),
+            Some(window) if self.near => Next::Show(window),
             _ => Next::Hide,
         }
     }

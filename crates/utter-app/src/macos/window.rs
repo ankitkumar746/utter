@@ -521,6 +521,9 @@ struct Ui {
     closed_sheet: RefCell<Option<OpenSheet>>,
     /// The box beside System Settings, while the user is there to allow something.
     guide: RefCell<Option<Guide>>,
+    /// The box that was there last, kept until the next one: AppKit may still be busy with a
+    /// click on its button.
+    closed_guide: RefCell<Option<Guide>>,
     /// The next look at System Settings is on its way.
     following: Cell<bool>,
     section: Cell<Section>,
@@ -605,6 +608,7 @@ impl Ui {
             sheet: RefCell::default(),
             closed_sheet: RefCell::default(),
             guide: RefCell::default(),
+            closed_guide: RefCell::default(),
             following: Cell::new(false),
             section: Cell::new(options.page.unwrap_or(Section::General)),
             shown: Cell::new(None),
@@ -1139,8 +1143,13 @@ impl Ui {
 
     fn close_guide(&self) {
         if let Some(guide) = self.guide.take() {
-            guide.panel.orderOut(None);
+            self.put_away(guide);
         }
+    }
+
+    fn put_away(&self, guide: Guide) {
+        guide.panel.orderOut(None);
+        self.closed_guide.replace(Some(guide));
     }
 
     /// Whether macOS allows `what` now, as far as this window knows.
@@ -1177,7 +1186,7 @@ impl Ui {
         let now = settings_now(self.allows(guide.watch.what));
         match guide.watch.look(Instant::now(), now) {
             Next::Close => {
-                guide.panel.orderOut(None);
+                self.put_away(guide);
                 self.following.set(false);
                 return;
             }
@@ -1257,7 +1266,8 @@ impl Ui {
 
     /// The window came in sight, or went out of it.
     fn sight_changed(&self) {
-        // The app's own state: the event is about that one, and the window is all it shows.
+        // The app's own state: the event is about that one, and besides the window there is
+        // only the box beside System Settings, which wants to know what is allowed too.
         let now = NSApplication::sharedApplication(self.kit.mtm).occlusionState();
         self.send(Job::Watch(
             now.contains(NSApplicationOcclusionState::Visible),
@@ -2143,11 +2153,18 @@ fn look_later() {
     });
 }
 
+/// Whether this is the System Settings that came with macOS, and not an app with its ID.
+fn is_apples(app: &NSRunningApplication) -> bool {
+    let path = app.bundleURL().and_then(|url| url.path());
+    path.is_some_and(|path| path.to_string().starts_with("/System/Applications/"))
+}
+
 /// Where System Settings is, and which app is in front.
 fn settings_now(allowed: bool) -> guide::Look {
     let id = NSString::from_str("com.apple.systempreferences");
     let settings = NSRunningApplication::runningApplicationsWithBundleIdentifier(&id);
-    let pid = settings.iter().next().map(|app| app.processIdentifier());
+    let settings = settings.iter().find(|app| is_apples(app));
+    let pid = settings.map(|app| app.processIdentifier());
     let front = match NSWorkspace::sharedWorkspace().frontmostApplication() {
         Some(app) if Some(app.processIdentifier()) == pid => Front::Settings,
         Some(app) if app.activationPolicy() == NSApplicationActivationPolicy::Regular => {
