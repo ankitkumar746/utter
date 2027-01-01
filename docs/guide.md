@@ -308,6 +308,13 @@ by macOS at first use, or switched on in System Settings):
 | Microphone | to record while you dictate | no dictation |
 | [Pasting](#pasting) (optional on macOS 27.3 and later) | to press ⌘V (and ⌘Z, only with [Quick actions](#quick-actions) on) | utter copies your words and says "Copied: press ⌘V to paste" |
 
+When utter's window sends you to System Settings for Input Monitoring or pasting, a small box
+stands beside System Settings and says what to click. It only shows text. To follow System
+Settings, utter asks macOS a few times a second where the windows on screen are and which app is
+in front, until it is allowed, you close the box, or System Settings or utter's window is closed.
+It uses the place of System Settings and forgets the rest; it does not ask for the titles or
+contents of windows.
+
 ### Pasting
 
 To put your words where your cursor is, utter presses ⌘V, once per dictation. macOS must

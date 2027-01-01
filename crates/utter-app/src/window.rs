@@ -20,6 +20,9 @@ use utter_core::paths::UtterHome;
 use crate::menu::{self, Choice};
 use crate::permissions::Grant;
 
+pub mod guide;
+#[cfg(test)]
+mod guide_tests;
 pub mod layout;
 pub mod open;
 mod pages;

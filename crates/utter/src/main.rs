@@ -70,6 +70,9 @@ enum Cmd {
         /// Open the sheet with the steps that let utter paste.
         #[arg(long, conflicts_with = "uninstall")]
         paste_steps: bool,
+        /// Draw the box that stands beside System Settings, for `--snapshot` (development).
+        #[arg(long, requires = "snapshot")]
+        guide: Option<WindowGuide>,
         /// Make the window as high as its page, so nothing has to scroll.
         #[arg(long)]
         whole: bool,
@@ -220,6 +223,12 @@ enum Cmd {
 enum WindowAppearance {
     Light,
     Dark,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum WindowGuide {
+    Keys,
+    Paste,
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -413,11 +422,12 @@ fn main() -> ExitCode {
             pretend,
             uninstall,
             paste_steps,
+            guide,
             whole,
             snapshot,
         }) => run(|home, _| {
             use utter_app::macos::window::{Appearance, Options, SheetKind};
-            use utter_app::window::{Section, trial::Pretend};
+            use utter_app::window::{Permission, Section, trial::Pretend};
             let options = Options {
                 appearance: appearance.map(|a| match a {
                     WindowAppearance::Light => Appearance::Light,
@@ -438,6 +448,10 @@ fn main() -> ExitCode {
                     (_, true) => Some(SheetKind::PasteSteps),
                     _ => None,
                 },
+                guide: guide.map(|guide| match guide {
+                    WindowGuide::Keys => Permission::Keys,
+                    WindowGuide::Paste => Permission::Paste,
+                }),
                 whole,
                 snapshot,
                 ..window_options(home, started)
@@ -703,6 +717,7 @@ fn window_options(
         appearance: None,
         page: None,
         sheet: None,
+        guide: None,
         whole: false,
         snapshot: None,
         started,
@@ -1532,6 +1547,10 @@ mod docs_tests {
         assert_eq!(refused, clap::error::ErrorKind::MissingRequiredArgument);
         assert!(parse(&["--pretend"]).is_ok());
         assert!(parse(&["--pretend", "stopped"]).is_ok());
+        assert!(parse(&["--pretend", "--guide", "paste"]).is_ok());
+        // The box alone is only for a picture.
+        let alone = ["utter", "window", "--pretend", "--guide", "paste"];
+        assert!(super::Cli::try_parse_from(alone).is_err());
     }
 
     #[test]
