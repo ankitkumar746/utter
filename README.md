@@ -19,7 +19,8 @@ through a small private API.
 ## What it does not do (yet)
 
 - Runs only on Macs with Apple Silicon; no Intel, Windows or Linux.
-- English only: the speech models utter offers today are English.
+- English only for now. Some of the speech models utter offers know more languages, but
+  utter cannot use them yet.
 - No prebuilt download: you build it from source (one command, below).
 - `utter transcribe` does not read WMA files, nor WebM and MKV files whose sound is not Opus,
   and does not tell who is speaking.

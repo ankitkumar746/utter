@@ -4,26 +4,20 @@
 //! weights are memory-mapped, so most of them sit in the file cache, which macOS can
 //! drop without swapping.
 
+use std::cell::RefCell;
+
 use transcribe_cpp::{
     ErrorKind, Feature, Model, ModelOptions, ParakeetBufferedStreamOptions, RunOptions, Session,
     StreamExtension, StreamOptions, TimestampKind, VadOptions, VadSession,
 };
 
-use crate::prep::{Heard, Places, gaps, hear_all, pick_language, reply_language, trim};
+use crate::job::{self, Able, Hear, MIN_SILENCE_MS, SPEECH_PAD_MS, Told, to_f32};
+use crate::prep::{Heard, reply_language};
 use crate::{
     Engine, EngineError, EngineInfo, JobOptions, LiveEnd, LiveInput, LiveIo, LoadSpec, Transcript,
     WorkerText,
 };
 use utter_core::verified::FileCheck;
-
-/// Samples per millisecond at 16 kHz.
-const PER_MS: usize = 16;
-/// Pauses shorter than this are left inside a speech segment.
-const MIN_SILENCE_MS: i32 = 500;
-/// Padding kept on both sides of each speech segment, so edge words are not clipped.
-const SPEECH_PAD_MS: i32 = 200;
-/// A longer pause is shortened to this.
-const MAX_GAP_MS: usize = 400;
 
 /// Live transcription: audio per model step, and how far ahead of a word the model
 /// looks before it commits it (the first words show after about 1.7 s of speech).
@@ -45,46 +39,51 @@ struct Loaded {
     backend: String,
 }
 
-/// Runs the model once over `piece`.
-fn hear(session: &mut Session, piece: &[f32], run: &RunOptions) -> Result<Heard, EngineError> {
-    let (result, incomplete) = match session.run(piece, run) {
-        Ok(t) => (t, false),
-        Err(e) => match (e.kind(), e.partial()) {
-            (ErrorKind::OutputTruncated | ErrorKind::OutputRepetition, Some(partial)) => {
-                (partial.clone(), true)
-            }
-            (
-                ErrorKind::InputTooLong | ErrorKind::InputTooShort | ErrorKind::InvalidArgument,
-                _,
-            ) => {
-                return Err(EngineError::BadAudio(text(&e)));
-            }
-            _ => return Err(EngineError::Internal(text(&e))),
-        },
-    };
-    Ok(Heard {
-        text: result.text,
-        language: result.language,
-        incomplete,
-    })
-}
+impl Hear for Loaded {
+    fn hear(&mut self, piece: &[f32], told: &Told) -> Result<Heard, EngineError> {
+        let run = RunOptions {
+            language: told.language.clone(),
+            vocabulary: told.hints.clone(),
+            timestamps: TimestampKind::None,
+            ..RunOptions::default()
+        };
+        let (result, incomplete) = match self.session.run(piece, &run) {
+            Ok(t) => (t, false),
+            Err(e) => match (e.kind(), e.partial()) {
+                (ErrorKind::OutputTruncated | ErrorKind::OutputRepetition, Some(partial)) => {
+                    (partial.clone(), true)
+                }
+                (
+                    ErrorKind::InputTooLong | ErrorKind::InputTooShort | ErrorKind::InvalidArgument,
+                    _,
+                ) => {
+                    return Err(EngineError::BadAudio(text(&e)));
+                }
+                _ => return Err(EngineError::Internal(text(&e))),
+            },
+        };
+        Ok(Heard {
+            text: result.text,
+            language: result.language,
+            incomplete,
+        })
+    }
 
-/// The stretches of speech in `audio`, in samples; `None` without a silence detector or
-/// when it fails.
-fn speech_in(vad: Option<&mut VadSession>, audio: &[f32]) -> Option<Vec<(usize, usize)>> {
-    let options = VadOptions {
-        min_silence_ms: MIN_SILENCE_MS,
-        speech_pad_ms: SPEECH_PAD_MS,
-        ..VadOptions::default()
-    };
-    let found = vad?.run(audio, &options).ok()?;
-    let at = |sample| usize::try_from(sample).unwrap_or(0);
-    let spans = found.segments.iter();
-    Some(
-        spans
-            .map(|s| (at(s.start_sample), at(s.end_sample)))
-            .collect(),
-    )
+    fn speech_in(&mut self, audio: &[f32]) -> Option<Vec<(usize, usize)>> {
+        let options = VadOptions {
+            min_silence_ms: MIN_SILENCE_MS as i32,
+            speech_pad_ms: SPEECH_PAD_MS as i32,
+            ..VadOptions::default()
+        };
+        let found = self.vad.as_mut()?.run(audio, &options).ok()?;
+        let at = |sample| usize::try_from(sample).unwrap_or(0);
+        let spans = found.segments.iter();
+        Some(
+            spans
+                .map(|s| (at(s.start_sample), at(s.end_sample)))
+                .collect(),
+        )
+    }
 }
 
 impl std::fmt::Debug for TranscribeCpp {
@@ -204,66 +203,12 @@ impl Engine for TranscribeCpp {
         let Some(loaded) = self.loaded.as_mut() else {
             return Err(EngineError::Internal(WorkerText::new("no model loaded")));
         };
-        let pcm: Vec<f32> = samples.iter().map(|&s| f32::from(s) / 32768.0).collect();
-        let language = pick_language(opts.lang.as_deref(), &loaded.languages);
-
-        let mut speech_ms = None;
-        let mut places = Places::whole(pcm.len());
-        let mut audio = pcm;
-        if opts.trim_silence
-            && let Some(segments) = speech_in(loaded.vad.as_mut(), &audio)
-        {
-            let (trimmed, speech, kept) = trim(&audio, &segments, MAX_GAP_MS * PER_MS);
-            speech_ms = Some((speech / PER_MS) as u64);
-            audio = trimmed;
-            places = kept;
-        }
-        if speech_ms == Some(0) || audio.is_empty() {
-            return Ok(Transcript {
-                raw: String::new(),
-                lang: reply_language(None, language.as_deref(), &loaded.languages),
-                hints_used: false,
-                speech_ms: speech_ms.or(Some(0)),
-                incomplete: false,
-                gaps: Vec::new(),
-            });
-        }
-
-        let vocabulary = if loaded.vocabulary {
-            opts.hints.clone()
-        } else {
-            Vec::new()
+        let languages = loaded.languages.clone();
+        let able = Able {
+            languages: &languages,
+            hints: loaded.vocabulary,
         };
-        let hints_used = !vocabulary.is_empty();
-        let run = RunOptions {
-            language: language.clone(),
-            vocabulary,
-            timestamps: TimestampKind::None,
-            ..RunOptions::default()
-        };
-        let session = &mut loaded.session;
-        let vad = &mut loaded.vad;
-        let (heard, missing) = hear_all(
-            &audio,
-            // A piece is at most 30 seconds of audio: a second or two of work.
-            |piece| match stopped() {
-                true => Err(EngineError::Stopped(WorkerText::new("stopped"))),
-                false => hear(session, piece, &run),
-            },
-            |piece| speech_in(vad.as_mut(), piece),
-        )?;
-        Ok(Transcript {
-            raw: heard.text,
-            lang: reply_language(
-                heard.language.as_deref(),
-                language.as_deref(),
-                &loaded.languages,
-            ),
-            hints_used,
-            speech_ms,
-            incomplete: heard.incomplete,
-            gaps: gaps(&missing, &places),
-        })
+        job::transcribe(&RefCell::new(loaded), able, samples, opts, stopped)
     }
 
     fn live(&mut self, opts: &JobOptions, io: &mut dyn LiveIo) -> Result<LiveEnd, EngineError> {
@@ -275,7 +220,7 @@ impl Engine for TranscribeCpp {
                 "the model does not support streaming",
             )));
         }
-        let language = pick_language(opts.lang.as_deref(), &loaded.languages);
+        let language = job::language(opts.lang.as_deref(), &loaded.languages);
         // No hints: the library ignores them while streaming. No silence trimming: the
         // audio is not all there yet.
         let run = RunOptions {
@@ -304,9 +249,8 @@ impl Engine for TranscribeCpp {
                     if samples.is_empty() {
                         continue;
                     }
-                    let pcm: Vec<f32> = samples.iter().map(|&s| f32::from(s) / 32768.0).collect();
                     let update = stream
-                        .feed(&pcm)
+                        .feed(&to_f32(&samples))
                         .map_err(|e| EngineError::Internal(text(&e)))?;
                     if update.result_changed {
                         let full = stream.text().full;

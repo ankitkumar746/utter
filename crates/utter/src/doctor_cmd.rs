@@ -5,7 +5,7 @@
 use std::io::Write;
 use std::path::Path;
 
-use utter_core::models::{Entry, Kind};
+use utter_core::models::{self, Entry, Kind};
 use utter_core::paths::UtterHome;
 
 use crate::cmd::{CmdError, Out, printable};
@@ -518,9 +518,15 @@ fn model(
             Some(redownload),
         );
     }
-    if let Some(vad) = d.list.iter().find(|e| e.kind == Kind::SilenceDetector) {
+    if let Some(vad) = models::silence_for(d.list, entry) {
         if utter_core::download::record(d.home, vad).is_some() {
             f.ok("silence", "the silence detector is ready".into());
+        } else if entry.needs_silence {
+            f.problem(
+                "silence",
+                format!("the silence detector is missing, and {id} does not work without it"),
+                format!("utter models download {id}"),
+            );
         } else {
             f.note(
                 "silence",
@@ -927,6 +933,8 @@ pub fn engine_check(
             entry.id, entry.id
         ))
     })?;
+    let silence = models::silence_for(d.list, entry)
+        .and_then(|e| Some((e, utter_core::download::record(d.home, e)?)));
     let audio = utter_core::wav::parse_wav(&clip.wav)
         .map_err(|_| CmdError("the built-in test clip cannot be read".into()))?;
     writeln!(
@@ -940,9 +948,14 @@ pub fn engine_check(
         .load(&utter_core::proto::LoadSpec {
             model_id: entry.model_id(),
             model_path: d.home.models_dir().join(entry.file),
-            vad_path: None,
+            vad_path: silence
+                .as_ref()
+                .map(|(e, _)| d.home.models_dir().join(e.file)),
             model_check: Some(utter_core::verified::FileCheck::of(&record)),
-            vad_check: None,
+            vad_check: silence
+                .as_ref()
+                .map(|(_, r)| utter_core::verified::FileCheck::of(r)),
+            on_cpu: entry.on_cpu,
         })
         .map_err(|e| {
             CmdError(format!(

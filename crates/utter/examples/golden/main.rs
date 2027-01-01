@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! golden [--compare] [--accept]      run every clip with the default model
+//! golden --model <id>                the same with another model; it has no baseline
 //! golden add <name> <file> [--text-file <file>]   add one of your recordings
 //! golden serve                       a temporary utter for trying a client; Enter stops it
 //! ```
@@ -38,6 +39,10 @@ fn main() -> ExitCode {
         _ => run(
             args.iter().any(|a| a == "--compare"),
             args.iter().any(|a| a == "--accept"),
+            args.iter()
+                .position(|a| a == "--model")
+                .and_then(|i| args.get(i + 1))
+                .map(String::as_str),
         ),
     };
     match result {
@@ -405,7 +410,10 @@ struct Baselines {
     private: Baseline,
 }
 
-fn run(compare: bool, accept: bool) -> Result<bool, String> {
+fn run(compare: bool, accept: bool, model: Option<&str>) -> Result<bool, String> {
+    if model.is_some() && (compare || accept) {
+        return Err("--model goes without --compare and --accept".into());
+    }
     let started = Instant::now();
     let _only_run = daemon::run_lock(Path::new("/tmp"))?;
     daemon::sweep_stale(Path::new("/tmp"));
@@ -432,14 +440,18 @@ fn run(compare: bool, accept: bool) -> Result<bool, String> {
             Baseline::default()
         },
     };
-    let model = models::default_model().id;
+    let model = model.unwrap_or(models::default_model().id);
     let all: Vec<&Clip> = clips.iter().collect();
 
     let d = Daemon::start(&utter, model, false)?;
     let outcomes = run_clips(&d, &all, model)?;
+    let graphics = d.graphics_mb();
     drop(d);
 
     let (failed, better) = report(&clips, &outcomes, &base, model);
+    if let Some(mb) = graphics {
+        println!("Graphics memory in use besides: {mb} MB");
+    }
     write_results(&outcomes, &pdir, model)?;
     if better > 0 {
         println!("\n{better} clip(s) improved: `just golden-accept` makes them the new baseline.");

@@ -127,21 +127,70 @@ impl std::fmt::Debug for Heard {
     }
 }
 
-/// Hears `audio` in pieces, and a piece with speech but no text again in short ones. `hear`
-/// runs the model once; `speech_in` is the silence detector: the stretches of speech, `None`
-/// without one. Returns what was heard and where text may be missing.
+/// A word, and where in the audio it starts (in samples). Its `Debug` output never shows the word.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Said {
+    /// The word, with its marks.
+    pub text: String,
+    /// Where it starts.
+    pub at: usize,
+    /// It belongs to the word before, without a space.
+    pub join: bool,
+}
+
+impl std::fmt::Debug for Said {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Said")
+            .field("at", &self.at)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Words, each with whether it joins the one before, as text.
+pub fn in_a_row<'a>(words: impl IntoIterator<Item = (&'a str, bool)>) -> String {
+    let mut text = String::new();
+    for (word, join) in words {
+        if !text.is_empty() && !join {
+            text.push(' ');
+        }
+        text.push_str(word);
+    }
+    text
+}
+
+/// The text of the words in `said` that start from `from` on and before `to`. Words that join
+/// the one before stay with it.
+pub fn said_between(said: &[Said], from: usize, to: usize) -> Heard {
+    let mut at = 0;
+    let inside = said.iter().filter(|word| {
+        if !word.join {
+            at = word.at;
+        }
+        (from..to).contains(&at)
+    });
+    Heard {
+        text: in_a_row(inside.map(|word| (word.text.as_str(), word.join))),
+        ..Heard::default()
+    }
+}
+
+/// Hears `audio` in pieces, and a piece with speech but no text again in short ones. `first`
+/// gives the text of the audio between two samples; `hear` runs the model once over the audio
+/// given; `speech_in` is the silence detector: the stretches of speech, `None` without one.
+/// Returns what was heard and where text may be missing.
 ///
 /// A long recording goes in pieces cut at pauses, which keeps the engine's working memory to
 /// that of 30 seconds (a 5-minute pass at once needs 1.2 GB more).
 pub fn hear_all<E>(
     audio: &[f32],
+    mut first: impl FnMut(usize, usize) -> Result<Heard, E>,
     mut hear: impl FnMut(&[f32]) -> Result<Heard, E>,
     mut speech_in: impl FnMut(&[f32]) -> Option<Vec<(usize, usize)>>,
 ) -> Result<(Heard, Vec<Missing>), E> {
     let mut all = Pieces::default();
     for (from, to) in pieces(audio.len(), cuts(audio)) {
         let piece = &audio[from..to];
-        let heard = hear(piece)?;
+        let heard = first(from, to)?;
         // Speech without a word: hear it again. Only where the silence detector finds speech,
         // as the model can make up words for short noise.
         if heard.text.trim().is_empty()
@@ -609,7 +658,8 @@ mod tests {
         let (audio, _, places) = trim(&samples, &[(40 * S, 45 * S)], S);
         let Ok((heard, missing)) = hear_all(
             &audio,
-            |_| Ok::<_, ()>(says("")),
+            |_, _| Ok::<_, ()>(says("")),
+            |_| Ok(says("")),
             |piece| Some(vec![(S, piece.len().min(4 * S))]),
         ) else {
             panic!("heard");
@@ -645,7 +695,8 @@ mod tests {
             from => second(from - a, piece.len()),
         };
         let speech = |_: &[f32]| Some(vec![(S, 4 * S)]);
-        let Ok((heard, missing)) = hear_all(&audio, hear, speech) else {
+        let first = |from: usize, to: usize| hear(&audio[from..to]);
+        let Ok((heard, missing)) = hear_all(&audio, first, hear, speech) else {
             panic!("heard");
         };
         (heard, missing, a)
@@ -662,6 +713,30 @@ mod tests {
             !shown.contains("secret") && !shown.contains("xx"),
             "{shown}"
         );
+        let said = Said {
+            text: "secret".into(),
+            at: 7,
+            join: false,
+        };
+        assert_eq!(format!("{said:?}"), "Said { at: 7, .. }");
+    }
+
+    #[test]
+    fn words_go_to_the_piece_they_start_in() {
+        let word = |text: &str, at, join| Said {
+            text: text.into(),
+            at,
+            join,
+        };
+        let said = [
+            word("one", 5, false),
+            word("two", 9, false),
+            word("!", 10, true),
+            word("three", 10, false),
+        ];
+        assert_eq!(said_between(&said, 0, 10).text, "one two!");
+        assert_eq!(said_between(&said, 10, 20).text, "three");
+        assert_eq!(said_between(&said, 20, 30).text, "");
     }
 
     #[test]
@@ -737,12 +812,13 @@ mod tests {
     fn silence_is_not_heard_twice_and_not_missing() {
         for found in [None, Some(Vec::new())] {
             let mut runs = 0;
-            let hear = |_: &[f32]| {
+            let first = |_, _| {
                 runs += 1;
                 Ok::<_, ()>(says(""))
             };
+            let again = |_: &[f32]| panic!("heard twice");
             let audio = speech(10.0, &[]);
-            let Ok((_, missing)) = hear_all(&audio, hear, |_: &[f32]| found.clone()) else {
+            let Ok((_, missing)) = hear_all(&audio, first, again, |_: &[f32]| found.clone()) else {
                 panic!("heard");
             };
             assert!(missing.is_empty());

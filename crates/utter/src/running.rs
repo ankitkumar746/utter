@@ -214,7 +214,10 @@ fn write_details(
             };
             let place = match (loaded, model["backend"].as_str()) {
                 (true, Some("gpu")) => ", on the GPU",
-                (true, Some("cpu")) => ", on the CPU (slow)",
+                (true, Some("cpu")) => match utter_core::models::find(id) {
+                    Some(e) if e.on_cpu => ", on the CPU",
+                    _ => ", on the CPU (slow)",
+                },
                 _ => "",
             };
             writeln!(w, "  model      {id}, {when}{place}")?;

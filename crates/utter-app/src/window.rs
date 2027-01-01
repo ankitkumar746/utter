@@ -365,6 +365,8 @@ pub enum Action {
     Back,
     /// Setup: goes on without this permission.
     Later(Permission),
+    /// Setup: this speech model was picked. Nothing is downloaded yet.
+    ChooseModel(&'static str),
     /// Setup: the box about the model's licences was ticked, or the tick taken away.
     Accept(bool),
     /// Setup: the same for starting at login, which happens when setup is done.
@@ -791,6 +793,13 @@ pub fn job(click: Click) -> Job {
             Some(entry) => Job::Act(Action::UseModel(entry.id)),
             None => Job::Refresh,
         },
+        Click::Choice {
+            key: setup::CHOOSE,
+            value,
+        } => match models::find(&value) {
+            Some(entry) => Job::Act(Action::ChooseModel(entry.id)),
+            None => Job::Refresh,
+        },
         Click::Choice { key, value } => Job::Set {
             key: key.to_owned(),
             value: plain_value(&value),
@@ -894,7 +903,7 @@ pub fn question(click: &Click, facts: &Facts) -> Option<Question> {
         Click::Press(Press::Act(Action::RemoveModel(id))) => {
             let entry = models::find(id)?;
             alert(
-                format!("Remove “{id}”?"),
+                format!("Remove “{}”?", entry.name),
                 format!(
                     "This frees {} on this Mac. You can download it again at any time.",
                     pages::mb(entry.size)
@@ -906,20 +915,17 @@ pub fn question(click: &Click, facts: &Facts) -> Option<Question> {
         Click::Press(Press::Act(Action::Download(id))) => {
             let entry = models::find(id)?;
             // As in `utter models download`: it comes with every model.
-            let silence = models::LIST
-                .iter()
-                .find(|e| e.kind == models::Kind::SilenceDetector)
-                .map(|e| {
-                    format!(
-                        "\n\nWith it comes the small part that finds silence ({}), under the {} \
-                         licence: {}",
-                        pages::mb(e.size),
-                        e.licence,
-                        e.licence_url
-                    )
-                });
+            let silence = models::silence_for(models::LIST, entry).map(|e| {
+                format!(
+                    "\n\nWith it comes the small part that finds silence ({}), under the {} \
+                     licence: {}",
+                    pages::mb(e.size),
+                    e.licence,
+                    e.licence_url
+                )
+            });
             alert(
-                format!("Download “{id}”?"),
+                format!("Download “{}”?", entry.name),
                 format!(
                     "{} from huggingface.co. To use it you must accept its licence, the {}, \
                      which you can read at {}{}",

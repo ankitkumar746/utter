@@ -77,9 +77,10 @@ Every test runs headless (tests use their own `UTTER_HOME`).
 - Menu texts are fixed per state (`menu::view`); the menu is changed only where a value
   changed (`menu::changes`). The icons are `crates/utter-app/assets/menu-*.png`, drawn by
   `python3 packaging/icon/draw.py --menu <dir>`.
-- Unsafe code: `crates/utter/tests/no_unsafe.rs` allows it only in `peer.rs`,
-  `memory.rs` and `utter-app/src/macos/keyboard_layout.rs` (Carbon's layout lookup for
-  ⌘V), and bans the objc2 macros that hide it (plan C10).
+- Unsafe code: `crates/utter/tests/no_unsafe.rs` allows it only in the files it lists, each
+  with its reason, and bans the objc2 macros that hide it (plan C10). `vendor/` holds code by
+  others, which has unsafe code of its own: the same test pins every file of it by its checksum
+  (`vendor/tinyasr/SHA256SUMS`).
 
 ## Dictation
 
@@ -158,7 +159,9 @@ time, since each loads a 731 MB model. They need these files:
 | `~/.utter/models/ggml-silero-v6.2.0.bin` | the silence detector (Silero VAD, MIT) |
 
 `UTTER_TEST_MODEL` and `UTTER_TEST_VAD` point the engine tests at other files. Get them
-with `utter models download`. The last test runs the real `utter daemon` in a temporary
+with `utter models download`. One test goes through the list's other models: it tests each
+one that is in `~/.utter/models` (or the folder in `UTTER_TEST_MODELS`) and names those that
+are not. The last test runs the real `utter daemon` in a temporary
 home with both files hard-linked in and recorded as verified (the daemon refuses
 unverified files and symbolic links; hard links need the temporary folder on the same
 disk as `~/.utter`): it waits for the self-test (about half a minute), transcribes speech
@@ -167,6 +170,15 @@ speech with macOS `say` at run time; that audio is never stored in the repo.
 
 Avoid running the real-model tests while the installed utter has a model loaded: on an
 8 GB Mac two loaded models at once push the machine into swap.
+
+## The TinyASR engine
+
+`vendor/tinyasr` is an unchanged copy of TinyASR's source with a manifest of utter's own;
+its `README.md` says from which commit, and why it is a copy. The worker picks the engine by
+the model's file name: `.tzf.gz` is TinyASR's, anything else transcribe.cpp's. TinyASR runs
+on the processor, so its list entry has `on_cpu`: for it, the sandbox check that a model is
+on the graphics processor expects the opposite. It does not load without its own silence
+detector (`needs_silence`).
 
 ## Golden accuracy run
 
@@ -208,6 +220,10 @@ model does not count. Memory is shown (the worker's peak), never judged.
   sets a weak baseline. Fix references that are wrong instead of accepting them.
 - `just golden --compare` also runs the smaller Q4_K_M model (if downloaded) and the
   clips with terms with hints on, and prints one table to compare.
+
+- `just golden --model <id>` runs the public clips with another downloaded model and prints
+  its share of wrong words and its memory. Other models have no baseline, so each clip says
+  "no baseline" and the run counts as failed; read the totals.
 
 What utter wrote for the public clips is in `target/golden/<model>.json`. Nothing the
 run prints holds the text of your recordings or what utter wrote for them; that stays in

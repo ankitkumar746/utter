@@ -554,8 +554,7 @@ fn model_steps(
     section(ctx, "SPEECH MODEL")?;
     let list = ctx.list;
     let entry = match chosen {
-        None => default_model(list)
-            .ok_or_else(|| CmdError("this utter lists no speech model".into()))?,
+        None => choose_model(ctx, yes)?,
         Some(id) => match list.iter().find(|e| e.id == id) {
             Some(e) => e,
             None => {
@@ -615,6 +614,53 @@ fn model_steps(
         ctx.look.good(&format!("{done}{and} set as your model"))
     };
     say(ctx, PAD, &good)
+}
+
+/// Asks which of setup's models to get; Return alone, `--yes` and a run without a terminal
+/// take the recommended one. It is shown on the side the question is on.
+fn choose_model<'a>(ctx: &mut Ctx<'a>, yes: bool) -> Result<&'a Entry, CmdError> {
+    let list = ctx.list;
+    let first =
+        default_model(list).ok_or_else(|| CmdError("this utter lists no speech model".into()))?;
+    let offered: Vec<&Entry> = utter_core::models::in_setup(list).collect();
+    if yes || !ctx.interactive || offered.len() < 2 {
+        return Ok(first);
+    }
+    for (i, e) in offered.iter().enumerate() {
+        let tag = if e.id == first.id {
+            " (recommended)"
+        } else {
+            ""
+        };
+        writeln!(
+            ctx.err,
+            "{PAD}{}  {}{tag}\n{PAD}   {} MB, about {} MB of memory while in use\n{PAD}   {}",
+            i + 1,
+            ctx.look.bold(e.name),
+            models_cmd::mb(e.size),
+            e.memory_mb,
+            e.about
+        )?;
+    }
+    writeln!(ctx.err)?;
+    let question = format!("{PAD}Which one, 1 to {}? [1]", offered.len());
+    loop {
+        // Ctrl-D takes the first one too: nothing is downloaded before the next question.
+        let Some(a) = answer(ctx, &question)?.filter(|a| !a.is_empty()) else {
+            writeln!(ctx.err)?;
+            return Ok(first);
+        };
+        let picked = a.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+        if let Some(e) = picked.and_then(|i| offered.get(i)) {
+            writeln!(ctx.err)?;
+            return Ok(e);
+        }
+        writeln!(
+            ctx.err,
+            "{PAD}Please type a number from 1 to {}.",
+            offered.len()
+        )?;
+    }
 }
 
 /// Asks once, for the download and the licences not accepted yet, then downloads. `None`: not
@@ -770,6 +816,7 @@ mod tests {
         started: usize,
     }
 
+    /// A run with one model to offer.
     fn run(
         home: &UtterHome,
         answers: &str,
@@ -778,7 +825,27 @@ mod tests {
         mac: Mac,
         service: bool,
     ) -> Run {
-        let list = test_list();
+        run_with(&test_list(), home, answers, interactive, yes, mac, service)
+    }
+
+    /// A run with two models to offer: m-small and m-other.
+    fn run_two(home: &UtterHome, answers: &str, interactive: bool, yes: bool) -> Run {
+        let mut list = test_list();
+        for e in list.iter_mut().filter(|e| e.kind == Kind::Speech) {
+            e.in_setup = true;
+        }
+        run_with(&list, home, answers, interactive, yes, MAC, true)
+    }
+
+    fn run_with(
+        list: &[Entry],
+        home: &UtterHome,
+        answers: &str,
+        interactive: bool,
+        yes: bool,
+        mac: Mac,
+        service: bool,
+    ) -> Run {
         let base = server();
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let mut input = std::io::Cursor::new(answers.as_bytes().to_vec());
@@ -791,7 +858,7 @@ mod tests {
         let result = {
             let mut ctx = Ctx {
                 home,
-                list: &list,
+                list,
                 out: &mut out,
                 err: &mut err,
                 input: &mut input,
@@ -877,6 +944,47 @@ mod tests {
         assert!(r.out.contains("✓ Already downloaded"), "{}", r.out);
         assert!(!r.err.contains("download"), "{}", r.err);
         assert!(r.out.contains("Setup done."), "{}", r.out);
+    }
+
+    #[test]
+    fn a_model_is_picked_by_its_number() {
+        let (_d, home) = home();
+        // Two answers that are no model, then the second one; its licence; the start.
+        let r = run_two(&home, "0\nx\n2\ny\n\n", true, false);
+        r.result.expect("setup");
+        assert_eq!(
+            r.err.matches("Please type a number from 1 to 2.").count(),
+            2
+        );
+        assert!(r.err.contains("Which one, 1 to 2? [1]"), "{}", r.err);
+        assert!(r.err.contains("(recommended)"), "{}", r.err);
+        assert_eq!(chosen(&home).as_deref(), Some("m-other"), "{}", r.out);
+        // It stays: the next run does not ask again.
+        let r = run_two(&home, "\n", true, false);
+        assert!(!r.err.contains("Which one"), "{}", r.err);
+        assert_eq!(chosen(&home).as_deref(), Some("m-other"));
+    }
+
+    #[test]
+    fn return_alone_takes_the_recommended_model_but_no_licence() {
+        let (_d, home) = home();
+        let r = run_two(&home, "\ny\n\n", true, false);
+        r.result.expect("setup");
+        assert_eq!(chosen(&home).as_deref(), Some("m-small"));
+        let (_d, home) = self::home();
+        let r = run_two(&home, "\n\n\n", true, false);
+        r.result.expect("setup");
+        assert_eq!(chosen(&home), None, "{}", r.out);
+    }
+
+    #[test]
+    fn yes_and_scripts_are_not_asked_which_model() {
+        for (interactive, yes) in [(true, true), (false, true)] {
+            let (_d, home) = home();
+            let r = run_two(&home, "", interactive, yes);
+            assert!(!r.err.contains("Which one"), "{}", r.err);
+            assert!(r.out.contains("m-small"), "{}", r.out);
+        }
     }
 
     #[test]

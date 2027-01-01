@@ -1905,6 +1905,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinyasr"
+version = "0.1.0+caecfc0"
+
+[[package]]
 name = "tokio"
 version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1993,9 +1997,9 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "transcribe-cpp"
-version = "0.5.1"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61e75c48306ea56be8bb2361f03d81d6a5f9ad916e7a07ea8d3f64ed12749da0"
+checksum = "ed958c9cb5e615db6d234747d45c02d20dafd7f61a67a89fde9c4cba4523ebba"
 dependencies = [
  "log",
  "thiserror 2.0.21",
@@ -2005,9 +2009,9 @@ dependencies = [
 
 [[package]]
 name = "transcribe-cpp-sys"
-version = "0.5.1"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "323903fad2bcebaf025314ccb5dc3e178ba8e61622fc935fe17096d5ab93244b"
+checksum = "7f20aca77f01e07a7080ee850286b03518e65514b7478348287d2c7a7c69473e"
 dependencies = [
  "cmake",
  "serde_json",
@@ -2015,9 +2019,9 @@ dependencies = [
 
 [[package]]
 name = "transcribe-cpp-types"
-version = "0.5.1"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "876ac0d2b1f250507a2e9f46b1a8ec50dcad8371be83977d6e23e6a5824a9ef8"
+checksum = "7e7f97482b15eaef61f3233de7ddbf6b0fcef437e87df2f714408c4b79112d91"
 
 [[package]]
 name = "transpose"
@@ -2167,8 +2171,10 @@ dependencies = [
 name = "utter-engine"
 version = "1.2.0"
 dependencies = [
+ "flate2",
  "tempfile",
  "thiserror 2.0.21",
+ "tinyasr",
  "transcribe-cpp",
  "transcribe-cpp-sys",
  "utter-core",

@@ -30,6 +30,8 @@ fn entry(id: &'static str, file: &'static str, kind: Kind) -> Entry {
     Entry {
         id,
         kind,
+        name: "Test",
+        about: "Test",
         file,
         repo: "r/m",
         commit: "0123456789abcdef0123456789abcdef01234567",
@@ -40,6 +42,11 @@ fn entry(id: &'static str, file: &'static str, kind: Kind) -> Entry {
         licence_url: "https://example.com",
         languages: &["en"],
         hints: true,
+        live: false,
+        silence: Some("vad"),
+        needs_silence: false,
+        on_cpu: false,
+        in_setup: true,
         memory_mb: 1,
         graphics_mb: 0,
         engines: &[ENGINE],
@@ -56,6 +63,10 @@ fn test_models() -> Vec<Entry> {
         entry("streaming", "streaming.gguf", Kind::Speech),
         entry("x-fail-load", "x-fail-load.gguf", Kind::Speech),
         entry("slow", "slow-load-3000.gguf", Kind::Speech),
+        Entry {
+            needs_silence: true,
+            ..entry("needs-vad", "needs-vad.gguf", Kind::Speech)
+        },
         entry("vad", VAD, Kind::SilenceDetector),
     ]
 }
@@ -851,6 +862,25 @@ async fn silence_detector_file_is_picked_up_and_dropped() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(wait_state(&h.home, "ready").await["state"], "ready");
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_model_that_needs_its_silence_detector_waits_for_it() {
+    let h = new_home(&GOOD.replace("\"ok\"", "\"needs-vad\""), false);
+    place(&h.home, "needs-vad.gguf");
+    let d = launch(options(&h.home)).await;
+    let health = wait_state(&h.home, "error").await;
+    let detail = health["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains("silence detector") && detail.contains("utter models download needs-vad"),
+        "{health}"
+    );
+    place(&h.home, VAD);
+    wait_state(&h.home, "ready").await;
+    let (_, body) = transcribe(&h.home, &h.token, &wav(&[0; 16_000])).await;
+    assert_eq!(body["trimmed"], true, "{body}");
     d.handle.shutdown();
     let _ = d.task.await;
 }

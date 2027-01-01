@@ -266,6 +266,7 @@ enum WindowState {
     SetupSkipped,
     SetupLater,
     SetupModel,
+    SetupOtherModel,
     SetupDownloading,
     SetupDownloaded,
     SetupTry,
@@ -478,6 +479,7 @@ fn main() -> ExitCode {
                 WindowState::SetupSkipped => Pretend::SetupSkipped,
                 WindowState::SetupLater => Pretend::SetupLater,
                 WindowState::SetupModel => Pretend::SetupModel,
+                WindowState::SetupOtherModel => Pretend::SetupOtherModel,
                 WindowState::SetupDownloading => Pretend::SetupDownloading,
                 WindowState::SetupDownloaded => Pretend::SetupDownloaded,
                 WindowState::SetupTry => Pretend::SetupTry,
@@ -563,7 +565,7 @@ fn main() -> ExitCode {
                         "--engine skipped: the model check above did not pass".into(),
                     ));
                 }
-                let mut real = utter_engine::transcribe_cpp::TranscribeCpp::new();
+                let mut real = utter_engine::real::Real::new();
                 doctor_cmd::engine_check(&d, &mut real, &self_test_clips().short, io)?;
             }
             checked
@@ -1068,7 +1070,7 @@ fn paste_offer(app: &str, last: bool, again: bool) -> ExitCode {
 
 /// The speech worker: the real engine behind the daemon's pipe.
 fn run_worker() -> ExitCode {
-    utter_daemon::worker::worker_main(utter_engine::transcribe_cpp::TranscribeCpp::new)
+    utter_daemon::worker::worker_main(utter_engine::real::Real::new)
 }
 
 /// Whether utter's home is the default `~/.utter` (no `UTTER_HOME` elsewhere).

@@ -66,6 +66,8 @@ pub enum Pretend {
     SetupLater,
     /// The model, before its download.
     SetupModel,
+    /// The same, with another model picked.
+    SetupOtherModel,
     /// Its download.
     SetupDownloading,
     /// It is here.
@@ -98,7 +100,7 @@ pub enum Pretend {
 
 impl Pretend {
     /// Setup's screens, in order.
-    pub const SETUP: [Pretend; 14] = [
+    pub const SETUP: [Pretend; 15] = [
         Pretend::SetupWelcome,
         Pretend::SetupPermissions,
         Pretend::SetupWaiting,
@@ -108,6 +110,7 @@ impl Pretend {
         Pretend::SetupSkipped,
         Pretend::SetupLater,
         Pretend::SetupModel,
+        Pretend::SetupOtherModel,
         Pretend::SetupDownloading,
         Pretend::SetupDownloaded,
         Pretend::SetupTry,
@@ -199,9 +202,10 @@ fn setup(what: Pretend) -> Setup {
         }
         Pretend::SetupAllowed => (Step::Permissions, grants(true, true, true)),
         Pretend::SetupLater => (Step::Permissions, grants(false, false, false)),
-        Pretend::SetupModel | Pretend::SetupDownloading | Pretend::SetupDownloaded => {
-            (Step::Model, grants(true, true, true))
-        }
+        Pretend::SetupModel
+        | Pretend::SetupOtherModel
+        | Pretend::SetupDownloading
+        | Pretend::SetupDownloaded => (Step::Model, grants(true, true, true)),
         Pretend::SetupTry | Pretend::SetupWorked => (Step::TryIt, grants(true, true, true)),
         Pretend::SetupTryCopies => (Step::TryIt, grants(true, true, false)),
         _ => (Step::Welcome, grants(false, false, false)),
@@ -218,6 +222,9 @@ fn setup(what: Pretend) -> Setup {
             progress.leave(Permission::Paste);
         }
         Pretend::SetupWorked => progress.tried = true,
+        Pretend::SetupOtherModel => {
+            progress.model = models::in_setup(models::LIST).nth(1).map(|e| e.id);
+        }
         _ => {}
     }
     Setup {
@@ -228,7 +235,7 @@ fn setup(what: Pretend) -> Setup {
             free_gb: 212,
         },
         seen,
-        model: models::default_model().id,
+        model: progress.model.unwrap_or(models::default_model().id),
         ready: false,
         found: false,
         minutes: None,
@@ -442,6 +449,10 @@ impl TrialDaemon {
             },
             Action::Back => progress.step = progress.step.back().unwrap_or(progress.step),
             Action::Later(what) => progress.leave(what),
+            Action::ChooseModel(id) => {
+                progress.choose(id);
+                setup.model = id;
+            }
             Action::Accept(on) => progress.accepted = on,
             Action::AtLoginLater(on) => progress.login = on,
             Action::Tried => progress.tried = true,
@@ -626,6 +637,7 @@ impl Daemon for TrialDaemon {
             | Action::Next
             | Action::Back
             | Action::Later(_)
+            | Action::ChooseModel(_)
             | Action::Accept(_)
             | Action::AtLoginLater(_)
             | Action::Tried => {}

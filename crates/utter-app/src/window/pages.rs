@@ -235,7 +235,7 @@ pub(super) fn languages(entry: &Entry) -> String {
 
 /// A size as people read it: "731 MB", "1.2 GB".
 pub(super) fn mb(bytes: u64) -> String {
-    let mb = bytes / 1_000_000;
+    let mb = models::mb(bytes);
     if mb < 1000 {
         return format!("{mb} MB");
     }
@@ -247,6 +247,17 @@ pub(super) fn speech_models() -> impl Iterator<Item = &'static Entry> {
     models::LIST
         .iter()
         .filter(|e| e.kind == models::Kind::Speech)
+}
+
+/// The licences of the speech models, each once.
+fn model_licences() -> String {
+    let mut all: Vec<&str> = Vec::new();
+    for entry in speech_models() {
+        if !all.contains(&entry.licence) {
+            all.push(entry.licence);
+        }
+    }
+    all.join(" or ")
 }
 
 struct Pages<'a> {
@@ -447,7 +458,7 @@ impl Pages<'_> {
             DictationMode::Hold => format!("let go of {key}"),
             DictationMode::Tap => format!("tap {key} to stop"),
         };
-        vec![
+        let mut items = vec![
             group(
                 None,
                 vec![
@@ -467,6 +478,15 @@ impl Pages<'_> {
                 ],
             ),
             group(live.title, live_rows.collect()),
+        ];
+        if let Some(e) = self.chosen().filter(|e| !e.live) {
+            items.push(note(format!(
+                "**{}** cannot show words while you speak, so you see moving bars whatever you \
+                 choose here. Your dictation works as always.",
+                e.name
+            )));
+        }
+        items.extend([
             group(
                 "Quick actions (beta)",
                 vec![self.switch(
@@ -500,7 +520,8 @@ impl Pages<'_> {
                 "utter pastes the text, then puts your clipboard back half a second later. The \
                  other choices: **Only copy it**, or **Type it and keep a copy** on the clipboard.",
             ),
-        ]
+        ]);
+        items
     }
 
     /// The model in the settings, if utter knows it.
@@ -568,10 +589,11 @@ impl Pages<'_> {
                 on,
             }),
             look: Title::Bold,
-            ..Row::new(entry.id, control)
+            ..Row::new(entry.name, control)
         }
         .sub(format!(
-            "{} · {size} · about {} of memory while in use{}{}",
+            "{}\n{} · {size} · about {} of memory while in use{}{}",
+            entry.about,
             languages(entry),
             mb(u64::from(entry.memory_mb) * 1_000_000),
             wrong.unwrap_or_default(),
@@ -632,11 +654,11 @@ impl Pages<'_> {
                     .map(|(i, entry)| self.model_row(i, entry))
                     .collect(),
             ),
-            note(
-                "Each model comes from its maker under its own licence (NVIDIA Open Model \
-                 License). utter asks you to accept it before a download, and checks every file \
-                 before use.",
-            ),
+            note(format!(
+                "Each model comes from its maker under its own licence ({}). utter asks you \
+                     to accept it before a download, and checks every file before use.",
+                model_licences()
+            )),
             group(
                 "Memory",
                 vec![
@@ -1001,8 +1023,14 @@ impl Pages<'_> {
                         "Use word hints from apps",
                         "use_hints",
                         c.use_hints,
-                        "An app can send names and terms it expects, to help the model spell \
-                         them. utter has not measured yet how well this works. Default: off.",
+                        &format!(
+                            "An app can send names and terms it expects, to help the model spell \
+                             them. utter has not measured yet how well this works. Default: off.{}",
+                            match self.chosen() {
+                                Some(e) if !e.hints => " The model in use cannot use them.",
+                                _ => "",
+                            }
+                        ),
                     ),
                 ],
             ),

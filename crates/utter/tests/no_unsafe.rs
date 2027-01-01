@@ -214,3 +214,37 @@ fn no_unsafe_code_outside_the_allowed_files() {
         bad.join("\n")
     );
 }
+
+/// Code by others that is built from a copy in `vendor/`. It is not ours to check for unsafe
+/// code: like a library from crates.io, it is pinned. `SHA256SUMS` lists what it may be, as
+/// `shasum -a 256` writes it, and a changed, added or missing file fails here.
+#[test]
+fn the_copies_of_others_code_are_unchanged() {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+
+    let vendor = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor");
+    let copies: Vec<_> = std::fs::read_dir(&vendor)
+        .expect("vendor")
+        .map(|e| e.expect("entry").file_name())
+        .filter(|name| name != ".DS_Store")
+        .collect();
+    assert_eq!(copies, ["tinyasr"], "each copy needs a check like this one");
+    let copy = vendor.join("tinyasr");
+    let mut files = Vec::new();
+    rust_files(&copy, &mut files);
+    files.extend(["LICENSE", "Cargo.toml"].map(|name| copy.join(name)));
+    files.sort();
+    let mut sums = String::new();
+    for file in files {
+        let hash = Sha256::digest(std::fs::read(&file).expect("read"));
+        let hash: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        let name = file.strip_prefix(&copy).expect("inside").display();
+        writeln!(sums, "{hash}  {name}").expect("write");
+    }
+    let listed = std::fs::read_to_string(copy.join("SHA256SUMS")).expect("SHA256SUMS");
+    assert_eq!(
+        sums, listed,
+        "vendor/tinyasr is not the copy utter was built with"
+    );
+}

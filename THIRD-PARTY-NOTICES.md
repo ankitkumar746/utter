@@ -65,6 +65,31 @@ Model License
 (<https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/>).
 utter shows the licence and asks you to accept it before downloading.
 
+## Cohere Transcribe 2 Nano (not shipped; downloaded by the user)
+
+The speech model `cohere-transcribe-2.0-nano-Q8_0.gguf` is not part of this repository. It is
+a converted build
+(<https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf>) of Cohere's model,
+under the Apache License 2.0 (<https://www.apache.org/licenses/LICENSE-2.0>). utter shows the
+licence and asks you to accept it before downloading.
+
+## Granite Speech 5 (not shipped; downloaded by the user)
+
+The speech model `granite-speech-5.0-470m-turboctc-Q8_0.gguf` is not part of this repository.
+It is a converted build
+(<https://huggingface.co/handy-computer/granite-speech-5.0-470m-turboctc-gguf>) of IBM's
+model, under the Apache License 2.0. utter shows the licence and asks you to accept it before
+downloading.
+
+## TinyASR (the engine is part of utter; the model is downloaded by the user)
+
+`vendor/tinyasr` is a copy of TinyASR's source (<https://github.com/dkaraush/tinyasr>), under
+the Apache License 2.0; see the files there. The speech model `tinyasr-en-ru-uk.tzf.gz` and
+its silence detector `silero-vad-onnx.gz` (Silero VAD, MIT licence) are not part of this
+repository; they come from <https://huggingface.co/TelegramMessenger/TinyASR>, the model
+under the Apache License 2.0. utter shows the licences and asks you to accept them before
+downloading.
+
 ## Silero VAD (not shipped; downloaded by the user)
 
 The silence detector `ggml-silero-v6.2.0.bin` is not part of this repository. It is the

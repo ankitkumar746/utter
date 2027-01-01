@@ -22,6 +22,7 @@ fn spec(file: &str, id: &str) -> LoadSpec {
         vad_path: None,
         model_check: None,
         vad_check: None,
+        on_cpu: false,
     }
 }
 
@@ -1305,6 +1306,19 @@ async fn the_cpu_inside_the_sandbox_is_an_error_and_frees_the_worker() {
     assert!(s.transcribe(plain()).await.is_err());
     assert_eq!(s.snapshot().state, State::Error(ErrorReason::SandboxCpu));
     wait_for("worker ended", || s.snapshot().worker_pid.is_none()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_model_made_for_the_cpu_runs_inside_the_sandbox() {
+    let (home, setup) = sandboxed(None);
+    let (mut cfg, _rx) = config(Some(LoadSpec {
+        model_path: home.models.join("cpu-backend.gguf"),
+        on_cpu: true,
+        ..spec("unused", "m-1")
+    }));
+    cfg.sandbox = Some(setup);
+    let s = Supervisor::new(cfg);
+    s.transcribe(plain()).await.expect("job");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1,7 +1,7 @@
 use super::layout::{Piece, Style};
 use super::screen::{FOOT, place_foot, place_screen};
 use super::setup::*;
-use super::tests::{BIG, FakeRuler, facts, tidy};
+use super::tests::{BIG, COHERE, FakeRuler, facts, tidy};
 use super::trial::{Pretend, TrialDaemon};
 use super::*;
 
@@ -303,6 +303,77 @@ fn a_model_needs_its_licences_accepted_first() {
     assert!(!has(&shown(&f), "Continue"), "there is no model yet");
 }
 
+/// The models on the screen: the name, whether it is picked, the word beside it.
+fn offered(s: &Screen) -> Vec<(&'static str, bool, Option<&'static str>)> {
+    lines(s)
+        .into_iter()
+        .filter_map(|l| match l {
+            Line::Model {
+                radio, title, tag, ..
+            } => Some((*title, radio.on, *tag)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn four_models_are_offered_and_the_first_is_picked() {
+    let mut f = at(Step::Model);
+    let first = ("Parakeet Unified", true, Some("Recommended"));
+    let others = ["Cohere Transcribe 2 Nano", "Granite Speech 5", "TinyASR"];
+    let mut all = vec![first];
+    all.extend(others.map(|name| (name, false, None)));
+    assert_eq!(offered(&shown(&f)), all);
+    let s = words(&shown(&f));
+    assert!(
+        s.contains("528 MB to download") && s.contains("No live words"),
+        "{s}"
+    );
+    // One that is only in Settings stays to be seen when it is the one in use.
+    setup(&mut f).model = "parakeet-unified-en-0.6b-Q4_K_M";
+    let s = offered(&shown(&f));
+    assert!(
+        s.contains(&("Parakeet Unified, small", true, None)),
+        "{s:?}"
+    );
+    // No choice during a download.
+    f.state.disk = vec![("parakeet-unified-en-0.6b-Q4_K_M", Disk::Getting(1))];
+    assert_eq!(offered(&shown(&f)), []);
+}
+
+#[test]
+fn another_model_brings_its_own_licences_and_takes_the_tick_away() {
+    let mut d = TrialDaemon::pretending(Pretend::SetupModel);
+    let screen_of = |d: &TrialDaemon| {
+        let mut f = facts("");
+        f.state = d.state();
+        shown(&f)
+    };
+    let licences = |s: &Screen| -> Vec<_> {
+        let labels = lines(s).into_iter().filter_map(|l| match l {
+            Line::Link(_, b) => Some(b.label),
+            _ => None,
+        });
+        labels.collect()
+    };
+    d.act(Action::Accept(true)).expect("ticked");
+    assert_eq!(
+        licences(&screen_of(&d)),
+        ["NVIDIA Open Model License", "MIT"]
+    );
+    d.act(Action::ChooseModel(COHERE)).expect("picked");
+    let s = screen_of(&d);
+    assert_eq!(licences(&s), ["Apache License 2.0", "MIT"]);
+    let get = Press::Act(Action::Download(COHERE));
+    assert_eq!(button(&s, "Download"), (get, false), "not accepted yet");
+    assert!(d.act(Action::Download(COHERE)).is_err());
+    d.act(Action::Accept(true)).expect("ticked");
+    assert!(d.act(Action::Download(BIG)).is_err(), "not the one shown");
+    // Picking the same one again takes nothing away.
+    d.act(Action::ChooseModel(COHERE)).expect("picked");
+    d.act(Action::Download(COHERE)).expect("started");
+}
+
 #[test]
 fn a_file_already_here_is_checked_and_not_downloaded() {
     let mut f = at(Step::Model);
@@ -399,6 +470,8 @@ fn the_step_is_kept_for_the_next_window() {
     assert_eq!(Progress::load(dir.path()), None);
     let mut p = Progress::default();
     p.step = Step::Model;
+    p.choose(COHERE);
+    p.accepted = true;
     p.leave(Permission::Paste);
     assert!(p.try_once_more(Permission::Mic));
     assert!(!Progress::is_kept(dir.path()));
@@ -406,6 +479,8 @@ fn the_step_is_kept_for_the_next_window() {
     assert!(Progress::is_kept(dir.path()));
     let next = Progress::load(dir.path()).expect("there");
     assert_eq!(next.step, Step::Model);
+    assert_eq!(next.model, Some(COHERE));
+    assert!(!next.accepted, "only what was downloaded stays accepted");
     assert!(next.ask(Permission::Paste).later);
     assert_eq!(next.ask(Permission::Mic), Ask::default(), "new tries");
     Progress::forget(dir.path()).expect("gone");

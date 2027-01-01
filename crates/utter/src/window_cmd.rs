@@ -408,7 +408,7 @@ impl<O: Outside> RealDaemon<O> {
                 let step = |step| {
                     let disk = match step {
                         Step::Receiving(n) if e.id == id => {
-                            Disk::Getting(u32::try_from(n / 1_000_000).unwrap_or(u32::MAX))
+                            Disk::Getting(u32::try_from(models_cmd::mb(n)).unwrap_or(u32::MAX))
                         }
                         _ => Disk::Checking,
                     };
@@ -462,7 +462,7 @@ impl<O: Outside> RealDaemon<O> {
     fn use_model(&self, id: &str) -> Result<(), String> {
         let here = (self.list.iter())
             .find(|e| e.id == id)
-            .is_some_and(|e| download::is_verified(&self.home, e));
+            .is_some_and(|e| models_cmd::is_ready(&self.home, self.list, e));
         if !here {
             return Err(
                 "The model’s file is not here, or it changed since utter checked it. Download \
@@ -583,7 +583,7 @@ impl<O: Outside> RealDaemon<O> {
             .filter(|e| e.kind == Kind::Speech)
             .filter_map(|e| match getting {
                 Some((id, disk)) if id == e.id => Some((e.id, disk)),
-                _ => download::is_verified(&self.home, e).then_some((e.id, Disk::Here)),
+                _ => models_cmd::is_ready(&self.home, self.list, e).then_some((e.id, Disk::Here)),
             })
             .collect()
     }
@@ -679,9 +679,11 @@ impl<O: Outside> Daemon for RealDaemon<O> {
             Action::SetUp(what) if self.setup.is_some() => self.ask_for(what),
             Action::SetUp(what) => self.set_up(what, self.last.get().1.of(what)),
             Action::Next => self.next_step(),
-            Action::Back | Action::Later(_) | Action::Accept(_) | Action::AtLoginLater(_) => {
-                self.note(action)
-            }
+            Action::Back
+            | Action::Later(_)
+            | Action::ChooseModel(_)
+            | Action::Accept(_)
+            | Action::AtLoginLater(_) => self.note(action),
             Action::Tried => {
                 self.words_arrived();
                 Ok(())
@@ -1252,6 +1254,21 @@ mod tests {
         wait_until(&d, |_| lock(&d.now).getting.is_none());
         d.act(Action::RemoveModel("m-other")).expect("removed");
         assert_eq!(d.state().disk, [("m-small", Disk::Here)]);
+    }
+
+    #[test]
+    fn a_model_without_the_silence_detector_it_needs_is_to_be_downloaded() {
+        let (_dir, mut d) = daemon(Stub::default());
+        d.list = Box::leak(crate::models_cmd::tests::needy_list().into_boxed_slice());
+        d.base = Some(server());
+        d.act(Action::Download("m-small")).expect("started");
+        wait_until(&d, |s| s.disk == [("m-small", Disk::Here)]);
+        wait_until(&d, |_| lock(&d.now).getting.is_none());
+        std::fs::remove_file(d.home.models_dir().join("vad.bin")).expect("gone");
+        assert_eq!(d.state().disk, [], "so the window offers the download");
+        assert!(d.act(Action::UseModel("m-small")).is_err());
+        d.act(Action::Download("m-small")).expect("started");
+        wait_until(&d, |s| s.disk == [("m-small", Disk::Here)]);
     }
 
     /// A changed file is not used, whatever its name.

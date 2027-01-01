@@ -133,7 +133,8 @@ impl Daemon {
         std::fs::write(tmp.path().join(MARKER), b"").map_err(|e| e.to_string())?;
         let home = UtterHome::at(tmp.path().join("h"));
         home.ensure().map_err(|e| e.to_string())?;
-        for name in [entry.file, models::silence_detector().file] {
+        let silence = models::silence_for(models::LIST, entry);
+        for name in std::iter::once(entry.file).chain(silence.map(|e| e.file)) {
             let from = installed.join(name);
             if !from.exists() {
                 return Err(format!(
@@ -215,6 +216,21 @@ impl Daemon {
             Duration::from_secs(3),
         )
         .map_or(serde_json::Value::Null, |(_, b)| b)
+    }
+
+    /// The graphics memory the model holds now.
+    pub fn graphics_mb(&self) -> Option<u64> {
+        let request = format!(
+            "GET /v1/status HTTP/1.1\r\nHost: utter\r\nAuthorization: Bearer {}\r\n\r\n",
+            self.token
+        );
+        let (_, body) = http(
+            &self.home.socket(),
+            request.as_bytes(),
+            Duration::from_secs(3),
+        )
+        .ok()?;
+        body["memory"]["graphics_mb"].as_u64()
     }
 
     /// Sends one clip. An error never includes the text utter wrote.

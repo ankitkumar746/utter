@@ -127,12 +127,18 @@ pub enum LiveEnd {
     Cancelled,
 }
 
+#[cfg(any(test, feature = "real-engine"))]
+mod job;
 pub mod prep;
+#[cfg(feature = "real-engine")]
+pub mod real;
+#[cfg(feature = "real-engine")]
+pub mod tiny_asr;
 #[cfg(feature = "real-engine")]
 pub mod transcribe_cpp;
 
-/// The speech engine's version, recorded in history.
-pub const ENGINE_VERSION: &str = "transcribe-cpp 0.5.1";
+/// The versions of the speech engines in this build, recorded in history.
+pub const ENGINE_VERSION: &str = "transcribe-cpp 0.6.0, tinyasr 10";
 
 #[cfg(test)]
 mod tests {

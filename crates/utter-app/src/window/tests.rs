@@ -9,6 +9,11 @@ use utter_core::models;
 
 pub(super) const BIG: &str = "parakeet-unified-en-0.6b-Q8_0";
 const SMALL: &str = "parakeet-unified-en-0.6b-Q4_K_M";
+/// How the Model page calls them.
+const BIG_NAME: &str = "Parakeet Unified";
+const SMALL_NAME: &str = "Parakeet Unified, small";
+/// A model without live words and word hints.
+pub(super) const COHERE: &str = "cohere-transcribe-2.0-nano-Q8_0";
 
 pub(super) fn facts(settings: &str) -> Facts {
     Facts {
@@ -460,7 +465,7 @@ fn a_model_is_used_downloaded_or_removed() {
     let text = format!("model = \"{BIG}\"\n");
     let mut f = facts(&text);
     let v = view(&f, Section::Model).page;
-    let (big, small) = (row(&v, BIG), row(&v, SMALL));
+    let (big, small) = (row(&v, BIG_NAME), row(&v, SMALL_NAME));
     assert!(big.radio.as_ref().is_some_and(|r| r.on));
     assert!(matches!(&big.control, Control::Badge(Mark::Good, t) if t == "In use"));
     assert_eq!(
@@ -482,12 +487,12 @@ fn a_model_is_used_downloaded_or_removed() {
     assert!(words(&v).contains("120 of 477 MB"));
     assert!(words(&v).contains("Closing this window stops the download"));
     assert_eq!(
-        buttons(row(&v, SMALL)),
+        buttons(row(&v, SMALL_NAME)),
         [("Cancel", Press::Act(Action::StopDownload))]
     );
     f.state.disk = vec![(BIG, Disk::Here), (SMALL, Disk::Here)];
     let v = view(&f, Section::Model).page;
-    let small = row(&v, SMALL);
+    let small = row(&v, SMALL_NAME);
     assert!(small.enabled);
     assert_eq!(
         buttons(small),
@@ -502,13 +507,13 @@ fn a_download_locks_the_other_models() {
     for getting in [Disk::Getting(5), Disk::Checking] {
         f.state.disk = vec![(BIG, Disk::Here), (SMALL, getting)];
         let page = view(&f, Section::Model).page;
-        let big = row(&page, BIG);
+        let big = row(&page, BIG_NAME);
         assert!(!big.enabled);
         assert_eq!(big.control, Control::Nothing);
     }
     f.state.disk = vec![(SMALL, Disk::Getting(5))];
     let page = view(&f, Section::Model).page;
-    assert_eq!(row(&page, BIG).control, Control::Nothing);
+    assert_eq!(row(&page, BIG_NAME).control, Control::Nothing);
 }
 
 /// Choosing a model goes through the check of its file, not straight into the settings.
@@ -522,6 +527,38 @@ fn choosing_a_model_is_an_action() {
     };
     assert_eq!(choose(SMALL), Job::Act(Action::UseModel(SMALL)));
     assert_eq!(choose("no-such-model"), Job::Refresh);
+}
+
+/// In setup nothing is in use yet, so another model needs no file and changes no setting.
+#[test]
+fn picking_a_model_in_setup_only_picks_it() {
+    let pick = |value: &str| {
+        job(Click::Choice {
+            key: setup::CHOOSE,
+            value: value.into(),
+        })
+    };
+    assert_eq!(pick(COHERE), Job::Act(Action::ChooseModel(COHERE)));
+    assert_eq!(pick("no-such-model"), Job::Refresh);
+}
+
+#[test]
+fn a_model_without_live_words_or_hints_is_told_where_they_are_chosen() {
+    let says = |model: &str, section| words(&page(&format!("model = \"{model}\"\n"), section));
+    let live = "**Cohere Transcribe 2 Nano** cannot show words while you speak";
+    assert!(says(COHERE, Section::Dictation).contains(live));
+    assert!(!says(BIG, Section::Dictation).contains("cannot show words"));
+    let hints = "The model in use cannot use them.";
+    assert!(says(COHERE, Section::Advanced).contains(hints));
+    assert!(!says(BIG, Section::Advanced).contains(hints));
+}
+
+#[test]
+fn the_model_page_names_every_licence() {
+    let says = words(&page("", Section::Model));
+    for e in pages::speech_models() {
+        assert!(says.contains(e.licence), "{}", e.licence);
+    }
 }
 
 #[test]
@@ -812,7 +849,9 @@ fn what_cannot_be_undone_asks_first() {
     let licence = alert(Press::Act(Action::Download(SMALL)));
     assert!(!licence.danger);
     // Every licence that is accepted with it.
-    for e in models::LIST.iter().filter(|e| e.id != BIG) {
+    let small = models::find(SMALL).expect("listed");
+    let silence = models::silence_for(models::LIST, small).expect("listed");
+    for e in [small, silence] {
         assert!(licence.text.contains(e.licence), "{}", licence.text);
         assert!(licence.text.contains(e.licence_url), "{}", licence.text);
     }
