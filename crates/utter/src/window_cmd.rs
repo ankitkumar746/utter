@@ -30,6 +30,7 @@ use crate::client::{Client, ClientError, QUICK, Reply};
 use crate::cmd::{CmdError, Out, printable};
 use crate::doctor_cmd::{self, Finding, Level};
 use crate::models_cmd;
+use crate::running;
 use crate::setup_cmd::{self, Perm, PermissionHelper};
 
 mod recording;
@@ -563,6 +564,15 @@ impl<O: Outside> RealDaemon<O> {
         (reply.status == 200).then_some(reply.body)
     }
 
+    /// The test of the model, if it is going on.
+    fn checking(&self) -> Option<Unready> {
+        let check = self.status()?["checking"].take();
+        Some(Unready::Checking {
+            first: check["first"].as_bool()?,
+            long: check["seconds"].as_u64()? >= running::CHECK_IS_SHORT.as_secs(),
+        })
+    }
+
     /// When the model unloads by itself.
     fn unload_time(&self) -> Option<String> {
         let seconds = self.status()?["unload_in_s"].as_u64()?;
@@ -591,7 +601,17 @@ impl<O: Outside> RealDaemon<O> {
 
 impl<O: Outside> Daemon for RealDaemon<O> {
     fn state(&self) -> State {
-        let (mut run, mut unready, other_build) = health(self.ask_health());
+        let reply = self.ask_health();
+        let other = reply
+            .as_ref()
+            .is_ok_and(|r| running::other_model(&self.home, &r.body));
+        let (mut run, mut unready, other_build) = health(reply);
+        match unready {
+            // Until utter has taken over the user's choice, what it says is about another model.
+            None if other => unready = Some(Unready::Loading),
+            Some(Unready::Loading) => unready = Some(self.checking().unwrap_or(Unready::Loading)),
+            _ => {}
+        }
         let grants = doctor_cmd::trusted_permissions(&self.home, run != Run::Stopped);
         let grants = grants.as_ref().map_or(UNKNOWN, grants_of);
         self.last.set((run != Run::Stopped, grants));
@@ -1066,6 +1086,49 @@ mod tests {
         assert_eq!((&state.unready, &state.other_build), (&None, &None));
         let at = state.unloads_at.expect("known");
         assert_eq!(d.state().unloads_at, Some(at), "it does not jump about");
+    }
+
+    #[test]
+    fn the_test_of_the_model_is_told_apart_from_its_loading() {
+        let (_dir, d) = daemon(Stub::default());
+        let mut loading = ready();
+        loading["state"] = serde_json::json!("loading");
+        let check = |check| serde_json::json!({"checking": check});
+        for (status, unready) in [
+            (check(serde_json::Value::Null), Unready::Loading),
+            (
+                check(serde_json::json!({"seconds": 4, "first": true})),
+                Unready::Checking {
+                    first: true,
+                    long: false,
+                },
+            ),
+            (
+                check(serde_json::json!({"seconds": 31, "first": false})),
+                Unready::Checking {
+                    first: false,
+                    long: true,
+                },
+            ),
+        ] {
+            let _ = std::fs::remove_file(d.home.socket());
+            answering(&d.home, loading.clone(), status);
+            assert_eq!(d.state().unready, Some(unready));
+        }
+    }
+
+    /// Just after the user picked another model, utter still tells about the old one.
+    #[test]
+    fn utter_is_not_ready_until_it_has_the_chosen_model() {
+        let (_dir, d) = daemon(Stub::default());
+        answering(&d.home, ready(), serde_json::json!({}));
+        let choose = |id: &str| {
+            std::fs::write(d.home.config_file(), format!("model = \"{id}\"\n")).expect("write");
+        };
+        choose("m-other");
+        assert_eq!(d.state().unready, Some(Unready::Loading));
+        choose("m-small");
+        assert_eq!(d.state().unready, None);
     }
 
     #[test]

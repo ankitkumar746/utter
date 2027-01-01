@@ -144,6 +144,7 @@ utter)
         restart | "service refresh") point_here ;;
         stop) rm -f "$T/loaded" ;;
         setup) echo "SETUP IN THE TERMINAL" ;;
+        "service await-model") exit "$(cat "$T/model" 2>/dev/null || echo 0)" ;;
     esac ;;
 esac
 exit 0

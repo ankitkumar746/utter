@@ -888,6 +888,25 @@ impl Steps<'_> {
             .collect()
     }
 
+    /// The model is not ready for the first dictation: there is no box yet, only why.
+    fn not_yet(&self) -> Option<&'static str> {
+        let state = &self.facts.state;
+        match (state.run, &state.unready) {
+            _ if self.setup.progress.tried => None,
+            (Run::Changing(_), _) => Some("utter is starting…"),
+            (Run::Running { .. }, Some(Unready::Loading)) => {
+                Some("utter is getting the speech model ready. This can take half a minute.")
+            }
+            (Run::Running { .. }, Some(Unready::Checking { long: false, .. })) => Some(
+                "utter is checking the speech model. This usually takes less than half a minute.",
+            ),
+            (Run::Running { .. }, Some(Unready::Checking { long: true, .. })) => {
+                Some("Your Mac seems busy. The check is taking longer than usual.")
+            }
+            _ => None,
+        }
+    }
+
     fn try_it(&self) -> Made {
         let key = self.config.dictation_key.name();
         let taps = self.config.dictation_mode == DictationMode::Tap;
@@ -916,27 +935,37 @@ impl Steps<'_> {
                 "The first dictation waits a few seconds while the model loads.",
             ]
         };
-        let parts = vec![
-            title,
-            Part::Lines(vec![Line::TryBox]),
-            Part::Lines(self.ready_lines()),
-            Part::Lines(vec![Line::Hints(hints)]),
-            Part::Card(
-                false,
-                vec![
-                    Line::Tick {
-                        tick: Tick::Login,
-                        title: "Start utter when I log in",
-                        on: progress.login,
-                    },
-                    Line::Fine(
-                        "macOS shows a one-time “Background Activity” notice. That notice is \
+        let mut parts = match self.not_yet() {
+            Some(why) => vec![
+                Part::Title(
+                    "Almost ready",
+                    "You can try your first dictation here as soon as the speech model is ready."
+                        .into(),
+                ),
+                Part::Lines(vec![Line::Wait(why.into())]),
+            ],
+            None => vec![
+                title,
+                Part::Lines(vec![Line::TryBox]),
+                Part::Lines(self.ready_lines()),
+                Part::Lines(vec![Line::Hints(hints)]),
+            ],
+        };
+        parts.push(Part::Card(
+            false,
+            vec![
+                Line::Tick {
+                    tick: Tick::Login,
+                    title: "Start utter when I log in",
+                    on: progress.login,
+                },
+                Line::Fine(
+                    "macOS shows a one-time “Background Activity” notice. That notice is \
                          about this."
-                            .into(),
-                    ),
-                ],
-            ),
-        ];
+                        .into(),
+                ),
+            ],
+        ));
         // Never grey: without the mic, for example, there is nothing to try yet.
         let done = Button {
             look: if progress.tried {
@@ -991,21 +1020,17 @@ impl Steps<'_> {
             return vec![Line::Sign(Mark::Good, text)];
         }
         match (state.run, &state.unready) {
-            (Run::Changing(_), _) => return vec![Line::Wait("utter is starting…".into())],
             (Run::Stopped, _) => {
                 return vec![
                     Line::Sign(Mark::Warn, "**utter is not running.**".into()),
                     Line::Buttons(vec![Button::small("Start utter", Action::Start)]),
                 ];
             }
-            (Run::Running { .. }, Some(Unready::Loading)) => {
-                let text = "utter is getting the speech model ready. This can take half a minute.";
-                return vec![Line::Wait(text.into())];
-            }
             (Run::Running { .. }, Some(Unready::Trouble(why))) => {
                 return vec![Line::Plain(Mark::Warn, why.clone())];
             }
-            (Run::Running { .. }, None) => {}
+            // The others are told in `not_yet`.
+            _ => {}
         }
         if !self.config.dictation {
             let text = "Dictation is off. You can turn it on in Settings, on the Dictation page.";

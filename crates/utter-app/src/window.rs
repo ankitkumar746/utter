@@ -175,6 +175,13 @@ pub enum Change {
 pub enum Unready {
     /// It is starting, or getting the model ready.
     Loading,
+    /// It is testing the model.
+    Checking {
+        /// The model is new on this Mac: dictation is off until the test ends.
+        first: bool,
+        /// It takes longer than it does on a Mac with little to do.
+        long: bool,
+    },
     /// Something is wrong; its own words.
     Trouble(String),
 }

@@ -789,11 +789,15 @@ impl Ui {
         self.foot
             .view
             .setFrame(ns_rect(0.0, height - FOOT, SETUP_WIDTH, FOOT));
+        let had_box = self.page().try_box().is_some();
         self.page().draw(&self.kit, placed, settled);
         let foot = place_foot(&screen.foot, SETUP_WIDTH, rulers);
         self.foot.draw(&self.kit, foot, settled);
         if new_page {
             self.page().view.scrollPoint(NSPoint::new(0.0, 0.0));
+        }
+        // It may come later than its page, when the model is ready.
+        if new_page || !had_box {
             self.typed.set(0);
             if let Some(field) = self.page().try_box() {
                 self.window.makeFirstResponder(Some(&field));

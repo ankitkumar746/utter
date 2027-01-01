@@ -1134,26 +1134,130 @@ async fn transcribe_done_carries_peak_memory_and_pressure() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_slow_self_test_is_not_saved_and_runs_again_later() {
+async fn a_slow_self_test_counts_without_its_speed() {
     let h = new_home(GOOD, true);
     let mut o = options(&h.home);
     // 1 s clips, 1.4 s per job: the long run is 5 s of audio in 1.4 s, a rate of 0.28.
     o.selftest = Some(self_test_clips_with(10, 140, 1, 1));
     o.self_test_retry = Duration::from_millis(300);
     let d = launch(o).await;
-    let until = Instant::now() + Duration::from_secs(20);
-    while log_count(&h.home, "\"result\":\"slow\"") < 2 {
-        assert!(Instant::now() < until, "slow self-test not retried");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_for_log(&h.home, "\"result\":\"slow\"").await;
     let saved =
         std::fs::read_to_string(h.home.state_dir().join("speed-ok.json")).unwrap_or_default();
-    assert!(!saved.contains(utter_core::BUILD_ID), "not saved: {saved}");
+    assert!(
+        saved.contains(utter_core::BUILD_ID) && saved.contains("\"long_rate\":null"),
+        "{saved}"
+    );
     assert_eq!(
         health(&h.home).await["state"],
         "ready",
         "slow is not an error"
     );
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(log_count(&h.home, "\"self_test_done\""), 1, "not again");
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+async fn wait_for_log(home: &UtterHome, needle: &str) {
+    let until = Instant::now() + Duration::from_secs(20);
+    while log_count(home, needle) < 1 {
+        assert!(Instant::now() < until, "never logged {needle}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Every model is tested once, also when the user goes back and forth.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn going_back_to_a_tested_model_does_not_test_it_again() {
+    let h = new_home(GOOD, true);
+    place(&h.home, "other.gguf");
+    let mut o = options(&h.home);
+    o.selftest = Some(self_test_clips(10));
+    let d = launch(o).await;
+    let done = "\"self_test_done\"";
+    let wait_done = async |n: usize| {
+        let until = Instant::now() + Duration::from_secs(20);
+        while log_count(&h.home, done) < n {
+            assert!(Instant::now() < until, "self-test {n} never ran");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    wait_done(1).await;
+    for (model, tests) in [("other", 2), ("ok", 2), ("other", 2)] {
+        std::fs::write(h.home.config_file(), GOOD.replace("ok", model)).expect("switch");
+        wait_done(tests).await;
+        let until = Instant::now() + Duration::from_secs(8);
+        while health(&h.home).await["models"][0]["id"] != model {
+            assert!(Instant::now() < until, "still not {model}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(log_count(&h.home, done), tests, "{model}");
+    }
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+/// The menu bar app is told of a self-test, and whether dictation waits for it: only
+/// while this model file never passed here, and not after the test was stopped once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_app_knows_whether_dictation_waits_for_the_self_test() {
+    let h = new_home(GOOD, true);
+    let mut o = options(&h.home);
+    o.selftest = Some(self_test_clips_with(3, 1000, 1, 1));
+    o.self_test_retry = Duration::from_millis(500);
+    let (d, link) = launch_with_app(o).await;
+    let checking = || link.status.borrow().as_ref().and_then(|s| s.checking);
+    wait_until("the first test", || checking() == Some(true)).await;
+    assert_eq!(health(&h.home).await["state"], "loading");
+    dictate(&link, &[0; 16_000]).await.expect("dictated");
+    wait_until("it is over", || checking().is_none()).await;
+    wait_until("the next one", || checking() == Some(false)).await;
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+/// After an update, the model was tested by the build before: dictation does not wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_an_update_dictation_does_not_wait_for_the_self_test() {
+    let h = new_home(GOOD, true);
+    let mut o = options(&h.home);
+    o.selftest = Some(self_test_clips(10));
+    let d = launch(o).await;
+    wait_for_log(&h.home, "\"result\":\"passed\"").await;
+    d.handle.shutdown();
+    let _ = d.task.await;
+    let file = h.home.state_dir().join("speed-ok.json");
+    let saved = std::fs::read_to_string(&file).expect("saved");
+    assert!(saved.contains(utter_core::BUILD_ID), "{saved}");
+    std::fs::write(&file, saved.replace(utter_core::BUILD_ID, "older")).expect("write");
+    let mut o = options(&h.home);
+    o.selftest = Some(self_test_clips_with(3, 1000, 1, 1));
+    let (d, link) = launch_with_app(o).await;
+    let checking = || link.status.borrow().as_ref().and_then(|s| s.checking);
+    wait_until("the test", || checking().is_some()).await;
+    assert_eq!(checking(), Some(false));
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+/// A change of model does not wait for the old model's self-test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_of_model_stops_the_self_test() {
+    let h = new_home(GOOD, true);
+    place(&h.home, "other.gguf");
+    let mut o = options(&h.home);
+    o.selftest = Some(self_test_clips_with(3, 1000, 1, 1));
+    let d = launch(o).await;
+    wait_state(&h.home, "loading").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    std::fs::write(h.home.config_file(), GOOD.replace("ok", "other")).expect("switch");
+    let until = Instant::now() + Duration::from_secs(5);
+    while health(&h.home).await["models"][0]["id"] != "other" {
+        assert!(Instant::now() < until, "waited for the test");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     d.handle.shutdown();
     let _ = d.task.await;
 }
@@ -1251,6 +1355,61 @@ async fn a_stopped_self_test_runs_again_later() {
         assert!(Instant::now() < until, "stopped self-test not retried");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+/// The self-test holds the model for up to minutes on a busy Mac, right after an update:
+/// a dictation stops it instead of waiting, and it runs again later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dictation_does_not_wait_for_the_self_test() {
+    let h = new_home(GOOD, true);
+    let mut o = options(&h.home);
+    // 10 s for each clip.
+    o.selftest = Some(self_test_clips_with(3, 1000, 1, 1));
+    o.self_test_retry = Duration::from_millis(1500);
+    let (d, link) = launch_with_app(o).await;
+    wait_state(&h.home, "loading").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let asked = Instant::now();
+    let done = dictate(&link, &[0; 16_000]).await.expect("dictated");
+    assert_eq!(done.text, "fake transcript of 1000 ms");
+    assert!(
+        asked.elapsed() < Duration::from_secs(3),
+        "waited {:?}",
+        asked.elapsed()
+    );
+    assert_eq!(log_count(&h.home, "\"result\":\"gave_way\""), 1);
+    assert_eq!(
+        log_count(&h.home, "\"worker_exited\""),
+        0,
+        "the model stays loaded"
+    );
+    assert_eq!(health(&h.home).await["state"], "ready", "not again at once");
+    wait_state(&h.home, "loading").await;
+    d.handle.shutdown();
+    let _ = d.task.await;
+}
+
+/// The key going down is enough, so the model is free by the time it is let go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn holding_the_key_stops_the_self_test() {
+    let h = new_home(GOOD, true);
+    let mut o = options(&h.home);
+    o.selftest = Some(self_test_clips_with(3, 1000, 1, 1));
+    let (d, link) = launch_with_app(o).await;
+    wait_state(&h.home, "loading").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    link.dictation
+        .send(utter_daemon::dictation::DictationMsg::Warm)
+        .await
+        .expect("warm");
+    let until = Instant::now() + Duration::from_secs(3);
+    while log_count(&h.home, "\"result\":\"gave_way\"") < 1 {
+        assert!(Instant::now() < until, "the self-test went on");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(health(&h.home).await["state"], "ready");
     d.handle.shutdown();
     let _ = d.task.await;
 }

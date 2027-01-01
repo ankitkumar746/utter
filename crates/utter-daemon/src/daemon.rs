@@ -61,7 +61,7 @@ pub struct DaemonOptions {
     pub selftest: Option<Arc<Clips>>,
     /// How often memory is checked while a job runs (250 ms); idle, 8 times as long.
     pub memory_poll: Duration,
-    /// After a slow self-test, how long until it runs again (15 min).
+    /// After a self-test that was stopped, how long until it runs again (15 min).
     pub self_test_retry: Duration,
     /// The model list: only its files load, and only once `utter models download` has
     /// verified them (spec 17d, M5-b). The built-in list; tests give their own.
@@ -394,6 +394,7 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
         history,
         logger: logger.clone(),
         speed: Arc::new(crate::speed::Active::default()),
+        checking: Default::default(),
         bad: crate::badjobs::BadJobs::default(),
         draining: std::sync::atomic::AtomicBool::new(false),
         last_jobs: Default::default(),
@@ -473,6 +474,7 @@ pub async fn run(opts: DaemonOptions, mut control: Control) -> Result<(), Daemon
         warm_pending: false,
         keep_warm,
         self_test_tried: Arc::new(Mutex::new(None)),
+        self_test_stopped: Arc::new(Mutex::new(None)),
     };
     let mut watcher = daemon
         .reload(Watcher::new(home.clone(), opts.settle), true)
@@ -560,6 +562,7 @@ async fn feed_status(
             has_last,
             loaded: snap.loaded,
             warming: snap.warming,
+            checking: app.checking.now().map(|check| check.first),
             sandbox_on: snap.sandbox_on,
             dictation: app.settings.load().dictation,
             idle_unload_minutes: app.settings.load().idle_unload_minutes,
@@ -820,6 +823,9 @@ struct Daemon {
     /// The build and model file the self-test last started for (running or done), so it
     /// runs once each; cleared by `utter reload`, or when it could not start.
     self_test_tried: Arc<Mutex<Option<String>>>,
+    /// The same, once that self-test was stopped: dictation does not wait for the next
+    /// one.
+    self_test_stopped: Arc<Mutex<Option<String>>>,
     /// Wakes the menu bar's status feed.
     changed: Arc<tokio::sync::Notify>,
 }
@@ -980,10 +986,15 @@ impl Daemon {
                 }),
                 _ => None,
             };
+            if model_changed {
+                // The change would wait for the self-test of the model that goes.
+                self.app.supervisor.queue().want_slot();
+            }
             self.app.supervisor.change_model(spec).await;
             if model_changed {
                 // A new model file is tested afresh, even if the old one failed.
                 *lock(&self.self_test_tried) = None;
+                *lock(&self.self_test_stopped) = None;
                 if self.app.supervisor.snapshot().state
                     == crate::health::State::Error(crate::health::ErrorReason::SelfTestFailed)
                 {
@@ -991,50 +1002,71 @@ impl Daemon {
                 }
             }
         }
+        // It loads the model, too.
+        let testing = match (self.opts.selftest.clone(), sig) {
+            (Some(clips), Some(sig)) => self.maybe_self_test(clips, sig),
+            _ => false,
+        };
         let unload_off = self
             .applied
             .as_ref()
             .is_some_and(|c| c.idle_unload_minutes == 0);
-        if (changed || self.warm_pending) && unload_off && wanted.is_some() && !unusable {
+        if (changed || self.warm_pending) && unload_off && wanted.is_some() && !unusable && !testing
+        {
             let supervisor = self.app.supervisor.clone();
             tokio::spawn(async move {
                 let _ = supervisor.warm().await;
             });
         }
         self.warm_pending = false;
-        if let (Some(clips), Some(sig)) = (self.opts.selftest.clone(), sig) {
-            self.maybe_self_test(clips, sig);
-        }
     }
 
     /// Starts the self-test if this build has not passed it on this model file, and it
-    /// has not been tried yet.
-    fn maybe_self_test(&mut self, clips: Arc<Clips>, sig: (i64, i64, u64, u64, u32)) {
+    /// has not been tried yet; `true` if so.
+    fn maybe_self_test(&mut self, clips: Arc<Clips>, sig: (i64, i64, u64, u64, u32)) -> bool {
         let (mtime, nsec, size, ino, _) = sig;
         let model_file = format!("{size}-{mtime}.{nsec}-{ino}");
         let (file, record) = self.app.speed.current();
-        let Some(file) = file else { return };
+        let Some(file) = file else {
+            return false;
+        };
+        let now = self.app.supervisor.snapshot();
         if !record.needs_self_test(utter_core::BUILD_ID, &model_file)
-            || self.app.supervisor.snapshot().state != crate::health::State::Ready
+            || now.state != crate::health::State::Ready
+            // At a later poll, when the model is free.
+            || now.busy
+            || now.warming
         {
-            return;
+            return false;
         }
         let key = format!("{}|{model_file}", utter_core::BUILD_ID);
         {
             let mut tried = lock(&self.self_test_tried);
             if tried.as_deref() == Some(key.as_str()) {
-                return;
+                return false;
             }
-            *tried = Some(key);
+            *tried = Some(key.clone());
         }
+        let stopped = lock(&self.self_test_stopped).as_deref() == Some(key.as_str());
+        let shown = Shown::new(
+            self.app.clone(),
+            self.changed.clone(),
+            !stopped && !record.has_passed(&model_file),
+        );
         tokio::spawn(run_self_test(
             self.app.clone(),
             clips,
             file,
             model_file,
-            self.self_test_tried.clone(),
-            self.opts.self_test_retry,
+            Tries {
+                key,
+                tried: self.self_test_tried.clone(),
+                stopped: self.self_test_stopped.clone(),
+                retry: self.opts.self_test_retry,
+            },
+            shown,
         ));
+        true
     }
 
     /// Reloads what changed (or everything, when asked by a signal).
@@ -1152,20 +1184,75 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Runs the self-test and acts on it (M4-b): wrong text is `error`; slow is logged, not
-/// saved (planning stays on the current numbers), and the test runs again after
-/// `retry`; a pass is saved so it does not run again for this build and file.
+/// The self-test as others see it, until dropped.
+struct Shown {
+    check: crate::selftest::Check,
+    app: Arc<App>,
+    changed: Arc<tokio::sync::Notify>,
+}
+
+impl Shown {
+    fn new(app: Arc<App>, changed: Arc<tokio::sync::Notify>, first: bool) -> Shown {
+        let check = app.checking.begin(first);
+        changed.notify_one();
+        Shown {
+            check,
+            app,
+            changed,
+        }
+    }
+}
+
+impl Drop for Shown {
+    fn drop(&mut self) {
+        self.app.checking.end(self.check);
+        self.changed.notify_one();
+    }
+}
+
+/// When a self-test may run again.
+struct Tries {
+    /// The build and model file it is for.
+    key: String,
+    tried: Arc<Mutex<Option<String>>>,
+    stopped: Arc<Mutex<Option<String>>>,
+    retry: Duration,
+}
+
+impl Tries {
+    /// At the next poll, unless another model or file took over.
+    fn again(&self) {
+        let mut tried = lock(&self.tried);
+        if tried.as_deref() == Some(self.key.as_str()) {
+            *tried = None;
+        }
+    }
+
+    /// The same after `retry`: it was stopped.
+    fn later(self) {
+        *lock(&self.stopped) = Some(self.key.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(self.retry).await;
+            self.again();
+        });
+    }
+}
+
+/// Runs the self-test and acts on it (M4-b): wrong text is `error`; a pass is saved so it
+/// does not run again for this build and file. So is a slow one, without its speed
+/// (planning stays on the current numbers): another run could be just as slow. A test
+/// that was stopped runs again later.
 async fn run_self_test(
     app: Arc<App>,
     clips: Arc<Clips>,
     file: std::path::PathBuf,
     model_file: String,
-    tried: Arc<Mutex<Option<String>>>,
-    retry: Duration,
+    tries: Tries,
+    _shown: Shown,
 ) {
     let done = |result: &'static str, rate: Option<f64>| {
         app.logger.log(
-            if result == "passed" {
+            if matches!(result, "passed" | "gave_way") {
                 LogLevel::Info
             } else {
                 LogLevel::Warn
@@ -1181,28 +1268,29 @@ async fn run_self_test(
         Err(_) => return done("bad_clip", None),
     };
     match app.supervisor.self_test(jobs).await {
-        Ok(results) => match crate::selftest::judge(&clips, &results) {
-            Verdict::Passed {
-                long_rate,
-                slow: true,
-            } => {
-                done("slow", Some(long_rate));
-                retry_later(&tried, retry);
-            }
-            Verdict::Passed { long_rate, .. } => {
+        Ok(None) => {
+            done("gave_way", None);
+            tries.later();
+        }
+        Ok(Some(results)) => match crate::selftest::judge(&clips, &results) {
+            Verdict::Passed { long_rate, slow } => {
+                let before = app.speed.current().1.self_test;
+                let measured = before
+                    .filter(|t| t.model_file == model_file)
+                    .and_then(|t| t.long_rate);
                 let saved = app.speed.set_self_test(
                     &file,
                     crate::speed::SelfTestRecord {
                         build: utter_core::BUILD_ID.to_owned(),
                         model_file,
-                        long_rate,
+                        long_rate: if slow { measured } else { Some(long_rate) },
                     },
                 );
                 if saved {
                     let speed = app.speed.clone();
                     let _ = tokio::task::spawn_blocking(move || speed.save()).await;
                 }
-                done("passed", Some(long_rate));
+                done(if slow { "slow" } else { "passed" }, Some(long_rate));
             }
             Verdict::WrongText { .. } => {
                 // Logged first: whoever sees `error` finds the reason in the log.
@@ -1212,13 +1300,18 @@ async fn run_self_test(
         },
         // Something else was using the model: try again at the next poll.
         Err(JobError::Busy { .. } | JobError::NotReady(NotReadyWhy::Loading)) => {
-            *lock(&tried) = None;
+            tries.again();
         }
         // Stopped from the command line, which also freed the model's memory: not an
         // error, and not again at once.
         Err(JobError::Failed(FailCause::Stopped)) => {
             done("stopped", None);
-            retry_later(&tried, retry);
+            tries.later();
+        }
+        // A very busy Mac.
+        Err(JobError::Timeout) => {
+            done("timeout", None);
+            tries.later();
         }
         Err(_) => done("error", None),
     }
@@ -1255,19 +1348,6 @@ async fn watch_for_notifications(
             tokio::task::spawn_blocking(move || notifier.show(&text, Some(&lock)));
         }
     }
-}
-
-/// Lets the self-test run again after `retry`, unless another model or file took over.
-fn retry_later(tried: &Arc<Mutex<Option<String>>>, retry: Duration) {
-    let key = lock(tried).clone();
-    let tried = tried.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(retry).await;
-        let mut tried = lock(&tried);
-        if *tried == key {
-            *tried = None;
-        }
-    });
 }
 
 /// Writes the supervisor's events to the log, and loads the model again after a cancel

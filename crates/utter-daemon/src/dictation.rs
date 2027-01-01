@@ -214,6 +214,8 @@ pub async fn serve(
         };
         match msg {
             DictationMsg::Warm => {
+                // The self-test stops, so the model is free when the key is let go.
+                app.supervisor.queue().want_slot();
                 let snap = app.supervisor.snapshot();
                 if !snap.loaded && !snap.busy && !snap.warming {
                     let supervisor = app.supervisor.clone();

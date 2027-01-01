@@ -240,6 +240,18 @@ code=0
 again=""
 if [[ -e "$HOME/.utter/clients/cli.token" ]] &&
     grep -Eqs '^[[:space:]]*model[[:space:]]*=' "$HOME/.utter/config.toml"; then again=1; fi
+if [[ -n "$again" ]]; then
+    # A new version checks the speech model once. The first dictation should not meet that.
+    say "Checking the speech model…"
+    checked=0
+    env -u UTTER_HOME "$APP/Contents/MacOS/utter" service await-model || checked=$?
+    case $checked in
+        0) good "utter is ready to dictate" ;;
+        3) aside "Your Mac seems busy: the check is taking longer than usual." "utter finishes it by itself." ;;
+        4) aside "utter is not running. It checks the model when you start it." ;;
+        *) aside "utter is not ready to dictate. To see why, run: $CMD status" ;;
+    esac
+fi
 if [[ -z "$again" ]] || ask "${IN}utter is already set up. Go through the setup again?"; then
     # In utter's window; in the Terminal over SSH, where nobody would see one, or if it does
     # not open.

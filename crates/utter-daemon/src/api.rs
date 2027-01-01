@@ -137,6 +137,8 @@ pub struct App {
     pub logger: Logger,
     /// The learned speed of the active model.
     pub speed: Arc<crate::speed::Active>,
+    /// The self-test going on.
+    pub checking: crate::selftest::Checking,
     /// Recordings that keep failing.
     pub bad: crate::badjobs::BadJobs,
     /// A refused upload is being drained (one at a time).
@@ -202,6 +204,8 @@ pub fn health(app: &App) -> Value {
     } else {
         match snap.state {
             State::Loading => ("loading", None),
+            // The self-test is about to take the model.
+            State::Ready if app.checking.now().is_some() => ("loading", None),
             State::Ready => ("ready", None),
             State::Error(reason) => ("error", Some(reason.detail().to_owned())),
         }
@@ -389,10 +393,14 @@ fn status(app: &App, req: &Request<Incoming>) -> Resp {
             "ms_per_s": ms_per_s(record.speed()),
             "samples": record.samples.len(),
             "self_test": record.self_test.as_ref().map(|t| json!({
-                "ms_per_s": ms_per_s(t.long_rate),
+                "ms_per_s": t.long_rate.map(ms_per_s),
                 "build": t.build,
             })),
         },
+        "checking": app.checking.now().map(|check| json!({
+            "seconds": check.since.elapsed().as_secs(),
+            "first": check.first,
+        })),
         "limits": {
             "one_minute_clip_s": job_limit(60_000, record.speed(), settings.job_floor).as_secs(),
         },
