@@ -40,6 +40,10 @@ pub struct LoadSpec {
     /// The same for the silence detector.
     #[serde(default)]
     pub vad_check: Option<crate::verified::FileCheck>,
+    /// The model is made for the processor. Any other one there means that the graphics
+    /// processor could not be used.
+    #[serde(default)]
+    pub on_cpu: bool,
 }
 
 /// Text that comes from the worker or the engine. It may contain anything, so its
@@ -363,6 +367,7 @@ mod tests {
             vad_path: Some("/models/vad.gguf".into()),
             model_check: None,
             vad_check: None,
+            on_cpu: false,
         }
     }
 

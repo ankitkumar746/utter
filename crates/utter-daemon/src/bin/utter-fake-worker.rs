@@ -270,6 +270,7 @@ mod tests {
             vad_path: None,
             model_check: None,
             vad_check: None,
+            on_cpu: false,
         }
     }
 

@@ -5,7 +5,7 @@ use std::io::{BufRead, Write};
 use utter_core::config::{load_config, set_model};
 use utter_core::download::{self, Done, DownloadError, Step};
 use utter_core::licences;
-use utter_core::models::{Entry, Kind};
+use utter_core::models::{self, Entry, Kind};
 use utter_core::paths::UtterHome;
 
 /// What a models command needs: the home, the model list, and where to talk.
@@ -139,6 +139,7 @@ pub fn list(ctx: &mut Ctx<'_>, json: bool) -> Result<(), CmdError> {
                 let state = State::of(ctx, e, active.as_deref());
                 serde_json::json!({
                     "id": e.id,
+                    "name": e.name,
                     "kind": match e.kind { Kind::Speech => "speech", Kind::SilenceDetector => "silence_detector" },
                     "status": state.status().replace([' ', ','], "_").replace("__", "_"),
                     "downloaded": state.downloaded,
@@ -151,6 +152,7 @@ pub fn list(ctx: &mut Ctx<'_>, json: bool) -> Result<(), CmdError> {
                     "licence_url": e.licence_url,
                     "languages": e.languages,
                     "hints": e.hints,
+                    "live": e.live,
                     "accuracy_measured": e.kind == Kind::SilenceDetector || e.words_wrong_per_mille.is_some(),
                     "words_wrong_percent": e.words_wrong_per_mille.map(|p| f64::from(p) / 10.0),
                 })
@@ -161,13 +163,14 @@ pub fn list(ctx: &mut Ctx<'_>, json: bool) -> Result<(), CmdError> {
     }
     writeln!(
         ctx.out,
-        "{:<32} {:>8} {:>8}  {:<20} {:<26} NOTES",
+        "{:<38} {:>8} {:>8}  {:<20} {:<26} NOTES",
         "MODEL", "SIZE", "MEMORY", "STATUS", "LICENCE"
     )?;
     for e in ctx.list {
         let mut notes = Vec::new();
         match e.kind {
             Kind::Speech => {
+                notes.push(e.name.to_owned());
                 notes.push(format!("languages {}", e.languages.join(",")));
                 match e.words_wrong_per_mille {
                     Some(p) => notes.push(format!(
@@ -179,7 +182,11 @@ pub fn list(ctx: &mut Ctx<'_>, json: bool) -> Result<(), CmdError> {
                 }
             }
             Kind::SilenceDetector => {
-                notes.push("silence trimming; comes with any model".to_owned())
+                let of: Vec<_> = (ctx.list.iter())
+                    .filter(|m| m.silence == Some(e.id))
+                    .map(|m| m.name)
+                    .collect();
+                notes.push(format!("silence trimming; comes with {}", of.join(", ")));
             }
         }
         let memory = if e.memory_mb > 0 {
@@ -189,7 +196,7 @@ pub fn list(ctx: &mut Ctx<'_>, json: bool) -> Result<(), CmdError> {
         };
         writeln!(
             ctx.out,
-            "{:<32} {:>5} MB {:>8}  {:<20} {:<26} {}",
+            "{:<38} {:>5} MB {:>8}  {:<20} {:<26} {}",
             e.id,
             mb(e.size),
             memory,
@@ -201,16 +208,13 @@ pub fn list(ctx: &mut Ctx<'_>, json: bool) -> Result<(), CmdError> {
     Ok(())
 }
 
-/// What downloading the model `id` gets: the model, then the silence detector.
+/// What downloading the model `id` gets: the model, then the silence detector that works with
+/// it.
 pub fn files<'a>(list: &'a [Entry], engine: &str, id: &str) -> Result<Vec<&'a Entry>, CmdError> {
     let entry = find(list, id)?;
     compatible(engine, entry)?;
     let mut files = vec![entry];
-    if entry.kind == Kind::Speech
-        && let Some(vad) = list.iter().find(|e| e.kind == Kind::SilenceDetector)
-    {
-        files.push(vad);
-    }
+    files.extend(models::silence_for(list, entry));
     Ok(files)
 }
 
@@ -383,11 +387,14 @@ pub fn remove(ctx: &mut Ctx<'_>, id: &str) -> Result<(), CmdError> {
         return Ok(());
     }
     writeln!(ctx.out, "{id}: removed")?;
-    if e.kind == Kind::SilenceDetector {
-        writeln!(
-            ctx.out,
-            "Recordings are no longer trimmed until it is downloaded again."
-        )?;
+    let chosen = active(ctx.home)?.and_then(|id| ctx.list.iter().find(|m| m.id == id));
+    if let Some(chosen) = chosen.filter(|m| m.silence == Some(e.id)) {
+        let what = if chosen.needs_silence {
+            "Your model does not work"
+        } else {
+            "Recordings are no longer trimmed"
+        };
+        writeln!(ctx.out, "{what} until it is downloaded again.")?;
     }
     Ok(())
 }
@@ -415,6 +422,8 @@ pub(crate) mod tests {
         let base = Entry {
             id: "m-small",
             kind: Kind::Speech,
+            name: "Small",
+            about: "The small one.",
             file: "m-small.gguf",
             repo: "r/m",
             commit: COMMIT,
@@ -425,6 +434,11 @@ pub(crate) mod tests {
             licence_url: "https://example.com/l",
             languages: &["en"],
             hints: false,
+            live: false,
+            silence: Some("vad"),
+            needs_silence: false,
+            on_cpu: false,
+            in_setup: true,
             memory_mb: 9,
             graphics_mb: 0,
             engines: &["e"],
@@ -434,6 +448,9 @@ pub(crate) mod tests {
             base,
             Entry {
                 id: "m-other",
+                name: "Other",
+                about: "The other one.",
+                in_setup: false,
                 file: "m-other.gguf",
                 words_wrong_per_mille: Some(14),
                 ..base
@@ -441,6 +458,7 @@ pub(crate) mod tests {
             Entry {
                 id: "vad",
                 kind: Kind::SilenceDetector,
+                silence: None,
                 file: "vad.bin",
                 path: "vad",
                 size: VAD.len() as u64,
@@ -620,7 +638,9 @@ pub(crate) mod tests {
                 "languages",
                 "licence",
                 "licence_url",
+                "live",
                 "memory_mb",
+                "name",
                 "size_bytes",
                 "status",
                 "verified",

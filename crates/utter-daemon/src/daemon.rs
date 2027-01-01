@@ -593,6 +593,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 type Signature = Option<(i64, i64, u64, u64, u32)>;
 
 /// The files the daemon may load now.
+#[derive(Default)]
 struct Files {
     /// The speech model's file, when it is listed, meant for this engine and verified.
     path: Option<std::path::PathBuf>,
@@ -605,6 +606,8 @@ struct Files {
     /// The verified signatures the engine checks the files against when it opens them.
     model_check: Option<FileCheck>,
     vad_check: Option<FileCheck>,
+    /// The model is made for the processor.
+    on_cpu: bool,
     /// Why the chosen model cannot load: a fixed name for the log, and health's
     /// `detail`.
     problem: Option<(&'static str, String)>,
@@ -612,27 +615,9 @@ struct Files {
 
 /// Checks the chosen model and the silence detector against the model list and
 /// `utter models download`'s records (spec 17d, M5-b). An unverified silence detector
-/// only means untrimmed jobs.
+/// only means untrimmed jobs, unless the model does not work without it.
 fn check_files(home: &UtterHome, list: &[Entry], engine: &str, wanted: Option<&ModelId>) -> Files {
-    let vad = list
-        .iter()
-        .find(|e| e.kind == Kind::SilenceDetector)
-        .filter(|e| e.engines.contains(&engine))
-        .and_then(|e| Some((home.models_dir().join(e.file), download::record(home, e)?)));
-    let vad_sig = vad.as_ref().and_then(|(path, _)| signature(path));
-    let (vad_path, vad_check) = match vad {
-        Some((path, record)) if vad_sig.is_some() => (Some(path), Some(FileCheck::of(&record))),
-        _ => (None, None),
-    };
-    let mut files = Files {
-        path: None,
-        sig: None,
-        vad_path,
-        vad_sig,
-        model_check: None,
-        vad_check,
-        problem: None,
-    };
+    let mut files = Files::default();
     let Some(id) = wanted else { return files };
     let id = id.as_str();
     let Some(entry) = list.iter().find(|e| e.kind == Kind::Speech && e.id == id) else {
@@ -651,6 +636,17 @@ fn check_files(home: &UtterHome, list: &[Entry], engine: &str, wanted: Option<&M
         ));
         return files;
     }
+    files.on_cpu = entry.on_cpu;
+    let silence = utter_core::models::silence_for(list, entry)
+        .filter(|e| e.engines.contains(&engine))
+        .and_then(|e| Some((home.models_dir().join(e.file), download::record(home, e)?)));
+    if let Some((path, record)) = silence {
+        files.vad_sig = signature(&path);
+        if files.vad_sig.is_some() {
+            files.vad_path = Some(path);
+            files.vad_check = Some(FileCheck::of(&record));
+        }
+    }
     let path = home.models_dir().join(entry.file);
     if path.symlink_metadata().is_err() {
         files.problem = Some((
@@ -666,6 +662,13 @@ fn check_files(home: &UtterHome, list: &[Entry], engine: &str, wanted: Option<&M
         ));
         return files;
     };
+    if entry.needs_silence && files.vad_path.is_none() {
+        files.problem = Some((
+            "silence_missing",
+            format!("the silence detector of '{id}' is missing; run `utter models download {id}`"),
+        ));
+        return files;
+    }
     files.sig = signature(&path);
     if files.sig.is_some() {
         files.path = Some(path);
@@ -936,6 +939,7 @@ impl Daemon {
             vad_sig,
             model_check,
             vad_check,
+            on_cpu,
             problem,
         } = files;
         let unusable = problem.is_some();
@@ -972,6 +976,7 @@ impl Daemon {
                     vad_path,
                     model_check,
                     vad_check,
+                    on_cpu,
                 }),
                 _ => None,
             };

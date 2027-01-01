@@ -14,3 +14,6 @@ c-api = []
 
 [lints.rust]
 dead_code = "allow"
+
+# A workspace of its own: cargo would otherwise look for one in the folders above utter's.
+[workspace]

@@ -46,6 +46,7 @@ fn spec(vad: Option<PathBuf>) -> LoadSpec {
         vad_path: vad,
         model_check: None,
         vad_check: None,
+        on_cpu: false,
     }
 }
 

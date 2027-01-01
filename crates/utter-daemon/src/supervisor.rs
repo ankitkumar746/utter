@@ -1807,10 +1807,13 @@ impl Owner {
         if self.worker.is_none() {
             self.start_worker()?;
         }
+        let place = if spec.on_cpu {
+            utter_core::types::Backend::Cpu
+        } else {
+            utter_core::types::Backend::Gpu
+        };
         match self.load_step(&spec).await {
-            LoadStep::Loaded(_, info)
-                if sandboxed && info.backend != Some(utter_core::types::Backend::Gpu) =>
-            {
+            LoadStep::Loaded(_, info) if sandboxed && info.backend != Some(place) => {
                 // A profile broken by a macOS update shows as the CPU: never run slowly
                 // in silence, and do not keep the model in memory.
                 self.kill_worker(ExitCause::Protocol).await;
