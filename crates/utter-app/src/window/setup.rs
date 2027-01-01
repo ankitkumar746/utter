@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use utter_core::config::{Config, DictationMode};
+use utter_core::config::{Config, DictationMode, Output};
 use utter_core::models::{self, Entry};
 
 use super::pages::{languages, mb};
@@ -886,12 +886,46 @@ impl Steps<'_> {
         (parts, "", vec![BACK, done])
     }
 
+    /// The user set utter to copy the words, never to type them.
+    fn only_copies(&self) -> bool {
+        self.config.dictation_output == Output::Clipboard
+    }
+
+    /// What happens to the words in the box, for which utter needs no permission, and then in
+    /// other apps.
+    fn where_words_go(&self) -> String {
+        if self.only_copies() {
+            return "It copies your words. Press ⌘V to paste them here.".into();
+        }
+        let here = "Your words appear here by themselves";
+        match self.elsewhere() {
+            Some(elsewhere) => format!("{here}. {elsewhere}"),
+            None if self.facts.state.chosen_apps => {
+                format!("{here}, and in the apps you allowed.")
+            }
+            None => format!("{here}."),
+        }
+    }
+
+    /// What is different in other apps while utter may not paste there.
+    fn elsewhere(&self) -> Option<&'static str> {
+        let paste = self.facts.state.grants.of(Permission::Paste);
+        (!matches!(paste, Grant::Unknown | Grant::Allowed)).then_some(
+            "**In other apps, press ⌘V yourself:** utter may not paste there yet, so it only \
+             copies your words.",
+        )
+    }
+
     /// Whether utter is ready for the first dictation, and what will happen.
     fn ready_lines(&self) -> Vec<Line> {
         let state = &self.facts.state;
         if self.setup.progress.tried {
             let text = "**It works.** Try another sentence, or click Done.";
-            return vec![Line::Sign(Mark::Good, text.into())];
+            let text = match self.elsewhere() {
+                Some(elsewhere) if !self.only_copies() => format!("{text} {elsewhere}"),
+                _ => text.into(),
+            };
+            return vec![Line::Sign(Mark::Good, text)];
         }
         match (state.run, &state.unready) {
             (Run::Changing(_), _) => return vec![Line::Wait("utter is starting…".into())],
@@ -929,15 +963,9 @@ impl Steps<'_> {
                      do it later in Settings, under Privacy & History."
                 ),
             ),
-            None if no(Permission::Paste) => (
-                Mark::Good,
-                "**utter is ready.** It copies your words. Press ⌘V to paste them here.".into(),
-            ),
             None => (
                 Mark::Good,
-                "**utter is ready.** If your words do not appear here by themselves, press ⌘V: \
-                 utter copied them instead."
-                    .into(),
+                format!("**utter is ready.** {}", self.where_words_go()),
             ),
         };
         vec![Line::Sign(mark, text)]

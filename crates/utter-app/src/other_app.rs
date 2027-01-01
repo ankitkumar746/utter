@@ -25,7 +25,7 @@ const MORE: u8 = 3;
 /// Offers for an app that stopped working, at most.
 const AGAIN: u8 = 2;
 /// utter's own bundle ID: it never offers to paste into itself.
-const OWN_ID: &str = "local.utter";
+pub const OWN_ID: &str = "local.utter";
 
 /// An app utter may not paste in.
 #[derive(Debug, Clone, PartialEq, Eq)]

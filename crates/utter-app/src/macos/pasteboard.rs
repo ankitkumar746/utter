@@ -61,6 +61,12 @@ fn writing(item: Retained<NSPasteboardItem>) -> Retained<ProtocolObject<dyn NSPa
     ProtocolObject::from_retained(item)
 }
 
+/// Whether words that utter is typing just now are on the clipboard. Looks at the types only.
+pub fn typing_now() -> bool {
+    let types = NSPasteboard::generalPasteboard().types();
+    types.is_some_and(|types| types.iter().any(|t| t.to_string() == TYPE_TRANSIENT))
+}
+
 impl Pasteboard for General {
     fn clear(&mut self) {
         NSPasteboard::generalPasteboard().clearContents();

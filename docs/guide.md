@@ -333,6 +333,10 @@ for this, so `utter setup` opens the page:
 
 Still not pasting? Quit System Settings, remove utter from the list, and add it again.
 
+In utter's own window, such as the box where you try it, no permission is needed: utter asks the
+window to paste, and presses no key. If the cursor is in no text there, the Mac beeps. Either way
+the words stay on the clipboard, so you can press ⌘V.
+
 In an app you did not choose, utter copies your words instead, and a small window asks
 whether to let utter paste there too. It never takes the keyboard, so you can press ⌘V at
 once. After **Not Now** it asks once more, on your third dictation there after that, and

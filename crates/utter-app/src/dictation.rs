@@ -848,6 +848,11 @@ impl Flow {
                 });
                 env.settle_after(SETTLE, seq);
             }
+            // No key was pressed, and ⌘Z could not be either: nothing to take back.
+            Pasted::Asked => {
+                self.timer += 1;
+                env.restore_after(RESTORE_DELAY, self.timer);
+            }
             Pasted::OnClipboard(_) => self.fail(env, Failure::Copied),
             Pasted::NotDelivered(reason) => {
                 self.unsent = Some(text);

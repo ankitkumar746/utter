@@ -10,7 +10,7 @@ use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 
 use super::app_access;
-use crate::other_app::App;
+use crate::other_app::{App, OWN_ID};
 use crate::output::{Key, Poster, Press, Reach};
 
 /// The V and Z keys' QWERTY positions (kVK_ANSI_V, kVK_ANSI_Z), when the layout cannot tell.
@@ -52,6 +52,11 @@ impl Keys {
                 .and_then(|app| app.bundleIdentifier())
                 .is_some_and(|id| app_access::this_app(&id))
         });
+        let own = front.as_ref().is_some_and(|app| {
+            let id = app.bundleIdentifier().map(|id| id.to_string());
+            id.as_deref() == Some(OWN_ID) && app.processIdentifier() != own_pid()
+        });
+        let reach = reach.or_own_window(own);
         let app = front.and_then(|app| {
             let name = app.localizedName().map(|n| n.to_string());
             App::new(
@@ -108,6 +113,12 @@ impl Poster for Keys {
         let to = match reach {
             Reach::Everywhere => CGEventTapLocation::HID,
             Reach::ThisApp => CGEventTapLocation::Session,
+            Reach::OwnWindow if key == Key::Paste => {
+                super::window::ask_to_paste();
+                self.went.replace(Some(Went::Sent(None)));
+                return Press::Asked;
+            }
+            Reach::OwnWindow => return Press::NotAllowed,
             Reach::No => {
                 // The user moved to another app just now.
                 if key == Key::Paste {
@@ -123,6 +134,10 @@ impl Poster for Keys {
         }
         Press::Sent
     }
+}
+
+fn own_pid() -> i32 {
+    i32::try_from(std::process::id()).unwrap_or(-1)
 }
 
 /// Asks macOS for permission to press keys (shows its prompt once).
