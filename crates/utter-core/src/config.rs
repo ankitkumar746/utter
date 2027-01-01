@@ -61,6 +61,8 @@ pub struct Config {
     pub dictation_mode: DictationMode,
     /// Whether words show while the user speaks.
     pub dictation_live: DictationLive,
+    /// Control when a dictation ends: throw it away; with a short tap: take back the last.
+    pub dictation_control_undoes: bool,
     /// Start, stop and failure sounds for dictation.
     pub sounds: bool,
     /// Where a dictation goes: typed into the focused app, or only the clipboard.
@@ -123,6 +125,7 @@ impl Default for Config {
             dictation_key: DictationKey::RightOption,
             dictation_mode: DictationMode::Hold,
             dictation_live: DictationLive::Off,
+            dictation_control_undoes: false,
             sounds: true,
             dictation_output: Output::Type,
             dictation_indicator: true,
@@ -402,6 +405,7 @@ const RULES: &[(&str, &str)] = &[
     ),
     ("dictation_mode", "must be hold or tap"),
     ("dictation_live", "must be off, preview or paste"),
+    ("dictation_control_undoes", "must be true or false"),
     ("sounds", "must be true or false"),
     (
         "dictation_output",
@@ -533,6 +537,11 @@ pub const SETTINGS: &[Setting] = &[
         key: "dictation_live",
         kind: Kind::Choice(&["off", "preview", "paste"]),
         about: "words while you speak: off, preview (shown only), paste (typed, less accurate)",
+    },
+    Setting {
+        key: "dictation_control_undoes",
+        kind: Kind::Bool,
+        about: "beta: hold Control as you let go: nothing typed; Control + quick tap: undo the last",
     },
     Setting {
         key: "dictation_output",
@@ -691,6 +700,7 @@ impl Config {
             "dictation_key" => self.dictation_key.as_str().to_owned(),
             "dictation_mode" => self.dictation_mode.as_str().to_owned(),
             "dictation_live" => self.dictation_live.as_str().to_owned(),
+            "dictation_control_undoes" => self.dictation_control_undoes.to_string(),
             "sounds" => self.sounds.to_string(),
             "dictation_output" => self.dictation_output.as_str().to_owned(),
             "dictation_indicator" => self.dictation_indicator.to_string(),
@@ -1520,6 +1530,17 @@ mod tests {
         assert!(setting("dictation_indicator").is_some());
         assert!(setting("indicator_in_screen_capture").is_some());
         assert!(parse_config("dictation_indicator = \"no\"\n").is_err());
+    }
+
+    #[test]
+    fn control_throws_away_only_once_switched_on() {
+        let key = "dictation_control_undoes";
+        assert!(!Config::default().dictation_control_undoes);
+        let on = parse_config(&format!("{key} = true\n")).expect("parse");
+        assert!(on.dictation_control_undoes);
+        assert_eq!(on.value_of(key).as_deref(), Some("true"));
+        assert!(setting(key).is_some());
+        assert!(parse_config(&format!("{key} = 1\n")).is_err());
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! life. utter has no tap for ordinary keys: whether one was pressed comes from macOS's
 //! counts of key presses and clicks (`session::counts`), never which.
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc;
@@ -15,7 +16,7 @@ use core_graphics::event::{
 
 use utter_core::config::DictationKey;
 
-use crate::keys::{TapEvent, classify};
+use crate::keys::{TapEvent, by_user, classify};
 use crate::ptt::{Counts, Input};
 
 /// Re-creations of a disabled tap before giving up.
@@ -102,6 +103,7 @@ fn flags_thread(
     on_stop: impl FnOnce(TapError),
 ) {
     let mut restarts = 0;
+    let before = Cell::new(false);
     loop {
         let began = std::time::Instant::now();
         let result = CGEventTap::with_enabled(
@@ -110,7 +112,17 @@ fn flags_thread(
             CGEventTapOptions::ListenOnly,
             vec![CGEventType::FlagsChanged],
             |_proxy, ty, event| {
-                if let Some(input) = tap_event(ty, event).and_then(|e| classify(e, key.get())) {
+                let inputs = tap_event(ty, event).map(|e| classify(e, key.get()));
+                for input in inputs.unwrap_or_default() {
+                    let input = match input {
+                        // A program's Control may be in the flags of a real key's event.
+                        Input::Control(down) => {
+                            let down = by_user(down, super::session::control(), before.get());
+                            before.set(down);
+                            Input::Control(down)
+                        }
+                        input => input,
+                    };
                     sink(input, super::session::counts());
                     if input == Input::TapDisabled {
                         // Ends this run loop; the loop below makes a fresh tap.

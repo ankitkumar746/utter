@@ -8,6 +8,7 @@ use utter_daemon::health::ErrorReason;
 
 pub use crate::dictation::Phase;
 use crate::dictation::{Failure, MicError};
+use crate::quick::{Moved, NotUndone};
 
 /// The dictation side of the menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,6 +210,8 @@ fn dictation_line(d: &Dictation, s: &DictationSettings) -> (&'static str, Option
         ),
         Some(Phase::Listening) => ("Listening…", Some(Icon::Listening)),
         Some(Phase::Transcribing) => ("Transcribing…", Some(Icon::Transcribing)),
+        // As the user wanted: nothing to look at.
+        Some(Phase::Failed(f @ (Failure::Thrown | Failure::Undone))) => (failure_text(f), None),
         Some(Phase::Failed(f)) => (failure_text(f), d.recent_failure.then_some(Icon::Attention)),
     }
 }
@@ -255,6 +258,16 @@ pub(crate) fn failure_text(f: Failure) -> &'static str {
         Failure::Copied => "Copied: press ⌘V to paste",
         Failure::Interrupted => "Dictation discarded (screen locked)",
         Failure::ClipboardNotRestored => "Typed; your clipboard was too large to put back",
+        Failure::Thrown => "Thrown away",
+        Failure::Undone => "Undone",
+        Failure::NotUndone(NotUndone::Nothing) => "Nothing to undo",
+        Failure::NotUndone(NotUndone::NotHere) => "Undo does not work in this app",
+        Failure::NotUndone(NotUndone::TooLate) => "Not undone: over a minute ago",
+        Failure::NotUndone(NotUndone::Moved(Moved::Typed)) => {
+            "Not undone: you typed or clicked since"
+        }
+        Failure::NotUndone(NotUndone::Moved(Moved::App)) => "Not undone: you changed apps",
+        Failure::NotUndone(NotUndone::NotPressed) => "utter could not press ⌘Z here",
     }
 }
 
@@ -332,6 +345,13 @@ pub const ROWS: [Row; 11] = [
 /// The permission line's place, while one is missing: after the status and dictation
 /// lines.
 pub const FIX_POSITION: usize = 2;
+
+/// The place of "Undo last dictation", while it can work: after "Copy last transcript".
+/// `fix`: the permission line is there.
+pub fn undo_position(fix: bool) -> usize {
+    let copy = ROWS.iter().position(|r| *r == Row::Copy);
+    copy.map_or(0, |i| i + 1) + usize::from(fix)
+}
 
 /// One choice in a settings submenu.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -765,6 +785,8 @@ mod tests {
         );
         // The permission line goes right after these two.
         assert_eq!(ROWS[..FIX_POSITION], [Row::Status, Row::Dictation]);
+        assert_eq!(ROWS[undo_position(false) - 1], Row::Copy);
+        assert_eq!(undo_position(true), undo_position(false) + 1);
     }
 
     #[test]
@@ -882,6 +904,14 @@ mod tests {
                 Failure::ClipboardNotRestored,
                 "Typed; your clipboard was too large to put back",
             ),
+            (
+                Failure::NotUndone(NotUndone::Moved(Moved::App)),
+                "Not undone: you changed apps",
+            ),
+            (
+                Failure::NotUndone(NotUndone::NotHere),
+                "Undo does not work in this app",
+            ),
         ];
         for (failure, text) in rows {
             let fresh = view(
@@ -904,6 +934,24 @@ mod tests {
             );
             assert_eq!(old.dictation, text, "the reason stays until the next hold");
             assert_eq!(old.icon, Icon::Idle, "the icon calms down");
+        }
+    }
+
+    #[test]
+    fn what_the_user_threw_away_needs_no_attention() {
+        for (failure, text) in [
+            (Failure::Thrown, "Thrown away"),
+            (Failure::Undone, "Undone"),
+        ] {
+            let shown = view(
+                &ready(),
+                &Dictation {
+                    phase: Some(Phase::Failed(failure)),
+                    recent_failure: true,
+                    ..Dictation::default()
+                },
+            );
+            assert_eq!((shown.dictation.as_str(), shown.icon), (text, Icon::Idle));
         }
     }
 

@@ -154,6 +154,7 @@ Hold a key, speak, let go, and your words are typed where your cursor is.
     Microphone         to hear you while you dictate
     Input Monitoring   to notice the key you hold
     Paste for you      optional: to press ⌘V where your cursor is
+                       (and ⌘Z, only if you turn on Quick actions)
 
   ${BOLD}Your privacy${OFF}
     Your speech and your text stay on this Mac. utter opens no network port, and goes

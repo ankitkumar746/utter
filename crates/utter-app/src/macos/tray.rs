@@ -7,13 +7,13 @@ use std::path::PathBuf;
 use tray_icon::menu::{
     CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu,
 };
-use tray_icon::{TrayIcon, TrayIconBuilder};
+use tray_icon::{MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use utter_daemon::app_status::{AppStatus, DaemonPhase};
 use utter_daemon::daemon::ControlHandle;
 
 use crate::menu::{
     Change, FIX_POSITION, HideLine, Icon, MenuView, Pane, ROWS, Row, SettingMenu, changes,
-    hide_line, needs_paste_window, setting_menus, view,
+    hide_line, needs_paste_window, setting_menus, undo_position, view,
 };
 use crate::output::Pasteboard;
 use crate::window::Section;
@@ -27,6 +27,9 @@ struct Ui {
     fix: MenuItem,
     fix_pane: Option<Pane>,
     copy: MenuItem,
+    /// "Undo last dictation": there only while it can work.
+    undo: MenuItem,
+    undo_shown: bool,
     quit: MenuItem,
     /// The submenus that set a setting.
     settings: Vec<SettingUi>,
@@ -146,6 +149,7 @@ pub fn build(
     let dictation = MenuItem::new(&shown.dictation, false, None);
     let fix = MenuItem::new("", true, None);
     let copy = MenuItem::new("Copy last transcript", shown.copy_enabled, None);
+    let undo = MenuItem::new("Undo last dictation", true, None);
     let open = MenuItem::new("Open utter…", true, None);
     let about = MenuItem::new("About utter", true, None);
     let quit = MenuItem::new("Quit utter", shown.quit_enabled, None);
@@ -181,6 +185,17 @@ pub fn build(
         .map_err(|e| format!("menu bar icon: {e}"))?;
     let (copy_id, quit_id, fix_id) = (copy.id().clone(), quit.id().clone(), fix.id().clone());
     let (open_id, about_id) = (open.id().clone(), about.id().clone());
+    let undo_id = undo.id().clone();
+    TrayIconEvent::set_event_handler(Some(|e| {
+        // Sent just before the menu shows.
+        if let TrayIconEvent::Click {
+            button_state: MouseButtonState::Down,
+            ..
+        } = e
+        {
+            show_undo(crate::macos::dictation::menu_opens());
+        }
+    }));
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
         if e.id == quit_id {
             crate::macos::dictation::shutdown();
@@ -197,6 +212,8 @@ pub fn build(
                     });
                 }
             });
+        } else if e.id == undo_id {
+            crate::macos::dictation::undo();
         } else if e.id == open_id {
             open_window(None);
         } else if e.id == about_id {
@@ -250,6 +267,8 @@ pub fn build(
             fix,
             fix_pane: None,
             copy,
+            undo,
+            undo_shown: false,
             quit,
             settings,
             hide,
@@ -262,6 +281,23 @@ pub fn build(
         });
     });
     Ok(())
+}
+
+/// Shows or hides "Undo last dictation". Main thread, before the menu opens.
+fn show_undo(show: bool) {
+    UI.with(|ui| {
+        let mut ui = ui.borrow_mut();
+        let Some(ui) = ui.as_mut().filter(|ui| ui.undo_shown != show) else {
+            return;
+        };
+        let _ = if show {
+            ui.menu
+                .insert(&ui.undo, undo_position(ui.shown.fix.is_some()))
+        } else {
+            ui.menu.remove(&ui.undo)
+        };
+        ui.undo_shown = show;
+    });
 }
 
 /// Shows a new daemon status, touching only what changed. Main thread.

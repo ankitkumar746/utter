@@ -27,6 +27,7 @@ use crate::other_app::{Answer, App, Offer, Offers};
 use crate::output::{Pasteboard, Poster};
 use crate::permissions::{self, Grant, Permissions};
 use crate::ptt::{Counts, Input};
+use crate::quick::Place;
 
 /// The shortest time between two changes of the live words.
 const WORDS_PAUSE: Duration = Duration::from_millis(50);
@@ -173,6 +174,20 @@ impl Env for MacEnv {
     fn restore_after(&mut self, delay: Duration, timer: u64) {
         super::indicator::after_main(delay, move || send(Event::RestoreDue(timer)));
     }
+    fn settle_after(&mut self, delay: Duration, seq: u64) {
+        super::indicator::after_main(delay, move || send(Event::Settled(seq)));
+    }
+    fn place(&self) -> Place {
+        let front = objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication();
+        Place {
+            app: front.map(|app| {
+                let id = app.bundleIdentifier();
+                let id = id.map(|id| id.to_string()).unwrap_or_default();
+                (app.processIdentifier(), id)
+            }),
+            counts: session::counts(),
+        }
+    }
 }
 
 struct Running {
@@ -227,11 +242,35 @@ fn send(event: Event) {
     DispatchQueue::main().exec_async(move || handle(event));
 }
 
+/// Hands a key input over with the time it happened: the main thread may be busy.
+fn send_key(input: Input, counts: Counts) {
+    let at = Instant::now();
+    DispatchQueue::main().exec_async(move || {
+        // Control's times are compared with each other only, so they may lag behind.
+        let at = matches!(input, Input::Control(_)).then_some(at);
+        handle_at(Event::Key(input, counts), at);
+    });
+}
+
 fn handle(event: Event) {
+    handle_at(event, None);
+}
+
+/// `at`: when it happened, if not now.
+fn handle_at(event: Event, at: Option<Instant>) {
     // A modifier pressed for something else, with no key or recording on: nothing to do.
-    if matches!(event, Event::Key(Input::OtherKey, _))
+    if let Event::Key(input @ (Input::OtherKey | Input::Control(_)), counts) = event
         && RUNNING.with(|r| r.borrow().as_ref().is_some_and(|r| !r.flow.key_active()))
     {
+        // Control is only noted, for the dictation key that may follow.
+        if let Input::Control(_) = input {
+            RUNNING.with(|r| {
+                if let Some(r) = r.borrow_mut().as_mut() {
+                    let at = at.unwrap_or_else(Instant::now);
+                    r.flow.handle(&mut r.env, Event::Key(input, counts), at);
+                }
+            });
+        }
         return;
     }
     let mut offer = None;
@@ -241,7 +280,7 @@ fn handle(event: Event) {
         let now = Instant::now();
         let was_recent = r.flow.recent_failure(now);
         let was_active = r.flow.key_active();
-        r.flow.handle(&mut r.env, event, now);
+        r.flow.handle(&mut r.env, event, at.unwrap_or(now));
         match r.env.keys.take_went() {
             Some(Went::Sent(app)) => {
                 r.other_app = None;
@@ -342,6 +381,7 @@ fn refresh_indicator() {
                     Some(r.flow.phase()),
                     r.flow.failed_within(Instant::now(), r.settings.message_for),
                     words.is_some(),
+                    r.flow.throws(),
                 );
                 (what, words.unwrap_or_default().to_owned())
             }
@@ -433,16 +473,12 @@ pub fn start(
     // No prompt here: `utter setup` asks for every permission before utter starts, and
     // the menu's fix line opens Settings (user, 2026-12-12).
     let key = TriggerKey::new(first.dictation.key);
-    keytap::start(
-        key.clone(),
-        Arc::new(|input, counts| send(Event::Key(input, counts))),
-        |_why| {
-            // The key no longer works; the menu says dictation needs access or a restart.
-            // A hold is dropped; a tap's recording is typed.
-            TAP_STOPPED.store(true, Ordering::SeqCst);
-            send(Event::Key(Input::TapGone, Counts::default()));
-        },
-    )?;
+    keytap::start(key.clone(), Arc::new(send_key), |_why| {
+        // The key no longer works; the menu says dictation needs access or a restart.
+        // A hold is dropped; a tap's recording is typed.
+        TAP_STOPPED.store(true, Ordering::SeqCst);
+        send(Event::Key(Input::TapGone, Counts::default()));
+    })?;
     let mic = Mic::start(
         Arc::new(|id| mic_event(id, Event::MicReady, || {})),
         Arc::new(|id, e| mic_event(id, Event::MicFailed(e), || {})),
@@ -455,7 +491,7 @@ pub fn start(
     }
     let active = Arc::new(AtomicBool::new(false));
     let watch = session::watch(active.clone(), key.clone(), |input, counts| {
-        send(Event::Key(input, counts));
+        send_key(input, counts);
     });
     let mut running = Running {
         flow: Flow::default(),
@@ -512,6 +548,19 @@ pub fn unsent() -> Option<String> {
             .as_ref()
             .and_then(|r| r.flow.unsent().map(str::to_owned))
     })
+}
+
+/// The menu is opening, by a click: whether "Undo last dictation" can work (main thread).
+pub fn menu_opens() -> bool {
+    RUNNING.with(|r| match r.try_borrow_mut().ok().as_deref_mut() {
+        Some(Some(r)) => r.flow.menu_opens(&r.env, Instant::now()),
+        _ => false,
+    })
+}
+
+/// "Undo last dictation" was chosen; done once the menu is gone.
+pub fn undo() {
+    send(Event::Undo);
 }
 
 /// Before utter exits (main thread): drop any hold and put the clipboard back.
