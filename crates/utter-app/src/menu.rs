@@ -259,14 +259,14 @@ pub(crate) fn failure_text(f: Failure) -> &'static str {
         Failure::Interrupted => "Dictation discarded (screen locked)",
         Failure::ClipboardNotRestored => "Typed; your clipboard was too large to put back",
         Failure::Thrown => "Thrown away",
-        Failure::Undone => "Taken back",
-        Failure::NotUndone(NotUndone::Nothing) => "Nothing to take back",
-        Failure::NotUndone(NotUndone::NotHere) => "Taking back does not work in this app",
-        Failure::NotUndone(NotUndone::TooLate) => "Not taken back: over a minute ago",
+        Failure::Undone => "Undone",
+        Failure::NotUndone(NotUndone::Nothing) => "Nothing to undo",
+        Failure::NotUndone(NotUndone::NotHere) => "Undo does not work in this app",
+        Failure::NotUndone(NotUndone::TooLate) => "Not undone: over a minute ago",
         Failure::NotUndone(NotUndone::Moved(Moved::Typed)) => {
-            "Not taken back: you typed or clicked since"
+            "Not undone: you typed or clicked since"
         }
-        Failure::NotUndone(NotUndone::Moved(Moved::App)) => "Not taken back: you changed apps",
+        Failure::NotUndone(NotUndone::Moved(Moved::App)) => "Not undone: you changed apps",
         Failure::NotUndone(NotUndone::NotPressed) => "utter could not press ⌘Z here",
     }
 }
@@ -906,11 +906,11 @@ mod tests {
             ),
             (
                 Failure::NotUndone(NotUndone::Moved(Moved::App)),
-                "Not taken back: you changed apps",
+                "Not undone: you changed apps",
             ),
             (
                 Failure::NotUndone(NotUndone::NotHere),
-                "Taking back does not work in this app",
+                "Undo does not work in this app",
             ),
         ];
         for (failure, text) in rows {
@@ -941,7 +941,7 @@ mod tests {
     fn what_the_user_threw_away_needs_no_attention() {
         for (failure, text) in [
             (Failure::Thrown, "Thrown away"),
-            (Failure::Undone, "Taken back"),
+            (Failure::Undone, "Undone"),
         ] {
             let shown = view(
                 &ready(),

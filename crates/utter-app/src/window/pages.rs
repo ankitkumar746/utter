@@ -442,6 +442,11 @@ impl Pages<'_> {
             checked: self.config.dictation_output == value,
             enabled: true,
         };
+        let key = self.config.dictation_key.name();
+        let end = match self.config.dictation_mode {
+            DictationMode::Hold => format!("let go of {key}"),
+            DictationMode::Tap => format!("tap {key} to stop"),
+        };
         vec![
             group(
                 None,
@@ -463,15 +468,22 @@ impl Pages<'_> {
             ),
             group(live.title, live_rows.collect()),
             group(
-                "Quick actions",
+                "Quick actions (beta)",
                 vec![self.switch(
-                    "Control: throw away or take back",
+                    "Throw away or undo with Control",
                     "dictation_control_undoes",
                     self.config.dictation_control_undoes,
-                    "Let go with Control down, and nothing is typed. Control and a short tap of \
-                     the trigger key takes back the last dictation, if you have not typed since.",
+                    "For a dictation that went wrong. Still being tested: undo may not work in \
+                     every app.",
                 )],
             ),
+            note(format!(
+                "**Throw away:** hold Control while you {end}. Nothing is typed."
+            )),
+            note(format!(
+                "**Undo:** hold Control and quickly tap {key}. The words just typed are removed, \
+                 unless you typed or clicked since."
+            )),
             group(
                 "When you finish speaking",
                 vec![self.popup(

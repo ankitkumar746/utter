@@ -112,8 +112,8 @@ Hold **Right Option** and speak; let go and utter types the text.
 - Prefer another key? Right Command, Fn or Left Option: pick it in the menu or the window. For
   long dictations, choose tap to start, tap to stop instead of holding.
 - Want to see your words while you speak? Turn on **Live words** in the menu (off by default).
-- Misspoke? Turn on **Quick actions** in the window (off by default): let go with Control down to
-  throw the dictation away, or hold Control and tap the key briefly to take back the last one.
+- Misspoke? Turn on **Quick actions (beta)** in the window. Then hold Control while you let go of
+  the key, and nothing is typed. Or hold Control and quickly tap the key to undo the last dictation.
 - A quick tap while in hold mode, or the key used in a shortcut (⌥←), does nothing.
 - Sounds say when it is listening, when it stops, and when something went wrong.
 - utter does not start recording in a password field, and stops if one takes focus.

@@ -407,7 +407,7 @@ fn dictation_offers_what_the_menu_offers() {
             "Off",
             "Preview: see words as you speak",
             "Paste live: faster, more mistakes",
-            "Control: throw away or take back",
+            "Throw away or undo with Control",
             "With the text",
         ]
     );
@@ -421,6 +421,27 @@ fn dictation_offers_what_the_menu_offers() {
             panic!("not a pop-up");
         };
         assert_eq!((*key, choices), (m.key, &m.choices));
+    }
+}
+
+/// The steps name the user's own key, and how they use it.
+#[test]
+fn quick_actions_are_beta_and_say_what_to_press() {
+    let says = |settings: &str| words(&page(settings, Section::Dictation));
+    let hold = says("");
+    for text in [
+        "Quick actions (beta)",
+        "hold Control while you let go of Right Option",
+        "hold Control and quickly tap Right Option",
+    ] {
+        assert!(hold.contains(text), "{text}: {hold}");
+    }
+    let tap = says("dictation_mode = \"tap\"\ndictation_key = \"right_command\"\n");
+    for text in [
+        "hold Control while you tap Right Command to stop",
+        "hold Control and quickly tap Right Command",
+    ] {
+        assert!(tap.contains(text), "{text}: {tap}");
     }
 }
 

@@ -541,7 +541,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "dictation_control_undoes",
         kind: Kind::Bool,
-        about: "Control when you let go: throw it away; Control + a short tap: undo the last",
+        about: "beta: hold Control as you let go: nothing typed; Control + quick tap: undo the last",
     },
     Setting {
         key: "dictation_output",
