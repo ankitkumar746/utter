@@ -35,7 +35,7 @@ test:
 
 # Real-model tests, one at a time (each loads the 731 MB model). See docs/development.md.
 test-model: model-memory-free
-    cargo test -p utter-engine --features real-engine --test real -- --ignored --test-threads=1
+    cargo test -p utter-engine --features real-engine --test real -- --ignored --nocapture --test-threads=1
     cargo test -p utter --test real_daemon -- --ignored --nocapture --test-threads=1
 
 # Golden accuracy run: every public clip and your recordings, scored against the

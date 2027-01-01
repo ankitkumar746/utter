@@ -505,3 +505,107 @@ fn live_transcription_keeps_up_for_five_minutes() {
     eprintln!("live: 300 s of speech in {:.1} s", took.as_secs_f32());
     assert!(took.as_secs() < 200, "fell behind: {took:?}");
 }
+
+/// The public clips one after another, whole, for as long as they fit in five minutes; and
+/// their published text.
+fn whole_clips() -> (Vec<i16>, utter_core::wer::Reference) {
+    let list = include_str!("../../../tests/golden/public/clips.toml");
+    let quoted = |line: &str, key: &str| {
+        let value = line.strip_prefix(key)?.strip_prefix(" = \"")?;
+        Some(value.strip_suffix('"')?.to_owned())
+    };
+    let names = list.lines().filter_map(|l| quoted(l, "name"));
+    let texts = list.lines().filter_map(|l| quoted(l, "text"));
+    let (mut samples, mut text) = (Vec::new(), String::new());
+    for (name, words) in names.zip(texts) {
+        let more = clip(&format!("{name}.wav"));
+        if samples.len() + more.len() > 4_800_000 {
+            break;
+        }
+        samples.extend(more);
+        text += &words;
+        text.push(' ');
+    }
+    assert!(samples.len() > 3_200_000, "more than 200 s");
+    let reference = utter_core::wer::Reference::parse(&text).expect("reference");
+    (samples, reference)
+}
+
+/// The list's other models, as the worker runs them: each one that is in the models folder
+/// (`UTTER_TEST_MODELS`, else the installed one) does what the list says of it.
+#[test]
+#[ignore = "needs installed models; run with `just test-model`"]
+fn every_other_model_that_is_here_does_what_the_list_says() {
+    use utter_core::models::{self, Kind};
+    let folder = std::env::var_os("UTTER_TEST_MODELS").map_or_else(models, PathBuf::from);
+    let (long, reference) = whole_clips();
+    let sentence = speak(SENTENCE);
+    let others = models::LIST
+        .iter()
+        .filter(|e| e.kind == Kind::Speech && *e != models::default_model());
+    for e in others {
+        let silence = models::silence_for(models::LIST, e).expect("listed");
+        let (model, vad) = (folder.join(e.file), folder.join(silence.file));
+        if !model.exists() || !vad.exists() {
+            eprintln!("{}: not here, not tested", e.id);
+            continue;
+        }
+        let mut engine = utter_engine::real::Real::new();
+        let spec = LoadSpec {
+            model_id: e.id.parse().expect("id"),
+            model_path: model,
+            vad_path: Some(vad),
+            model_check: None,
+            vad_check: None,
+            on_cpu: e.on_cpu,
+        };
+        let info = (engine.load(&spec))
+            .unwrap_or_else(|why| panic!("{}: load failed: {}", e.id, why.text().as_str()));
+        assert_eq!(info.supports_streaming, e.live, "{}", e.id);
+        assert_eq!(info.supports_hints, e.hints, "{}", e.id);
+        let on_cpu = info.backend == Some(utter_core::types::Backend::Cpu);
+        assert_eq!(on_cpu, e.on_cpu, "{}", e.id);
+        for language in e.languages {
+            assert!(
+                info.languages.iter().any(|l| l == language),
+                "{}: {language} is not in {:?}",
+                e.id,
+                info.languages
+            );
+        }
+
+        let quiet = (engine.transcribe(&vec![0i16; 16_000 * 5], &opts(true))).expect("silence");
+        assert_eq!(quiet.raw.trim(), "", "{}", e.id);
+        let t = engine.transcribe(&sentence, &opts(true)).expect("sentence");
+        let wrong = wer(SENTENCE, &t.raw);
+        assert!(wrong <= 0.2, "{}: {wrong:.2} for {:?}", e.id, t.raw);
+
+        let start = Instant::now();
+        let t = engine.transcribe(&long, &opts(true)).expect("long");
+        let score = reference.score(&t.raw);
+        eprintln!(
+            "{}: {} s of speech in {:.1} s, {} of {} words wrong",
+            e.id,
+            long.len() / 16_000,
+            start.elapsed().as_secs_f32(),
+            score.errors,
+            score.words
+        );
+        assert!(!t.incomplete, "{}", e.id);
+        assert!(score.rate() < 0.08, "{}: {:.3}", e.id, score.rate());
+
+        if e.live {
+            let pieces: Vec<_> = sentence.chunks(1600).map(<[i16]>::to_vec).collect();
+            let mut io = Replay {
+                pieces: pieces.into_iter(),
+                texts: Vec::new(),
+            };
+            let end = engine.live(&JobOptions::default(), &mut io).expect("live");
+            let utter_engine::LiveEnd::Finished(t) = end else {
+                panic!("{}: expected a finished job", e.id);
+            };
+            let wrong = wer(SENTENCE, &t.raw);
+            assert!(wrong <= 0.3, "{}: live {wrong:.2} for {:?}", e.id, t.raw);
+        }
+    }
+}

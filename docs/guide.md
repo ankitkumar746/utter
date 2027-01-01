@@ -97,14 +97,17 @@ Then it goes through:
    Monitoring, allow the microphone in macOS's window, and allow [pasting](#pasting) if you
    want it. Each one can be skipped, and setup checks that it worked. In the Terminal, press
    Return for each, or `s` to skip it; it asks at most three times.
-2. **Speech model.** One question: whether you accept the licences and want the download.
-   utter then uses that model. A correct file already in `~/.utter/models` is used without
-   downloading.
+2. **Speech model.** You pick one of four [models](#models); if you are not sure, keep the
+   recommended one. Then setup shows that model's licences, and asks whether you accept them
+   and want the download. A correct file already in `~/.utter/models` is used without
+   downloading. In the Terminal, type the model's number, or press Return for the
+   recommended one. If you chose a model before, it stays.
 3. **Start.** utter starts now and at every login. macOS shows a one-time "Background
    Activity" notice for that. A utter that was already running is offered one restart.
 
 Over SSH, setup asks nothing and tells you to run `utter setup` at the Mac.
-`utter setup --yes` answers every step except the licence: setup asks for that at a
+`utter setup --yes` takes the recommended model and answers every step except the licence:
+setup asks for that at a
 terminal, and without one tells you to run `utter models download <model>`.
 
 **Updating:** if you installed with the one-line command, run it again. If you cloned
@@ -228,7 +231,9 @@ preview`, to see your words in the capsule while you speak:
 | `preview` | your words as you speak | the accurate text: utter goes over the whole recording again when you stop, as with `off` |
 | `paste` | your words as you speak | those live words: there almost at once, however long you spoke, but with more mistakes |
 
-- In utter's own test (1,148 words of public recordings), 1.8% of live words came out wrong,
+- Not every [model](#models) can do this. With one that cannot, you see the bars, and your
+  dictation works as with `off`.
+- In utter's own test of the recommended model (1,148 words of public recordings), 1.8% of live words came out wrong,
   against 1.1% for the accurate text: about 60% more mistakes. Your own speech may do better or worse. The menu says so before it turns
   `paste` on, until you tick "Don't show this again".
 - The first words come after about two seconds, later if the model is still loading.
@@ -590,10 +595,20 @@ utter models use <model>          # make a downloaded model the active one
 utter models remove <model>       # delete a model you no longer use (not the active one)
 ```
 
-| Model | Download | Memory while loaded | Notes |
-|---|---|---|---|
-| `parakeet-unified-en-0.6b-Q8_0` (default) | 731 MB | about 1 GB | English; 1.3% of words wrong on the test clips |
-| `parakeet-unified-en-0.6b-Q4_K_M` | 477 MB | about 720 MB | English; smaller build; 1.3% of words wrong on the test clips, the same |
+| Model | Download | Memory while loaded | Words wrong on the test clips | Live words, word hints |
+|---|---|---|---|---|
+| **Parakeet Unified** (recommended)<br>`parakeet-unified-en-0.6b-Q8_0` | 731 MB | about 1 GB | 1.3% | yes |
+| **Parakeet Unified, small**<br>`parakeet-unified-en-0.6b-Q4_K_M` | 477 MB | about 720 MB | 1.3% | yes |
+| **Cohere Transcribe 2 Nano**<br>`cohere-transcribe-2.0-nano-Q8_0` | 527 MB | about 800 MB | 1.4% | no |
+| **Granite Speech 5**<br>`granite-speech-5.0-470m-turboctc-Q8_0` | 505 MB | about 800 MB | 3.5% | no |
+| **TinyASR**<br>`tinyasr-en-ru-uk` | 33 MB | about 400 MB | 3.7% | yes |
+
+- utter uses all of them for English only, also those that know more languages.
+- Cohere Transcribe 2 Nano sets commas and full stops best. Granite Speech 5 writes none.
+- TinyASR runs on the processor, not the graphics processor. It is the one for a Mac with
+  little memory to spare.
+- The test clips are short, clear public recordings (1,159 words); your own voice may do
+  better or worse.
 
 You can keep several models downloaded; one is active at a time. Switching waits for a
 transcription in progress, then unloads the old model; the next request loads the new
