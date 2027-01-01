@@ -1210,7 +1210,7 @@ impl Ui {
             self.following.set(false);
             return;
         };
-        let now = settings_now();
+        let now = settings_now(self.allows(guide.watch.what));
         match guide.watch.look(Instant::now(), now) {
             Next::Close => {
                 self.put_away(guide);
@@ -2187,7 +2187,7 @@ fn is_apples(app: &NSRunningApplication) -> bool {
 }
 
 /// Where System Settings is, and which app is in front.
-fn settings_now() -> guide::Look {
+fn settings_now(allowed: bool) -> guide::Look {
     let id = NSString::from_str("com.apple.systempreferences");
     let settings = NSRunningApplication::runningApplicationsWithBundleIdentifier(&id);
     let settings = settings.iter().find(|app| is_apples(app));
@@ -2203,6 +2203,7 @@ fn settings_now() -> guide::Look {
         runs: pid.is_some(),
         window: pid.and_then(|pid| guide::main_window(&windows_of(pid))),
         front,
+        allowed,
     }
 }
 

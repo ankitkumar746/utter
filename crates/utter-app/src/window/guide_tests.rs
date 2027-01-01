@@ -97,7 +97,7 @@ fn once_allowed_the_steps_stay_with_a_tick_below() {
 #[test]
 fn everything_fits_in_the_box() {
     for what in [Permission::Keys, Permission::Paste] {
-        for (chosen_apps, done) in [(true, false), (false, false), (true, true)] {
+        for (chosen_apps, done) in [(true, false), (false, false), (true, true), (false, true)] {
             let placed = place_screen(&screen(what, chosen_apps, done), WIDTH, PAD, &FakeRuler);
             tidy(&placed.pieces, WIDTH, placed.height);
             let close = placed
@@ -170,6 +170,7 @@ fn there(front: Front) -> Look {
         runs: true,
         window: Some(WINDOW),
         front,
+        allowed: false,
     }
 }
 
@@ -235,13 +236,67 @@ fn it_goes_when_settings_quits() {
 }
 
 #[test]
-fn it_never_goes_by_itself_while_settings_is_there() {
+fn once_allowed_it_stays_while_settings_is_in_front() {
     let start = Instant::now();
     let mut w = Watch::new(Permission::Paste, start);
-    w.look(start, there(Front::Settings));
-    // The user may add more apps, however long that takes.
+    let allowed = |front| Look {
+        allowed: true,
+        ..there(front)
+    };
+    assert_eq!(w.look(start, allowed(Front::Settings)), Next::Show(WINDOW));
+    // The user may add more apps, however long that takes, and try one in between.
+    for (secs, front) in [(3600, Front::Settings), (3601, Front::System)] {
+        assert_eq!(
+            w.look(after(start, secs), allowed(front)),
+            Next::Show(WINDOW)
+        );
+    }
     assert_eq!(
-        w.look(after(start, 3600), there(Front::Settings)),
+        w.look(after(start, 3610), allowed(Front::Other)),
+        Next::Hide
+    );
+    assert_eq!(
+        w.look(after(start, 3660), allowed(Front::Other)),
+        Next::Hide
+    );
+    assert_eq!(
+        w.look(after(start, 3665), allowed(Front::Settings)),
         Next::Show(WINDOW)
     );
+    // The minute starts anew.
+    assert_eq!(
+        w.look(after(start, 3670), allowed(Front::Other)),
+        Next::Hide
+    );
+    assert_eq!(
+        w.look(after(start, 3729), allowed(Front::Other)),
+        Next::Hide
+    );
+}
+
+#[test]
+fn once_allowed_it_is_over_when_the_user_went_on() {
+    let start = Instant::now();
+    let away = [
+        there(Front::Other),
+        // In the Dock.
+        Look {
+            window: None,
+            ..there(Front::Settings)
+        },
+    ];
+    for away in away {
+        let mut w = Watch::new(Permission::Paste, start);
+        w.look(start, there(Front::Settings));
+        // Not allowed yet: the user may still come back to the steps.
+        assert_eq!(w.look(after(start, 1), away), Next::Hide);
+        assert_eq!(w.look(after(start, 900), away), Next::Hide);
+        // Allowed: utter does not go on looking for ever.
+        let away = Look {
+            allowed: true,
+            ..away
+        };
+        assert_eq!(w.look(after(start, 901), away), Next::Hide);
+        assert_eq!(w.look(after(start, 961), away), Next::Close);
+    }
 }

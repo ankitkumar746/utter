@@ -19,6 +19,8 @@ pub const GAP: f64 = 12.0;
 pub const DOWN: f64 = 52.0;
 /// System Settings may take this long to open.
 const OPENS: Duration = Duration::from_secs(60);
+/// Once it is allowed, a user who is elsewhere for this long has gone on.
+const WENT_ON: Duration = Duration::from_secs(60);
 
 /// Whether there is a box for `what`. For the mic macOS has a window of its own.
 pub fn has(what: Permission) -> bool {
@@ -156,6 +158,8 @@ pub struct Look {
     pub window: Option<Rect>,
     /// The app in front.
     pub front: Front,
+    /// macOS allows it now.
+    pub allowed: bool,
 }
 
 /// What to do with the box.
@@ -179,6 +183,8 @@ pub struct Watch {
     seen: bool,
     /// It was the last ordinary app in front: a question of macOS's is about it, then.
     near: bool,
+    /// Since when it is allowed and the user is elsewhere.
+    left: Option<Instant>,
 }
 
 impl Watch {
@@ -189,6 +195,7 @@ impl Watch {
             start: now,
             seen: false,
             near: false,
+            left: None,
         }
     }
 
@@ -203,10 +210,17 @@ impl Watch {
         } else {
             now.duration_since(self.start) >= OPENS
         };
-        match look.window {
-            _ if over => Next::Close,
-            Some(window) if self.near => Next::Show(window),
-            _ => Next::Hide,
+        let here = look.window.filter(|_| self.near);
+        if here.is_some() || !look.allowed {
+            self.left = None;
+        } else {
+            self.left.get_or_insert(now);
+        }
+        let went_on = (self.left).is_some_and(|left| now.duration_since(left) >= WENT_ON);
+        match here {
+            _ if over || went_on => Next::Close,
+            Some(window) => Next::Show(window),
+            None => Next::Hide,
         }
     }
 }
