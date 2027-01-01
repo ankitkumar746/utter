@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{
     AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     sel,
@@ -33,24 +33,27 @@ use objc2_app_kit::{
     NSBackingStoreType, NSBezelStyle, NSBezierPath, NSBitmapImageFileType, NSButton, NSButtonType,
     NSCellImagePosition, NSColor, NSColorSystemEffect, NSControl, NSControlSize,
     NSControlStateValueOn, NSControlTextEditingDelegate, NSDragOperation, NSDraggingDestination,
-    NSDraggingInfo, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage,
-    NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSModalResponseOK,
-    NSOpenPanel, NSPopUpButton, NSProgressIndicator, NSProgressIndicatorStyle, NSResponder,
-    NSRunningApplication, NSScrollElasticity, NSScrollView, NSSplitViewController, NSSplitViewItem,
-    NSStepper, NSSwitch, NSTableCellView, NSTableColumn, NSTableView, NSTableViewDataSource,
-    NSTableViewDelegate, NSTableViewRowSizeStyle, NSTableViewStyle, NSTextAlignment, NSTextField,
-    NSTextFieldDelegate, NSToolbar, NSView, NSViewController, NSWindow, NSWindowDelegate,
-    NSWindowOrderingMode, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSDraggingInfo, NSFloatingWindowLevel, NSFont, NSFontAttributeName,
+    NSForegroundColorAttributeName, NSImage, NSImageScaling, NSImageSymbolConfiguration,
+    NSImageView, NSLineBreakMode, NSModalResponseOK, NSOpenPanel, NSPanel, NSPopUpButton,
+    NSProgressIndicator, NSProgressIndicatorStyle, NSResponder, NSRunningApplication, NSScreen,
+    NSScrollElasticity, NSScrollView, NSSplitViewController, NSSplitViewItem, NSStepper, NSSwitch,
+    NSTableCellView, NSTableColumn, NSTableView, NSTableViewDataSource, NSTableViewDelegate,
+    NSTableViewRowSizeStyle, NSTableViewStyle, NSTextAlignment, NSTextField, NSTextFieldDelegate,
+    NSToolbar, NSView, NSViewController, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate,
+    NSWindowOrderingMode, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
+use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
 use objc2_foundation::{
     NSAppleEventDescriptor, NSAppleEventManager, NSArray, NSAttributedString, NSData, NSDictionary,
     NSDistributedNotificationCenter, NSIndexSet, NSMutableAttributedString, NSNotification,
-    NSNotificationSuspensionBehavior, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
-    NSString, NSURL,
+    NSNotificationSuspensionBehavior, NSNumber, NSObject, NSObjectProtocol, NSPoint, NSRect,
+    NSSize, NSString, NSURL,
 };
 use tray_icon::menu::{Menu, PredefinedMenuItem, Submenu};
 use utter_core::paths::UtterHome;
 
+use crate::window::guide::{self, Front, Next, Watch};
 use crate::window::layout::{
     Dot, Face, HEAD, Piece, Placed, Rect, Ruler, Style, TITLE, place, place_sheet, spans,
 };
@@ -87,6 +90,10 @@ const SHEET_TAG: isize = 2_000_000;
 const ESCAPE_TAG: isize = 3_000_000;
 /// The controls in the bar at the bottom of setup.
 const FOOT_TAG: isize = 4_000_000;
+/// The controls in the box beside System Settings.
+const GUIDE_TAG: isize = 5_000_000;
+/// How often the box looks where System Settings is.
+const GUIDE_LOOKS: Duration = Duration::from_millis(200);
 /// Longest wait for the last change when the window closes. A restart cut off half way
 /// would leave utter stopped; `utter restart` itself gives up after 50 seconds.
 const LAST_CHANGE: Duration = Duration::from_secs(60);
@@ -136,9 +143,11 @@ pub struct Options {
     pub page: Option<Section>,
     /// Opens this sheet at once (development).
     pub sheet: Option<SheetKind>,
+    /// Draws the box about this permission, for its picture (development).
+    pub guide: Option<Permission>,
     /// Makes the window as high as its page, so nothing has to scroll (development).
     pub whole: bool,
-    /// Writes a picture of the window, or of its sheet, to this new file and ends
+    /// Writes a picture of the window, of its sheet or of the box, to this new file and ends
     /// (development, with a pretended utter only: a picture may show dictations).
     /// Nothing comes on screen, so the picture shows a window that is not the active one:
     /// its switches and its main button are grey.
@@ -473,6 +482,16 @@ struct OpenSheet {
     surface: Surface,
 }
 
+/// The box beside System Settings.
+struct Guide {
+    watch: Watch,
+    panel: Retained<NSPanel>,
+    surface: Surface,
+    size: (f64, f64),
+    /// What it was last drawn for: whether the permission is there.
+    drawn: Option<bool>,
+}
+
 struct Ui {
     kit: Kit,
     window: Retained<NSWindow>,
@@ -500,6 +519,10 @@ struct Ui {
     /// The sheet that was open last, kept until the next one: this runs while AppKit is
     /// still busy with the click on its button.
     closed_sheet: RefCell<Option<OpenSheet>>,
+    /// The box beside System Settings, while the user is there to allow something.
+    guide: RefCell<Option<Guide>>,
+    /// The next look at System Settings is on its way.
+    following: Cell<bool>,
     section: Cell<Section>,
     /// What was last drawn, and its [`Facts::answers`].
     shown: Cell<Option<(Showing, u32)>>,
@@ -581,6 +604,8 @@ impl Ui {
             typed: Cell::new(0),
             sheet: RefCell::default(),
             closed_sheet: RefCell::default(),
+            guide: RefCell::default(),
+            following: Cell::new(false),
             section: Cell::new(options.page.unwrap_or(Section::General)),
             shown: Cell::new(None),
             facts: RefCell::new(None),
@@ -605,6 +630,11 @@ impl Ui {
             // Never on screen: whoever is at the Mac is not disturbed.
             if let Some(kind) = self.options.sheet {
                 self.open_sheet(kind);
+            }
+            if let Some(what) = self.options.guide {
+                let mut guide = self.new_guide(what);
+                self.draw_guide(&mut guide);
+                self.guide.replace(Some(guide));
             }
             super::indicator::after_main(SETTLE, || {
                 with_ui(Ui::snapshot);
@@ -824,7 +854,12 @@ impl Ui {
     /// A control was used.
     fn clicked(&self, sender: &NSControl) {
         let tag = sender.tag();
-        if tag >= FOOT_TAG {
+        if tag >= GUIDE_TAG {
+            // Its only button closes it. Once AppKit is done with the click on it.
+            DispatchQueue::main().exec_async(|| {
+                with_ui(Ui::close_guide);
+            });
+        } else if tag >= FOOT_TAG {
             if let Some(click) = self.foot.click(tag) {
                 self.act(click);
             }
@@ -849,6 +884,7 @@ impl Ui {
         if click == Click::Press(Press::Quit) {
             // The process ends with it.
             self.may_close.set(true);
+            self.close_guide();
             self.window.close();
             return;
         }
@@ -958,9 +994,16 @@ impl Ui {
     /// Whether the window may close now. If the text of a recording would be lost, the user is
     /// asked, and it closes after a yes.
     fn closes(&self) -> bool {
-        if self.may_close.get() {
-            return true;
+        let closes = self.may_close.get() || self.nothing_to_lose();
+        if closes {
+            // utter's process ends with its last window, and the box is one.
+            self.close_guide();
         }
+        closes
+    }
+
+    /// Whether nothing is lost when the window closes; otherwise the user is asked.
+    fn nothing_to_lose(&self) -> bool {
         let question = self.facts.borrow().as_ref().and_then(|facts| {
             // Uninstalling hides the page, and has asked.
             let recording = facts.state.recording.as_ref();
@@ -989,6 +1032,7 @@ impl Ui {
                 DispatchQueue::main().exec_async(|| {
                     with_ui(|ui| {
                         ui.may_close.set(true);
+                        ui.close_guide();
                         // The process ends with it.
                         ui.window.close();
                     });
@@ -1013,6 +1057,11 @@ impl Ui {
     }
 
     fn send(&self, job: Job) {
+        if let Job::Act(Action::SetUp(what)) = job
+            && guide::has(what)
+        {
+            self.guide(what);
+        }
         if let Some(jobs) = self.jobs.borrow().as_ref() {
             let _ = jobs.send(job);
         }
@@ -1063,6 +1112,94 @@ impl Ui {
         if self.options.snapshot.is_none() {
             self.window.beginSheet_completionHandler(&window, None);
         }
+    }
+
+    /// The user is sent to System Settings for `what`: the box goes there too.
+    fn guide(&self, what: Permission) {
+        self.close_guide();
+        self.guide.replace(Some(self.new_guide(what)));
+        if !self.following.replace(true) {
+            look_later();
+        }
+    }
+
+    fn new_guide(&self, what: Permission) -> Guide {
+        let mtm = self.kit.mtm;
+        let panel = new_box(mtm);
+        let content = Fill::new(mtm, Paint::Box);
+        panel.setContentView(Some(&content));
+        Guide {
+            watch: Watch::new(what, Instant::now()),
+            panel,
+            surface: Surface::new(content, GUIDE_TAG),
+            size: (0.0, 0.0),
+            drawn: None,
+        }
+    }
+
+    fn close_guide(&self) {
+        if let Some(guide) = self.guide.take() {
+            guide.panel.orderOut(None);
+        }
+    }
+
+    /// Whether macOS allows `what` now, as far as this window knows.
+    fn allows(&self, what: Permission) -> bool {
+        self.facts.borrow().as_ref().is_some_and(|facts| {
+            let setup = facts.state.setup.as_ref().map(setup::Setup::grants);
+            setup.unwrap_or(facts.state.grants).allows(what)
+        })
+    }
+
+    fn draw_guide(&self, guide: &mut Guide) {
+        let what = guide.watch.what;
+        let done = self.allows(what);
+        if guide.drawn.replace(done) == Some(done) {
+            return;
+        }
+        let facts = self.facts.borrow().clone();
+        let chosen_apps = facts.is_some_and(|facts| facts.state.chosen_apps);
+        let screen = guide::screen(what, chosen_apps, done);
+        let placed = place_screen(&screen, guide::WIDTH, guide::PAD, &self.kit.rulers);
+        guide.size = (guide::WIDTH, placed.height);
+        let size = NSSize::new(guide.size.0, guide.size.1);
+        guide.panel.setContentSize(size);
+        guide.surface.draw(&self.kit, placed, true);
+    }
+
+    /// Puts the box where System Settings is now, and looks again soon.
+    fn follow(&self) {
+        // Taken out: AppKit may come back here while it moves the box.
+        let Some(mut guide) = self.guide.take() else {
+            self.following.set(false);
+            return;
+        };
+        let now = settings_now(self.allows(guide.watch.what));
+        match guide.watch.look(Instant::now(), now) {
+            Next::Close => {
+                guide.panel.orderOut(None);
+                self.following.set(false);
+                return;
+            }
+            Next::Hide => guide.panel.orderOut(None),
+            Next::Show(window) => {
+                self.draw_guide(&mut guide);
+                let (screens, height) = screens(self.kit.mtm);
+                if let Some(screen) = guide::screen_of(window, &screens) {
+                    let (x, y) = guide::beside(window, screen, guide.size);
+                    // AppKit counts from the bottom of the first screen.
+                    let at = NSPoint::new(x, height - y - guide.size.1);
+                    if guide.panel.frame().origin != at {
+                        guide.panel.setFrameOrigin(at);
+                    }
+                    if !guide.panel.isVisible() {
+                        guide.panel.orderFrontRegardless();
+                    }
+                }
+            }
+        }
+        self.guide.replace(Some(guide));
+        look_later();
     }
 
     /// A button of the sheet was pressed. `yes` does what it is about; the sheet closes, but
@@ -1147,8 +1284,12 @@ impl Ui {
         let Some(file) = &self.options.snapshot else {
             return;
         };
-        let sheet = self.sheet.borrow();
-        let window = sheet.as_ref().map_or(&self.window, |open| &open.window);
+        let (sheet, guide) = (self.sheet.borrow(), self.guide.borrow());
+        let window = match (&*guide, &*sheet) {
+            (Some(guide), _) => &*guide.panel,
+            (_, Some(open)) => &*open.window,
+            _ => &*self.window,
+        };
         let png = window.contentView().and_then(|content| {
             // The frame around the content has the title bar's buttons.
             let frame = superview(&content);
@@ -1820,6 +1961,8 @@ enum Paint {
     Nothing,
     Window,
     Sheet,
+    /// The box beside System Settings.
+    Box,
     Group,
     CodeBox,
     Line,
@@ -1842,6 +1985,7 @@ impl Paint {
             Paint::Nothing => (None, 0.0),
             Paint::Window => (Some(NSColor::textBackgroundColor()), 0.0),
             Paint::Sheet => (Some(NSColor::windowBackgroundColor()), 0.0),
+            Paint::Box => (Some(NSColor::windowBackgroundColor()), 14.0),
             Paint::Group => {
                 let colour = NSColor::labelColor().colorWithAlphaComponent(0.045);
                 (Some(colour), 12.0)
@@ -1875,7 +2019,7 @@ fn draw(paint: Paint, bounds: NSRect) {
         |radius| NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius);
     match paint {
         // See `Paint::plain`.
-        Paint::Nothing | Paint::Window | Paint::Sheet | Paint::Group => {}
+        Paint::Nothing | Paint::Window | Paint::Sheet | Paint::Box | Paint::Group => {}
         Paint::CodeBox => {
             NSColor::textBackgroundColor().setFill();
             rounded(8.0).fill();
@@ -1966,7 +2110,114 @@ fn dropped_file(info: &ProtocolObject<dyn NSDraggingInfo>) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// A window for the box: above the others, without a frame, and it never takes the keyboard
+/// from System Settings.
+fn new_box(mtm: MainThreadMarker) -> Retained<NSPanel> {
+    let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
+        NSPanel::alloc(mtm),
+        ns_rect(0.0, 0.0, guide::WIDTH, 100.0),
+        NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
+        NSBackingStoreType::Buffered,
+        false,
+    );
+    panel.setTitle(&NSString::from_str("utter: what to click"));
+    panel.setLevel(NSFloatingWindowLevel);
+    panel.setBecomesKeyOnlyIfNeeded(true);
+    // System Settings is the active app, not utter.
+    panel.setHidesOnDeactivate(false);
+    panel.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::IgnoresCycle,
+    );
+    panel.setOpaque(false);
+    panel.setBackgroundColor(Some(&NSColor::clearColor()));
+    panel.setHasShadow(true);
+    panel.setRestorable(false);
+    panel
+}
+
+fn look_later() {
+    super::indicator::after_main(GUIDE_LOOKS, || {
+        with_ui(Ui::follow);
+    });
+}
+
+/// Where System Settings is, and which app is in front.
+fn settings_now(allowed: bool) -> guide::Look {
+    let id = NSString::from_str("com.apple.systempreferences");
+    let settings = NSRunningApplication::runningApplicationsWithBundleIdentifier(&id);
+    let pid = settings.iter().next().map(|app| app.processIdentifier());
+    let front = match NSWorkspace::sharedWorkspace().frontmostApplication() {
+        Some(app) if Some(app.processIdentifier()) == pid => Front::Settings,
+        Some(app) if app.activationPolicy() == NSApplicationActivationPolicy::Regular => {
+            Front::Other
+        }
+        _ => Front::System,
+    };
+    guide::Look {
+        runs: pid.is_some(),
+        window: pid.and_then(|pid| guide::main_window(&windows_of(pid))),
+        front,
+        allowed,
+    }
+}
+
+/// The screens without the menu bar and the Dock, `y` growing downwards from the top of the
+/// first one, as macOS counts for windows; and how high that one is.
+fn screens(mtm: MainThreadMarker) -> (Vec<Rect>, f64) {
+    let screens = NSScreen::screens(mtm);
+    let height = screens.iter().next().map_or(0.0, |s| s.frame().size.height);
+    let free = |s: Retained<NSScreen>| {
+        let free = s.visibleFrame();
+        Rect {
+            x: free.origin.x,
+            y: height - free.origin.y - free.size.height,
+            w: free.size.width,
+            h: free.size.height,
+        }
+    };
+    (screens.iter().map(free).collect(), height)
+}
+
 // From here on, everything that needs unsafe code.
+
+/// The windows of a process that can be seen, each with its layer. macOS tells every app where
+/// windows are, without a permission; their titles and contents are not asked for.
+fn windows_of(pid: i32) -> Vec<(i64, Rect)> {
+    let seen = CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+    let Some(list) = CGWindowListCopyWindowInfo(seen, 0) else {
+        return Vec::new();
+    };
+    // SAFETY: a CFArray is an NSArray (toll-free bridged), and CGWindow.h says that this one
+    // holds dictionaries with strings as keys. `list` lives to the end of this function.
+    let list: &NSArray<NSDictionary<NSString, AnyObject>> = unsafe { &*(&raw const *list).cast() };
+    // The values of Apple's constants are their own names.
+    let number = |of: &NSDictionary<NSString, AnyObject>, key: &str| {
+        let value = of.objectForKey(&NSString::from_str(key))?;
+        value.downcast_ref::<NSNumber>().map(NSNumber::as_f64)
+    };
+    let one = |window: Retained<NSDictionary<NSString, AnyObject>>| {
+        if number(&window, "kCGWindowOwnerPID")? != f64::from(pid) {
+            return None;
+        }
+        let layer = number(&window, "kCGWindowLayer")? as i64;
+        let bounds = window.objectForKey(&NSString::from_str("kCGWindowBounds"))?;
+        let bounds = bounds.downcast_ref::<NSDictionary>()?;
+        let side = |key: &str| {
+            let value = bounds.objectForKey(&NSString::from_str(key))?;
+            value.downcast_ref::<NSNumber>().map(NSNumber::as_f64)
+        };
+        let rect = Rect {
+            x: side("X")?,
+            y: side("Y")?,
+            w: side("Width")?,
+            h: side("Height")?,
+        };
+        Some((layer, rect))
+    };
+    list.iter().filter_map(one).collect()
+}
 
 define_class!(
     // SAFETY: NSObject has no rules for subclasses, and `Target` has no `Drop`.
@@ -2247,6 +2498,10 @@ define_class!(
             {
                 layer.setBackgroundColor(colour.map(|c| c.CGColor()).as_deref());
                 layer.setCornerRadius(radius);
+                if self.ivars().get() == Paint::Box {
+                    layer.setBorderWidth(1.0);
+                    layer.setBorderColor(Some(&NSColor::separatorColor().CGColor()));
+                }
             }
         }
 

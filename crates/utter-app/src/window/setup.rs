@@ -481,7 +481,7 @@ struct Steps<'a> {
     config: Config,
 }
 
-fn tile_of(what: Permission) -> Tile {
+pub(super) fn tile_of(what: Permission) -> Tile {
     match what {
         Permission::Mic => ("mic", Tint::Orange),
         Permission::Keys => ("keyboard", Tint::Indigo),
