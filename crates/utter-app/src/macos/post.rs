@@ -1,6 +1,7 @@
-//! Pressing ⌘V for utter, from a private event source (so the user's own modifier keys
-//! do not mix in), and the permission it needs. The V key is the one that types "v" with
-//! ⌘ in the current layout, else the QWERTY V position.
+//! Pressing keys for utter (⌘V; ⌘Z only to take a dictation back), from a private event
+//! source (so the user's own modifier keys do not mix in), and the permission it needs. The
+//! V and Z keys are the ones that type "v" and "z" with ⌘ in the current layout, else their
+//! QWERTY positions.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,10 +11,11 @@ use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 
 use super::app_access;
 use crate::other_app::App;
-use crate::output::{Poster, Press, Reach};
+use crate::output::{Key, Poster, Press, Reach};
 
-/// The V key's QWERTY position (kVK_ANSI_V), when the layout cannot tell.
+/// The V and Z keys' QWERTY positions (kVK_ANSI_V, kVK_ANSI_Z), when the layout cannot tell.
 const KEY_V: u16 = 9;
+const KEY_Z: u16 = 6;
 
 /// Whether utter asked macOS for permission to press keys in this run.
 static ASKED: AtomicBool = AtomicBool::new(false);
@@ -77,16 +79,20 @@ impl Poster for Keys {
         false
     }
 
-    fn command_v(&self) -> Press {
+    fn press(&self, key: Key) -> Press {
         let Ok(source) = CGEventSource::new(CGEventSourceStateID::Private) else {
             return Press::Refused;
         };
-        let key = objc2::MainThreadMarker::new()
-            .and_then(super::keyboard_layout::command_v)
-            .unwrap_or(KEY_V);
+        let (letter, qwerty) = match key {
+            Key::Paste => ('v', KEY_V),
+            Key::Undo => ('z', KEY_Z),
+        };
+        let code = objc2::MainThreadMarker::new()
+            .and_then(|main| super::keyboard_layout::with_command(main, letter, qwerty))
+            .unwrap_or(qwerty);
         let (Ok(down), Ok(up)) = (
-            CGEvent::new_keyboard_event(source.clone(), key, true),
-            CGEvent::new_keyboard_event(source, key, false),
+            CGEvent::new_keyboard_event(source.clone(), code, true),
+            CGEvent::new_keyboard_event(source, code, false),
         ) else {
             return Press::Refused;
         };
@@ -104,13 +110,17 @@ impl Poster for Keys {
             Reach::ThisApp => CGEventTapLocation::Session,
             Reach::No => {
                 // The user moved to another app just now.
-                self.went.replace(Some(Went::NotIn(app)));
+                if key == Key::Paste {
+                    self.went.replace(Some(Went::NotIn(app)));
+                }
                 return Press::NotAllowed;
             }
         };
         down.post(to);
         up.post(to);
-        self.went.replace(Some(Went::Sent(app)));
+        if key == Key::Paste {
+            self.went.replace(Some(Went::Sent(app)));
+        }
         Press::Sent
     }
 }

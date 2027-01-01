@@ -862,6 +862,7 @@ impl Daemon {
                 key: c.dictation_key,
                 mode: c.dictation_mode,
                 live: c.dictation_live,
+                control_undoes: c.dictation_control_undoes,
                 sounds: c.sounds,
                 output: c.dictation_output,
                 indicator: c.dictation_indicator,

@@ -138,6 +138,8 @@ While utter runs, its icon sits in the menu bar. Click it for:
 - when a permission dictation needs is missing, or your last dictation went to an app
   utter may not paste into, a line that opens the right page of System Settings;
 - **Copy last transcript**: copies your last dictation (greyed out until there is one);
+- **Undo last dictation**: removes the words utter just typed; only there with [Quick actions](#quick-actions)
+  on, and while it can work;
 - **Trigger key** and **Hold or tap**: which key starts a dictation, and how; the same as
   `dictation_key` and `dictation_mode`;
 - **Live words**: see your words while you speak ([below](#live-words)); the same as
@@ -240,6 +242,35 @@ preview`, to see your words in the capsule while you speak:
 - The words are only shown: they are not logged, and only the text that is typed is kept in
   your history.
 
+<a id="quick-actions"></a>
+**Quick actions (beta).** For a dictation that went wrong: the Control key throws it away, or undoes
+it. This is new and still being tested, so it is off until you turn it on, in the window
+(Dictation > Quick actions) or with `utter config set dictation_control_undoes true`.
+
+| To | When you hold the key to speak | When you tap to start and stop |
+|---|---|---|
+| throw away what you are saying | hold Control while you let go of the dictation key | hold Control while you tap the key to stop |
+| undo the words just typed | hold Control and quickly tap the dictation key | the same |
+
+- You can press Control at any time while you speak; the capsule then says "Throw away". Changed
+  your mind? Let go of Control first, and your words are typed as usual (0.3 seconds of slack).
+- What you throw away while speaking is written down nowhere: no text, no history.
+- Undo: if utter is still writing the text, it is never typed. If it is typed already,
+  utter presses ⌘Z, which each app understands in its own way. It does so once, up to a minute
+  later, in the same app, and only if you pressed no key and did not click since (one key in the
+  0.1 seconds after the words appear cannot be told from utter's own). Otherwise the capsule says
+  why not. The words stay in your history.
+- utter never presses ⌘Z in a terminal app or in Finder: it does not take text back there. It
+  cannot tell a terminal inside another app, such as an editor.
+- If your words never appeared, do not use undo: ⌘Z would undo the last thing you did
+  yourself in that app.
+- Control pressed together with another key or a click was meant for something else: your words
+  are typed as usual.
+- While this is on, Control no longer cancels a dictation in the first second. Shortcuts
+  with an ordinary key (⌃⌥←) still do.
+- VoiceOver uses Control and Option together: leave this off if you use it with an Option key
+  as your dictation key.
+
 **Typing the text**
 
 - utter puts the text on the clipboard, presses ⌘V, and puts your clipboard back half a
@@ -247,7 +278,7 @@ preview`, to see your words in the capsule while you speak:
   clipboard managers skip it, and stays on this Mac (no Universal Clipboard).
 - If your clipboard held a password from a password manager, utter empties it instead of
   putting the password back.
-- ⌘V uses the key that types "v" in your keyboard layout.
+- ⌘V uses the key that types "v" in your keyboard layout (and ⌘Z the one that types "z").
 - If utter cannot type the text, it says `Not pasted: use Copy last transcript`.
 
 **When nothing is typed**
@@ -275,12 +306,13 @@ by macOS at first use, or switched on in System Settings):
 |---|---|---|
 | Input Monitoring | to notice the trigger key (utter asks macOS for modifier keys only; for other keys and clicks it reads just how many there were, never which) | no dictation; the menu offers to open Settings |
 | Microphone | to record while you dictate | no dictation |
-| [Pasting](#pasting) (optional on macOS 27.3 and later) | to press ⌘V | utter copies your words and says "Copied: press ⌘V to paste" |
+| [Pasting](#pasting) (optional on macOS 27.3 and later) | to press ⌘V (and ⌘Z, only with [Quick actions](#quick-actions) on) | utter copies your words and says "Copied: press ⌘V to paste" |
 
 ### Pasting
 
-To put your words where your cursor is, utter presses ⌘V once per dictation. macOS must
-allow that.
+To put your words where your cursor is, utter presses ⌘V, once per dictation. macOS must
+allow that. Only if you turn on [Quick actions](#quick-actions) does it also press ⌘Z,
+and only when you ask it to take your words back.
 
 **macOS 27.3 and later:** you choose the apps utter may paste into. macOS shows no window
 for this, so `utter setup` opens the page:
@@ -313,13 +345,14 @@ you chose, macOS can drop the paste without telling utter. *Copy last transcript
 menu gets your words back. If you allowed utter before updating to 27.3, nothing changes for you.
 
 **Older macOS:** switch utter on under Privacy & Security > Accessibility. That lets an app
-press keys and click for you in every app; utter only presses ⌘V.
+press keys and click for you in every app; utter presses only the keys named above.
 
 After allowing Input Monitoring (or, before macOS 27.3, Accessibility), run `utter restart`: macOS tells a
 running app about these two only when it starts again.
 
 **Settings:** `dictation` (on), `dictation_key` (`right_option`), `dictation_mode`
-(`hold`), `dictation_live` (`off`), `sounds` (on), `dictation_output` (`type`; `clipboard` to
+(`hold`), `dictation_live` (`off`), `dictation_control_undoes` (off),
+`sounds` (on), `dictation_output` (`type`; `clipboard` to
 only copy the text; `type_and_copy` to type it and leave it on the clipboard),
 `dictation_indicator` (on: the capsule), `indicator_in_screen_capture` (off),
 `indicator_message_seconds` (2). Dictation needs the menu bar icon: without it
@@ -437,6 +470,7 @@ transcriptions and `utter status` says what is wrong.
 | `dictation_key` | right_option | The trigger key: `right_option`, `right_command`, `fn` or `left_option` |
 | `dictation_mode` | hold | `hold`: hold the key while speaking; `tap`: tap to start, tap again to stop |
 | `dictation_live` | off | Words shown while you speak: `off`, `preview` (the accurate text is typed) or `paste` (the live words are typed: faster, more mistakes) |
+| `dictation_control_undoes` | false | Beta. Hold Control while you let go of the dictation key: nothing is typed. Hold Control and quickly tap the key: the last dictation is undone |
 | `sounds` | true | Sounds when dictation starts, stops and fails |
 | `dictation_output` | type | `type` types the text (your clipboard is put back); `clipboard` only copies it; `type_and_copy` types it and leaves it on the clipboard as a normal copy (replacing what was there) |
 | `dictation_indicator` | true | The capsule at the bottom of the screen while you dictate |

@@ -77,6 +77,11 @@ pub fn session() -> Session {
     }
 }
 
+/// Whether Control is down on the keyboard itself: held by a program does not count.
+pub fn control() -> bool {
+    crate::keys::control(CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState).0)
+}
+
 /// Whether the session's flags say the trigger key is down.
 fn key_held(key: &TriggerKey) -> bool {
     let flags = CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState).0;
@@ -90,7 +95,9 @@ pub fn counts() -> Counts {
         |ty| CGEventSource::counter_for_event_type(CGEventSourceStateID::HIDSystemState, ty);
     Counts {
         keys: count(CGEventType::KeyDown),
-        clicks: count(CGEventType::LeftMouseDown).wrapping_add(count(CGEventType::RightMouseDown)),
+        clicks: count(CGEventType::LeftMouseDown)
+            .wrapping_add(count(CGEventType::RightMouseDown))
+            .wrapping_add(count(CGEventType::OtherMouseDown)),
     }
 }
 
@@ -124,6 +131,7 @@ pub fn watch(
                 if slept || s.locked || !s.on_console {
                     sink(Input::SessionLost, counts);
                 } else if !key_held(&key) {
+                    sink(Input::Control(control()), counts);
                     sink(Input::KeyNotHeld, counts);
                 }
                 sink(Input::Tick, counts);

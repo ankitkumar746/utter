@@ -3,8 +3,9 @@ use std::cell::Cell;
 use utter_daemon::app_status::{DaemonPhase, DictationSettings};
 
 use super::*;
-use crate::output::{Item, Press, Snapshot};
+use crate::output::{Item, Key, Press, Snapshot};
 use crate::ptt::{Counts, GRACE, TAP};
+use crate::quick::Moved;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Call {
@@ -20,6 +21,7 @@ enum Call {
     Paste(String),
     Restore,
     RestoreAfter(u64),
+    SettleAfter(u64),
 }
 
 struct Fake {
@@ -38,6 +40,21 @@ struct Fake {
     slow_mic: bool,
     live: bool,
     live_after: Option<u64>,
+    /// The app in front, and the keys and clicks the user made.
+    front: (i32, &'static str),
+    typed: u32,
+    clicked: u32,
+    /// macOS counts the keys utter presses too (not known for every way of pressing).
+    counts_ours: bool,
+}
+
+thread_local! {
+    /// What utter pressed in this test (each test has its own thread).
+    static PRESSED: std::cell::RefCell<Vec<Key>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+fn pressed() -> Vec<Key> {
+    PRESSED.with_borrow(Clone::clone)
 }
 
 impl Default for Fake {
@@ -57,6 +74,10 @@ impl Default for Fake {
             slow_mic: false,
             live: false,
             live_after: None,
+            front: (7, "com.example.chat"),
+            typed: 10,
+            clicked: 5,
+            counts_ours: true,
         }
     }
 }
@@ -119,7 +140,7 @@ impl Poster for Fake {
     fn may_post(&self) -> bool {
         self.may_post
     }
-    fn command_v(&self) -> Press {
+    fn press(&self, _key: Key) -> Press {
         Press::Sent
     }
 }
@@ -176,6 +197,20 @@ impl Env for Fake {
     fn restore_after(&mut self, _delay: Duration, timer: u64) {
         self.calls.push(Call::RestoreAfter(timer));
     }
+    fn settle_after(&mut self, delay: Duration, seq: u64) {
+        assert_eq!(delay, SETTLE);
+        self.calls.push(Call::SettleAfter(seq));
+    }
+    fn place(&self) -> Place {
+        let ours = if self.counts_ours { pressed().len() } else { 0 };
+        Place {
+            app: Some((self.front.0, self.front.1.into())),
+            counts: Counts {
+                keys: self.typed + u32::try_from(ours).expect("few"),
+                clicks: self.clicked,
+            },
+        }
+    }
 }
 
 struct Allowed;
@@ -183,7 +218,8 @@ impl Poster for Allowed {
     fn may_post(&self) -> bool {
         true
     }
-    fn command_v(&self) -> Press {
+    fn press(&self, key: Key) -> Press {
+        PRESSED.with_borrow_mut(|p| p.push(key));
         Press::Sent
     }
 }
@@ -192,7 +228,7 @@ impl Poster for Fails {
     fn may_post(&self) -> bool {
         true
     }
-    fn command_v(&self) -> Press {
+    fn press(&self, _key: Key) -> Press {
         Press::Refused
     }
 }
@@ -201,7 +237,7 @@ impl Poster for NotAllowed {
     fn may_post(&self) -> bool {
         false
     }
-    fn command_v(&self) -> Press {
+    fn press(&self, _key: Key) -> Press {
         Press::Sent
     }
 }
@@ -243,7 +279,7 @@ impl T {
         }
     }
     fn key(&mut self, i: Input) {
-        self.ev(Event::Key(i, Counts::default()));
+        self.ev(Event::Key(i, self.env.place().counts));
     }
     fn wait(&mut self, d: Duration) {
         self.now += d;
@@ -1147,4 +1183,340 @@ fn a_mic_lost_in_tap_mode_after_only_silence_fails_once_with_the_real_reason() {
         Phase::Failed(Failure::Mic(MicError::Disconnected))
     );
     assert!(!t.env.calls.iter().any(|c| matches!(c, Call::Send(..))));
+}
+
+/// With Control: throw away and take back.
+fn quick_on() -> T {
+    let mut t = T::new(true);
+    let mut on = status(true);
+    on.dictation.control_undoes = true;
+    t.ev(Event::Status(on));
+    t
+}
+
+impl T {
+    /// A dictation; `control`: it ends with Control down.
+    fn dictate_with(&mut self, control: bool) {
+        self.key(Input::Control(false));
+        self.key(Input::TriggerDown);
+        self.wait(TAP);
+        self.key(Input::Control(control));
+        self.key(Input::TriggerUp);
+    }
+    fn control_tap(&mut self) {
+        self.key(Input::Control(true));
+        self.key(Input::TriggerDown);
+        self.key(Input::TriggerUp);
+    }
+    /// Dictation `seq` typed, and the app had its time.
+    fn typed(&mut self, seq: u64, text: &str) {
+        self.answer(seq, text);
+        self.ev(Event::Settled(seq));
+    }
+    fn told(&self) -> Failure {
+        match self.flow.phase() {
+            Phase::Failed(f) => f,
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+type Change = fn(&mut Fake);
+const DID_SOMETHING: [(Change, Moved); 3] = [
+    (|e| e.typed += 1, Moved::Typed),
+    (|e| e.clicked += 1, Moved::Typed),
+    (|e| e.front = (8, "com.example.mail"), Moved::App),
+];
+
+#[test]
+fn control_throws_the_dictation_away() {
+    let mut t = quick_on();
+    PRESSED.take();
+    t.dictate_with(true);
+    assert_eq!(t.told(), Failure::Thrown);
+    assert!(t.env.has(&Call::MicDiscard) && !t.env.has(&Call::MicStop));
+    assert!(!t.env.calls.iter().any(|c| matches!(c, Call::Send(..))));
+    assert_eq!(
+        t.env.sounds(),
+        [Sound::Start, Sound::Stop],
+        "no failure sound"
+    );
+    t.dictate_with(false);
+    t.typed(1, "the next one works");
+    assert_eq!(pressed(), [Key::Paste]);
+}
+
+#[test]
+fn control_and_a_tap_takes_back_what_was_typed_once() {
+    for counts_ours in [true, false] {
+        let mut t = quick_on();
+        PRESSED.take();
+        t.env.counts_ours = counts_ours;
+        t.dictate_with(false);
+        t.typed(1, "oops");
+        t.control_tap();
+        assert_eq!(pressed(), [Key::Paste, Key::Undo]);
+        assert_eq!(t.told(), Failure::Undone);
+        t.control_tap();
+        assert_eq!(pressed().len(), 2);
+        assert_eq!(t.told(), Failure::NotUndone(NotUndone::Nothing));
+    }
+}
+
+#[test]
+fn a_dictation_still_being_written_is_never_typed_after_an_undo() {
+    let mut t = quick_on();
+    PRESSED.take();
+    t.dictate_with(false);
+    t.dictate_with(false);
+    t.control_tap();
+    assert_eq!(t.flow.phase(), Phase::Transcribing, "the first one");
+    t.typed(1, "first");
+    assert_eq!(t.told(), Failure::Thrown);
+    t.typed(2, "second");
+    assert_eq!(t.env.pasted(), ["first"], "the newest was meant");
+    // Written, and waiting for the clipboard.
+    let mut t = quick_on();
+    PRESSED.take();
+    t.dictate_with(false);
+    t.dictate_with(false);
+    t.typed(1, "first");
+    t.answer(2, "second");
+    t.control_tap();
+    assert_eq!(t.told(), Failure::Thrown);
+    t.ev(Event::RestoreDue(1));
+    assert_eq!(pressed(), [Key::Paste]);
+}
+
+#[test]
+fn nothing_is_pressed_when_undo_could_hit_something_else() {
+    let refused = |change: &dyn Fn(&mut T), why: NotUndone| {
+        let mut t = quick_on();
+        PRESSED.take();
+        t.dictate_with(false);
+        t.typed(1, "hello");
+        change(&mut t);
+        let before = pressed().len();
+        t.control_tap();
+        assert_eq!(pressed().len(), before, "{why:?}");
+        assert_eq!(t.told(), Failure::NotUndone(why));
+        assert!(t.env.sounds().iter().all(|s| *s != Sound::Fail));
+    };
+    for (change, moved) in DID_SOMETHING {
+        refused(&|t| change(&mut t.env), NotUndone::Moved(moved));
+    }
+    refused(
+        &|t| t.now += UNDO_FOR + Duration::from_millis(1),
+        NotUndone::TooLate,
+    );
+
+    let mut t = quick_on();
+    PRESSED.take();
+    t.env.front = (7, "com.apple.Terminal");
+    t.dictate_with(false);
+    t.typed(1, "ls");
+    t.control_tap();
+    assert_eq!(t.told(), Failure::NotUndone(NotUndone::NotHere));
+    assert_eq!(pressed(), [Key::Paste]);
+}
+
+#[test]
+fn the_menu_offers_undo_only_while_it_works() {
+    let mut t = quick_on();
+    PRESSED.take();
+    assert!(!t.flow.menu_opens(&t.env, t.now), "nothing typed yet");
+    t.dictate_with(false);
+    assert!(t.flow.menu_opens(&t.env, t.now), "still being written");
+    t.typed(1, "hello");
+    t.env.clicked += 1;
+    assert!(t.flow.menu_opens(&t.env, t.now), "the click on the icon");
+    t.env.clicked += 1;
+    t.ev(Event::Undo);
+    assert_eq!(pressed(), [Key::Paste, Key::Undo]);
+    t.env.clicked += 1;
+    assert!(!t.flow.menu_opens(&t.env, t.now));
+    // A click in the text first.
+    let mut t = quick_on();
+    t.dictate_with(false);
+    t.typed(1, "hello");
+    t.env.clicked += 2;
+    assert!(!t.flow.menu_opens(&t.env, t.now));
+    // Switched off.
+    let mut t = T::new(true);
+    t.dictate();
+    assert!(!t.flow.menu_opens(&t.env, t.now));
+}
+
+#[test]
+fn with_the_switch_off_only_the_paste_is_pressed() {
+    let mut t = T::new(true);
+    PRESSED.take();
+    for control in [false, true] {
+        t.key(Input::Control(false));
+        t.key(Input::TriggerDown);
+        t.wait(TAP);
+        t.wait(Duration::from_secs(2));
+        t.key(Input::Control(control));
+        t.key(Input::TriggerUp);
+    }
+    t.typed(1, "one");
+    t.ev(Event::RestoreDue(1));
+    t.typed(2, "two");
+    t.control_tap();
+    assert_eq!(pressed(), [Key::Paste, Key::Paste]);
+    assert!(
+        !t.env
+            .calls
+            .iter()
+            .any(|c| matches!(c, Call::SettleAfter(_)))
+    );
+}
+
+#[test]
+fn no_undo_in_a_password_field_or_a_locked_screen() {
+    let away: [Change; 2] = [|e| e.secure = true, |e| e.session = false];
+    for change in away {
+        let mut t = quick_on();
+        PRESSED.take();
+        t.dictate_with(false);
+        t.typed(1, "hello");
+        change(&mut t.env);
+        t.ev(Event::Undo);
+        assert_eq!(pressed(), [Key::Paste]);
+        assert_eq!(t.told(), Failure::NotUndone(NotUndone::NotPressed));
+    }
+}
+
+#[test]
+fn a_password_field_while_control_is_down_throws_the_dictation_away() {
+    let mut t = quick_on();
+    PRESSED.take();
+    t.key(Input::TriggerDown);
+    t.wait(TAP);
+    t.key(Input::Control(true));
+    t.env.secure = true;
+    t.key(Input::Tick);
+    assert_eq!(t.told(), Failure::Thrown);
+    assert!(t.env.has(&Call::MicDiscard) && !t.env.has(&Call::MicStop));
+}
+
+#[test]
+fn a_second_undo_reaches_the_dictation_before_that_is_still_written() {
+    let mut t = quick_on();
+    PRESSED.take();
+    t.dictate_with(false);
+    t.typed(1, "typed");
+    t.ev(Event::RestoreDue(1));
+    t.dictate_with(false);
+    t.dictate_with(false);
+    t.control_tap();
+    t.control_tap();
+    t.typed(2, "two");
+    t.typed(3, "three");
+    assert_eq!(
+        pressed(),
+        [Key::Paste],
+        "neither typed, and the first one left alone"
+    );
+}
+
+#[test]
+fn an_earlier_dictation_typed_meanwhile_does_not_undo_throwing_away() {
+    for counts_ours in [true, false] {
+        let mut t = quick_on();
+        PRESSED.take();
+        t.env.counts_ours = counts_ours;
+        t.dictate_with(false);
+        t.key(Input::TriggerDown);
+        t.wait(TAP);
+        t.wait(Duration::from_secs(1));
+        t.key(Input::Control(true));
+        t.typed(1, "first");
+        t.wait(Duration::from_millis(50));
+        t.key(Input::Control(true));
+        t.key(Input::TriggerUp);
+        assert_eq!(t.told(), Failure::Thrown, "{counts_ours}");
+        assert_eq!(pressed(), [Key::Paste]);
+    }
+}
+
+#[test]
+fn a_key_pressed_just_before_the_app_took_the_words_is_not_undone() {
+    let mut t = quick_on();
+    PRESSED.take();
+    t.dictate_with(false);
+    t.answer(1, "hello");
+    t.env.typed += 1;
+    t.ev(Event::Settled(1));
+    t.control_tap();
+    assert_eq!(pressed(), [Key::Paste]);
+    assert_eq!(t.told(), Failure::NotUndone(NotUndone::Moved(Moved::Typed)));
+}
+
+#[test]
+fn a_shortcut_into_a_password_field_does_not_throw_the_words_away() {
+    // ⌃Tab to a page whose password field takes focus, before the next Tick.
+    let mut t = quick_on();
+    t.key(Input::TriggerDown);
+    t.wait(TAP);
+    t.wait(Duration::from_secs(1));
+    t.key(Input::Control(true));
+    t.env.typed += 1;
+    t.env.secure = true;
+    t.key(Input::Tick);
+    assert!(t.env.has(&Call::MicStop) && !t.env.has(&Call::MicDiscard));
+    assert_eq!(t.flow.phase(), Phase::Transcribing);
+}
+
+/// A tap's recording, with `undoes` as set.
+fn tapped(undoes: bool) -> T {
+    let mut t = T::new(true);
+    let mut on = status(true);
+    on.dictation.mode = crate::ptt::Mode::Tap;
+    on.dictation.control_undoes = undoes;
+    t.ev(Event::Status(on));
+    t.key(Input::TriggerDown);
+    t.key(Input::TriggerUp);
+    t.wait(Duration::from_secs(2));
+    assert_eq!(t.flow.phase(), Phase::Listening);
+    t
+}
+
+#[test]
+fn a_shortcut_just_before_the_mic_fails_does_not_throw_the_words_away() {
+    let mut t = tapped(true);
+    t.key(Input::Control(true));
+    t.env.typed += 1;
+    t.ev(Event::MicFailed(MicError::Disconnected));
+    assert!(t.env.calls.iter().any(|c| matches!(c, Call::Send(..))));
+}
+
+#[test]
+fn the_last_tap_as_a_password_field_takes_focus_starts_nothing_new() {
+    for undoes in [false, true] {
+        let mut t = tapped(undoes);
+        t.env.secure = true;
+        // As `keys.rs` tells the dictation key.
+        t.key(Input::Control(false));
+        t.key(Input::TriggerDown);
+        t.env.secure = false;
+        t.key(Input::Control(false));
+        t.key(Input::TriggerUp);
+        let opened = t.env.calls.iter().filter(|c| **c == Call::MicOpen);
+        assert_eq!(opened.count(), 1, "{undoes}");
+        assert_eq!(t.flow.phase(), Phase::Transcribing);
+    }
+}
+
+#[test]
+fn undo_is_never_pressed_in_finder() {
+    // ⌘V does nothing there, and ⌘Z would move the user's files back.
+    let mut t = quick_on();
+    PRESSED.take();
+    t.env.front = (9, "com.apple.finder");
+    t.dictate_with(false);
+    t.typed(1, "hello");
+    assert!(!t.flow.menu_opens(&t.env, t.now));
+    t.control_tap();
+    assert_eq!(pressed(), [Key::Paste]);
 }

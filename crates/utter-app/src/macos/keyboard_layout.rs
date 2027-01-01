@@ -1,9 +1,9 @@
-//! Which key types "v" while ⌘ is held in the current keyboard layout, so utter's ⌘V
-//! pastes on Dvorak, Colemak and other layouts too (the user's call; Handy does the
-//! same). The answer comes from Carbon's layout data, which has no safe binding: this
+//! Which key types "v" or "z" while ⌘ is held in the current keyboard layout, so utter's ⌘V
+//! pastes (and its ⌘Z undoes) on Dvorak, Colemak, German and other layouts too (the user's
+//! call; Handy does the same). The answer comes from Carbon's layout data, which has no safe binding: this
 //! is one of the few files allowed unsafe code (see `crates/utter/tests/no_unsafe.rs`).
 //! Each call is commented with why it is sound. Anything unexpected gives `None`, and
-//! the caller presses the key in the QWERTY V position instead.
+//! the caller presses the key in the QWERTY position instead.
 
 #![allow(unsafe_code)]
 
@@ -56,9 +56,10 @@ impl Drop for Source {
     }
 }
 
-/// The key code that types `v` with ⌘ in the current layout, if macOS can tell.
-/// Main thread only (Carbon's text input functions expect it).
-pub fn command_v(_main: objc2::MainThreadMarker) -> Option<u16> {
+/// The key code that types `letter` with ⌘ in the current layout, if macOS can tell;
+/// `qwerty`: where it is in QWERTY, tried first. Main thread only (Carbon's text input
+/// functions expect it).
+pub fn with_command(_main: objc2::MainThreadMarker, letter: char, qwerty: u16) -> Option<u16> {
     // SAFETY: no arguments; returns a new reference (Copy rule) or null.
     let source = unsafe { TISCopyCurrentKeyboardLayoutInputSource() };
     if source.is_null() {
@@ -80,7 +81,7 @@ pub fn command_v(_main: objc2::MainThreadMarker) -> Option<u16> {
     }
     // SAFETY: no arguments; returns the physical keyboard type.
     let keyboard_type = u32::from(unsafe { LMGetKbdType() });
-    find_keycode(|keycode| {
+    find_keycode(letter, qwerty, |keycode| {
         let mut dead = 0u32;
         let mut chars = [0u16; 4];
         let mut length = 0usize;
@@ -105,12 +106,11 @@ pub fn command_v(_main: objc2::MainThreadMarker) -> Option<u16> {
     })
 }
 
-/// The first key code (QWERTY V's position first) for which `types` gives `v`.
-fn find_keycode(types: impl Fn(u16) -> Option<char>) -> Option<u16> {
-    const QWERTY_V: u16 = 9;
-    std::iter::once(QWERTY_V)
-        .chain((0..KEYCODES).filter(|&k| k != QWERTY_V))
-        .find(|&k| types(k).is_some_and(|c| c.eq_ignore_ascii_case(&'v')))
+/// The first key code (`qwerty` first) for which `types` gives `letter`.
+fn find_keycode(letter: char, qwerty: u16, types: impl Fn(u16) -> Option<char>) -> Option<u16> {
+    std::iter::once(qwerty)
+        .chain((0..KEYCODES).filter(|&k| k != qwerty))
+        .find(|&k| types(k).is_some_and(|c| c.eq_ignore_ascii_case(&letter)))
 }
 
 #[cfg(test)]
@@ -119,7 +119,7 @@ mod tests {
 
     #[test]
     fn qwerty_keeps_the_usual_key() {
-        assert_eq!(find_keycode(|k| (k == 9).then_some('v')), Some(9));
+        assert_eq!(find_keycode('v', 9, |k| (k == 9).then_some('v')), Some(9));
     }
 
     #[test]
@@ -130,12 +130,23 @@ mod tests {
             47 => Some('v'),
             _ => Some('x'),
         };
-        assert_eq!(find_keycode(dvorak), Some(47));
+        assert_eq!(find_keycode('v', 9, dvorak), Some(47));
+    }
+
+    #[test]
+    fn german_finds_where_z_moved() {
+        // German swaps Y (16) and Z (6).
+        let german = |k: u16| match k {
+            6 => Some('y'),
+            16 => Some('z'),
+            _ => Some('x'),
+        };
+        assert_eq!(find_keycode('z', 6, german), Some(16));
     }
 
     #[test]
     fn no_v_anywhere_gives_none() {
-        assert_eq!(find_keycode(|_| Some('ж')), None);
+        assert_eq!(find_keycode('v', 9, |_| Some('ж')), None);
     }
 
     #[test]
@@ -145,7 +156,7 @@ mod tests {
         let Some(main) = objc2::MainThreadMarker::new() else {
             return;
         };
-        let key = command_v(main);
+        let key = with_command(main, 'v', 9);
         eprintln!("this Mac's ⌘V key: {key:?}");
         assert!(key.is_none_or(|k| k < KEYCODES));
     }

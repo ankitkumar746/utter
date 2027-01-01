@@ -787,7 +787,10 @@ async fn starting_is_visible_before_settings_load() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn half_saved_config_never_shows_error() {
     let h = new_home(GOOD, true);
-    let d = launch(options(&h.home)).await;
+    let mut o = options(&h.home);
+    // The real wait: a busy machine can stretch the 10 ms below past a shorter one.
+    o.settle = Duration::from_millis(200);
+    let d = launch(o).await;
     wait_state(&h.home, "ready").await;
     let cfg = h.home.config_file();
     let writer = std::thread::spawn(move || {
@@ -795,10 +798,10 @@ async fn half_saved_config_never_shows_error() {
             std::fs::write(&cfg, "model = \"ok\"\nkeep_recordings = ").expect("half");
             std::thread::sleep(Duration::from_millis(10));
             std::fs::write(&cfg, "model = \"ok\"\nkeep_recordings = 2\n").expect("full");
-            std::thread::sleep(Duration::from_millis(150));
+            std::thread::sleep(Duration::from_millis(400));
         }
     });
-    let until = Instant::now() + Duration::from_millis(900);
+    let until = Instant::now() + Duration::from_millis(2200);
     while Instant::now() < until {
         assert_eq!(health(&h.home).await["state"], "ready");
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1609,7 +1612,7 @@ async fn the_app_sees_whether_the_model_is_loaded() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_app_follows_the_dictation_settings() {
     let h = new_home(
-        "model = \"ok\"\nkeep_recordings = 3\ndictation = false\ndictation_key = \"fn\"\ndictation_mode = \"tap\"\ndictation_live = \"preview\"\nsounds = false\ndictation_output = \"clipboard\"\ndictation_indicator = false\nindicator_in_screen_capture = true\nindicator_message_seconds = 9\n",
+        "model = \"ok\"\nkeep_recordings = 3\ndictation = false\ndictation_key = \"fn\"\ndictation_mode = \"tap\"\ndictation_live = \"preview\"\ndictation_control_undoes = true\nsounds = false\ndictation_output = \"clipboard\"\ndictation_indicator = false\nindicator_in_screen_capture = true\nindicator_message_seconds = 9\n",
         true,
     );
     let (d, link) = launch_with_app(options(&h.home)).await;
@@ -1619,6 +1622,7 @@ async fn the_app_follows_the_dictation_settings() {
     assert_eq!(s.dictation.key, utter_core::config::DictationKey::Fn);
     assert_eq!(s.dictation.mode, utter_core::config::DictationMode::Tap);
     assert_eq!(s.dictation.live, utter_core::config::DictationLive::Preview);
+    assert!(s.dictation.control_undoes);
     assert!(!s.dictation.sounds);
     assert_eq!(s.dictation.output, utter_core::config::Output::Clipboard);
     assert!(!s.dictation.indicator);

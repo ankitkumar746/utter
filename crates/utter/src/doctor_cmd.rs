@@ -195,9 +195,9 @@ fn permission_findings(
             needs.dictation && needs.typing && !needs.chosen_apps,
             !needs.chosen_apps,
             if needs.chosen_apps {
-                "pasting (utter presses ⌘V in the apps you choose; without it utter copies your words)"
+                "pasting (utter presses ⌘V in the apps you choose, and ⌘Z only with Quick actions on; without it utter copies your words)"
             } else {
-                "Accessibility (to press ⌘V; it is full control of the user interface)"
+                "Accessibility (to press ⌘V, and ⌘Z only with Quick actions on; it is full control of the user interface)"
             },
         ),
     ];
