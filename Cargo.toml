@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# Copies of other people's code, as they wrote it.
+exclude = ["vendor"]
 
 [workspace.package]
 version = "1.2.0"
@@ -19,6 +21,10 @@ missing_debug_implementations = "warn"
 dbg_macro = "warn"
 todo = "warn"
 unwrap_used = "warn"
+
+# Without this, a test with TinyASR takes minutes.
+[profile.dev.package.tinyasr]
+opt-level = 3
 
 [profile.release]
 # A panic anywhere ends the process; launchd restarts it. No half-alive daemon.

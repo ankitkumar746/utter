@@ -12,14 +12,18 @@ publish.workspace = true
 [features]
 # The real engine (transcribe.cpp, a C++ build). Off in the daemon crate's tests, which
 # use the fake worker; on in the `utter` binary.
-real-engine = ["dep:transcribe-cpp", "dep:transcribe-cpp-sys"]
+real-engine = ["dep:transcribe-cpp", "dep:transcribe-cpp-sys", "dep:tinyasr", "dep:flate2"]
 
 [dependencies]
+# Unpacks TinyASR's files, in memory.
+flate2 = { version = "1", optional = true }
 thiserror = "2"
-transcribe-cpp = { version = "=0.5.1", default-features = false, features = ["metal"], optional = true }
-# Pinned too: the bindings refuse a native library of another version (0.5.2 resolved
-# by default would fail every load).
-transcribe-cpp-sys = { version = "=0.5.1", default-features = false, optional = true }
+transcribe-cpp = { version = "=0.6.0", default-features = false, features = ["metal"], optional = true }
+# Pinned too: the bindings refuse a native library of another version (a newer one
+# resolved by default would fail every load).
+transcribe-cpp-sys = { version = "=0.6.0", default-features = false, optional = true }
+# TinyASR (Rust, no dependencies of its own), a copy: see its README.
+tinyasr = { path = "../../vendor/tinyasr", optional = true }
 utter-core = { path = "../utter-core" }
 
 [lints]
