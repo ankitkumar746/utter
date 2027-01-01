@@ -39,16 +39,17 @@ use objc2_app_kit::{
     NSProgressIndicator, NSProgressIndicatorStyle, NSResponder, NSRunningApplication, NSScreen,
     NSScrollElasticity, NSScrollView, NSSplitViewController, NSSplitViewItem, NSStepper, NSSwitch,
     NSTableCellView, NSTableColumn, NSTableView, NSTableViewDataSource, NSTableViewDelegate,
-    NSTableViewRowSizeStyle, NSTableViewStyle, NSTextAlignment, NSTextField, NSTextFieldDelegate,
-    NSToolbar, NSView, NSViewController, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate,
-    NSWindowOrderingMode, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
+    NSTableViewRowSizeStyle, NSTableViewStyle, NSText, NSTextAlignment, NSTextField,
+    NSTextFieldDelegate, NSToolbar, NSView, NSViewController, NSWindow, NSWindowCollectionBehavior,
+    NSWindowDelegate, NSWindowOrderingMode, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSWorkspace,
 };
 use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
 use objc2_foundation::{
     NSAppleEventDescriptor, NSAppleEventManager, NSArray, NSAttributedString, NSData, NSDictionary,
     NSDistributedNotificationCenter, NSIndexSet, NSMutableAttributedString, NSNotification,
-    NSNotificationSuspensionBehavior, NSNumber, NSObject, NSObjectProtocol, NSPoint, NSRect,
-    NSSize, NSString, NSURL,
+    NSNotificationSuspensionBehavior, NSNumber, NSObject, NSObjectProtocol, NSPoint, NSRange,
+    NSRect, NSSize, NSString, NSURL,
 };
 use tray_icon::menu::{Menu, PredefinedMenuItem, Submenu};
 use utter_core::paths::UtterHome;
@@ -810,6 +811,26 @@ impl Ui {
         let before = self.typed.replace(now);
         if now > before + 1 {
             self.send(Job::Act(Action::Tried));
+        }
+    }
+
+    /// utter's words are on the clipboard, and this window is in front: they go where the
+    /// cursor is. If that is in no text, as when the user did not click in the box to try
+    /// utter in, they go to the end of the box.
+    fn paste_asked_for(&self) {
+        if !self.window.isKeyWindow() {
+            return;
+        }
+        if text_with_cursor(&self.window).is_none()
+            && let Some(field) = self.page().try_box()
+        {
+            self.window.makeFirstResponder(Some(&field));
+            if let Some(text) = text_with_cursor(&self.window) {
+                text.setSelectedRange(NSRange::new(text.string().length(), 0));
+            }
+        }
+        if let Some(text) = text_with_cursor(&self.window) {
+            paste_into(&text);
         }
     }
 
@@ -2399,6 +2420,14 @@ define_class!(
             }
         }
 
+        // SAFETY: takes the notification and returns nothing, as `hear_requests` needs.
+        #[unsafe(method(pasteAskedFor:))]
+        fn paste_asked_for(&self, _note: &NSNotification) {
+            // Any program of this user can send one, and the clipboard is open to it anyway: it
+            // gets nothing, and the text only ever lands where the user would type it.
+            with_ui(Ui::paste_asked_for);
+        }
+
         // SAFETY: an action method takes its sender and returns nothing. Only `wire` uses
         // it, with an NSControl, so the sender is one.
         #[unsafe(method(clicked:))]
@@ -2451,38 +2480,63 @@ fn attribute(
 /// What a second `utter window --page` tells the window that is open, with the page's word.
 const PAGE_ASKED_FOR: &str = "local.utter.window.page";
 
+/// What the utter that dictates tells the window when its words are on the clipboard. Never
+/// with the words: every program of this user can hear it.
+const PASTE_ASKED_FOR: &str = "local.utter.window.paste";
+
 /// Asks the window that is open, in another process, for this page.
 fn ask_for(page: Section) {
+    tell(PAGE_ASKED_FOR, Some(page.word()));
+}
+
+/// Asks the window that is open, in another process, to paste where its cursor is.
+pub(super) fn ask_to_paste() {
+    tell(PASTE_ASKED_FOR, None);
+}
+
+fn tell(name: &str, word: Option<&str>) {
     let center = NSDistributedNotificationCenter::defaultCenter();
-    let (name, word) = (
-        NSString::from_str(PAGE_ASKED_FOR),
-        NSString::from_str(page.word()),
-    );
+    let (name, word) = (NSString::from_str(name), word.map(NSString::from_str));
     // SAFETY: two strings; there is no other information whose type could be wrong.
     unsafe {
         center.postNotificationName_object_userInfo_deliverImmediately(
             &name,
-            Some(&word),
+            word.as_deref(),
             None,
             true,
         );
     }
 }
 
-/// From now on, `target` hears [`ask_for`].
+/// From now on, `target` hears [`ask_for`] and [`ask_to_paste`].
 fn hear_requests(target: &Target) {
     let center = NSDistributedNotificationCenter::defaultCenter();
-    // SAFETY: `target` has the method, which takes a notification, and lives as long as the
-    // process: `UI` keeps it.
-    unsafe {
-        center.addObserver_selector_name_object_suspensionBehavior(
-            target,
-            sel!(pageAskedFor:),
-            Some(&NSString::from_str(PAGE_ASKED_FOR)),
-            None,
-            NSNotificationSuspensionBehavior::DeliverImmediately,
-        );
+    for (method, name) in [
+        (sel!(pageAskedFor:), PAGE_ASKED_FOR),
+        (sel!(pasteAskedFor:), PASTE_ASKED_FOR),
+    ] {
+        // SAFETY: `target` has both methods, which take a notification, and lives as long as
+        // the process: `UI` keeps it.
+        unsafe {
+            center.addObserver_selector_name_object_suspensionBehavior(
+                target,
+                method,
+                Some(&NSString::from_str(name)),
+                None,
+                NSNotificationSuspensionBehavior::DeliverImmediately,
+            );
+        }
     }
+}
+
+/// The text in `window` with the cursor in it.
+fn text_with_cursor(window: &NSWindow) -> Option<Retained<NSText>> {
+    window.firstResponder()?.downcast::<NSText>().ok()
+}
+
+fn paste_into(text: &NSText) {
+    // SAFETY: the sender may be nil, as for any action.
+    unsafe { text.paste(None) };
 }
 
 define_class!(

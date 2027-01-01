@@ -72,6 +72,8 @@ pub enum Pretend {
     SetupDownloaded,
     /// The first dictation.
     SetupTry,
+    /// The same, with pasting skipped.
+    SetupTryCopies,
     /// It worked.
     SetupWorked,
     /// A recording was chosen.
@@ -96,7 +98,7 @@ pub enum Pretend {
 
 impl Pretend {
     /// Setup's screens, in order.
-    pub const SETUP: [Pretend; 13] = [
+    pub const SETUP: [Pretend; 14] = [
         Pretend::SetupWelcome,
         Pretend::SetupPermissions,
         Pretend::SetupWaiting,
@@ -109,6 +111,7 @@ impl Pretend {
         Pretend::SetupDownloading,
         Pretend::SetupDownloaded,
         Pretend::SetupTry,
+        Pretend::SetupTryCopies,
         Pretend::SetupWorked,
     ];
 }
@@ -200,6 +203,7 @@ fn setup(what: Pretend) -> Setup {
             (Step::Model, grants(true, true, true))
         }
         Pretend::SetupTry | Pretend::SetupWorked => (Step::TryIt, grants(true, true, true)),
+        Pretend::SetupTryCopies => (Step::TryIt, grants(true, true, false)),
         _ => (Step::Welcome, grants(false, false, false)),
     };
     progress.step = step;
@@ -401,12 +405,14 @@ impl TrialDaemon {
                 self.getting = Some((model, since.unwrap_or_else(Instant::now)));
             }
             Pretend::SetupDownloaded => self.put(model, Disk::Here),
-            Pretend::SetupTry | Pretend::SetupWorked => {
+            Pretend::SetupTry | Pretend::SetupTryCopies | Pretend::SetupWorked => {
                 self.put(model, Disk::Here);
                 self.state.run = Run::Running {
                     model_loaded: false,
                 };
-                self.state.grants.paste = Grant::Allowed;
+                if what != Pretend::SetupTryCopies {
+                    self.state.grants.paste = Grant::Allowed;
+                }
             }
             _ => {}
         }

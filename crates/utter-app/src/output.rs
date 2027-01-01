@@ -92,6 +92,8 @@ pub enum Reach {
     Everywhere,
     /// In the app in front, which the user chose ("Choose Apps", macOS 27.3).
     ThisApp,
+    /// Not by keys, but utter's own window is in front, and it pastes when asked.
+    OwnWindow,
     /// Not in the app in front.
     No,
 }
@@ -105,6 +107,16 @@ impl Reach {
             Reach::ThisApp
         } else {
             Reach::No
+        }
+    }
+
+    /// With utter's own window in front or not: macOS lets utter press keys there only if the
+    /// user chose utter itself as an app, which nobody thinks of.
+    pub fn or_own_window(self, in_front: bool) -> Reach {
+        if self == Reach::No && in_front {
+            Reach::OwnWindow
+        } else {
+            self
         }
     }
 }
@@ -450,6 +462,16 @@ mod tests {
         assert_eq!(Reach::of(true, unasked), Reach::Everywhere);
         assert_eq!(Reach::of(false, || true), Reach::ThisApp);
         assert_eq!(Reach::of(false, || false), Reach::No);
+    }
+
+    #[test]
+    fn utters_own_window_needs_no_permission() {
+        assert_eq!(Reach::No.or_own_window(true), Reach::OwnWindow);
+        assert_eq!(Reach::No.or_own_window(false), Reach::No);
+        // Where keys work, nothing changes.
+        for reach in [Reach::Everywhere, Reach::ThisApp] {
+            assert_eq!(reach.or_own_window(true), reach);
+        }
     }
 
     #[test]

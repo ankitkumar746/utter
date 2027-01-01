@@ -348,9 +348,30 @@ fn the_try_step_names_the_key_and_what_will_happen() {
     f.state.grants = ALL;
     let s = words(&shown(&f));
     assert!(s.contains("Hold the **Right Option** key"), "{s}");
-    assert!(s.contains("**utter is ready.** If your words"), "{s}");
-    f.state.grants.paste = Grant::Denied;
-    assert!(words(&shown(&f)).contains("It copies your words"));
+    let here = "Your words appear here by themselves";
+    assert!(s.contains(here) && !s.contains("⌘V"), "{s}");
+    f.state.chosen_apps = true;
+    let s = words(&shown(&f));
+    assert!(s.contains(here) && s.contains("the apps you chose"), "{s}");
+    // utter needs no permission for its own window; the user must not think it is so everywhere.
+    for grant in [Grant::NotAsked, Grant::Denied] {
+        f.state.grants.paste = grant;
+        for tried in [false, true] {
+            setup(&mut f).progress.tried = tried;
+            let s = words(&shown(&f));
+            assert!(
+                s.contains("In other apps, press ⌘V yourself"),
+                "{tried}: {s}"
+            );
+        }
+        setup(&mut f).progress.tried = false;
+    }
+    f.settings = parse_config("dictation_output = \"clipboard\"\n").map_err(|e| e.detail());
+    let s = words(&shown(&f));
+    assert!(
+        s.contains("Press ⌘V to paste them here") && !s.contains(here),
+        "{s}"
+    );
     f.state.grants.mic = Grant::Denied;
     assert!(words(&shown(&f)).contains("the mic is not allowed"));
     f.state.grants = ALL;
