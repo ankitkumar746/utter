@@ -2,7 +2,7 @@
 
 use super::Mark;
 use super::layout::{
-    Dot, Piece, Placed, Placer, Rect, Ruler, SIGN, SIGN_GAP, Style, TICK_TEXT, TILE,
+    Dot, Piece, Placed, Placer, RadioButton, Rect, Ruler, SIGN, SIGN_GAP, Style, TICK_TEXT, TILE,
 };
 use super::setup::{Foot, Line, Part, Screen, Shown, Step};
 
@@ -230,6 +230,29 @@ impl Placer<'_> {
                 self.put(x, y, size, Piece::Tick(*tick, title, *on));
                 size.1
             }
+            Line::Model {
+                radio,
+                title,
+                tag,
+                text,
+            } => {
+                let (inside, room) = (x + TICK_TEXT, width - TICK_TEXT);
+                let size = self.ruler.text(Style::Strong, title, room);
+                self.put(inside, y, size, {
+                    Piece::Text(Style::Strong, (*title).to_owned())
+                });
+                if let Some(word) = tag {
+                    self.tag(word, true, inside + size.0 + 7.0, y, size.1, room);
+                }
+                let button = RadioButton {
+                    radio: radio.clone(),
+                    enabled: true,
+                    label: (*title).to_owned(),
+                };
+                self.put(x, y, (width, size.1), Piece::Radio(button));
+                let top = size.1 + 2.0;
+                top + self.text(Style::Small, text, inside, y + top, room)
+            }
             Line::TryBox => {
                 self.put(x, y, (width, TRY_BOX), Piece::TryBox);
                 TRY_BOX
@@ -289,18 +312,14 @@ impl Placer<'_> {
             Piece::Text(Style::Strong, title.clone())
         });
         if let Some((word, strong)) = tag {
-            let style = if *strong {
-                Style::TagStrong
-            } else {
-                Style::Tag
-            };
-            let (w, h) = self.ruler.text(style, word, room);
-            let tag_x = text_x + title_width + 7.0;
-            let tag_y = y + ((title_height - h) / 2.0).round();
-            let size = (w + 2.0 * TAG_PAD.0, h + 2.0 * TAG_PAD.1);
-            self.put(tag_x, tag_y - TAG_PAD.1, size, Piece::Tag(*strong));
-            let words = Piece::Text(style, (*word).to_owned());
-            self.put(tag_x + TAG_PAD.0, tag_y, (w, h), words);
+            self.tag(
+                word,
+                *strong,
+                text_x + title_width + 7.0,
+                y,
+                title_height,
+                room,
+            );
         }
         self.text(Style::Sentence, text, text_x, y + title_height + 2.0, room);
         // Beside one or two lines in the middle, beside more at the top.
@@ -312,6 +331,17 @@ impl Placer<'_> {
             at += w + gap;
         }
         height
+    }
+
+    /// Puts a word on a background of its own down, beside a title of `height` points.
+    fn tag(&mut self, word: &str, strong: bool, x: f64, y: f64, height: f64, room: f64) {
+        let style = if strong { Style::TagStrong } else { Style::Tag };
+        let (w, h) = self.ruler.text(style, word, room);
+        let y = y + ((height - h) / 2.0).round();
+        let size = (w + 2.0 * TAG_PAD.0, h + 2.0 * TAG_PAD.1);
+        self.put(x, y - TAG_PAD.1, size, Piece::Tag(strong));
+        let words = Piece::Text(style, word.to_owned());
+        self.put(x + TAG_PAD.0, y, (w, h), words);
     }
 
     /// What is at the right of a head, left to right, with the space after each.

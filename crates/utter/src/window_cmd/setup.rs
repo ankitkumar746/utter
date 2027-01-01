@@ -130,15 +130,19 @@ impl<O: Outside> RealDaemon<O> {
         load_config(&self.home.config_file()).map_or(true, |c| c.dictation)
     }
 
-    /// The model setup is about: the chosen one, else the one `utter setup` offers.
+    /// The model setup is about: the one picked in it, else the one in the settings, else the
+    /// one `utter setup` recommends.
     fn model_to_get(&self) -> Option<&'static Entry> {
-        let chosen = load_config(&self.home.config_file()).ok();
-        let chosen = chosen.and_then(|c| c.model);
-        let chosen = chosen.and_then(|m| {
-            let known = |e: &&Entry| e.id == m.as_str() && e.kind == Kind::Speech;
+        let known = |id: &str| {
+            let known = |e: &&Entry| e.id == id && e.kind == Kind::Speech;
             self.list.iter().find(known)
-        });
-        chosen.or_else(|| setup_cmd::default_model(self.list))
+        };
+        let picked = self.setup.as_ref().and_then(|g| g.progress.model);
+        let in_use = || load_config(&self.home.config_file()).ok()?.model;
+        picked
+            .and_then(known)
+            .or_else(|| known(in_use()?.as_str()))
+            .or_else(|| setup_cmd::default_model(self.list))
     }
 
     /// Whether another window or `utter setup` finished the setup that this window is still
@@ -282,9 +286,13 @@ impl<O: Outside> RealDaemon<O> {
 
     /// What setup's small buttons and boxes do.
     pub(super) fn note(&mut self, action: Action) -> Result<(), String> {
+        if matches!(action, Action::ChooseModel(_)) && lock(&self.now).getting.is_some() {
+            return Err("utter is downloading a model. Cancel that first.".into());
+        }
         self.keep_progress(|p| match action {
             Action::Back => p.step = p.step.back().unwrap_or(p.step),
             Action::Later(what) => p.leave(what),
+            Action::ChooseModel(id) => p.choose(id),
             Action::Accept(on) => p.accepted = on,
             Action::AtLoginLater(on) => p.login = on,
             _ => {}
@@ -439,6 +447,27 @@ mod tests {
         assert_eq!(step(&d), None, "and so in the next window");
         let d = open(d.home.clone(), all(), true);
         assert_eq!(step(&d), Some(Page::Welcome), "unless asked for");
+    }
+
+    #[test]
+    fn the_model_picked_in_setup_is_the_one_downloaded_and_used() {
+        let (_dir, mut d) = new_mac(all());
+        d.base = Some(server());
+        assert!(d.act(Action::ChooseModel("m-other")).is_err(), "too early");
+        at_the_model(&mut d);
+        let model = |d: &RealDaemon<Stub>| d.setup_state().map(|s| s.model);
+        assert_eq!(model(&d), Some("m-small"), "recommended");
+        d.act(Action::Accept(true)).expect("ticked");
+        d.act(Action::ChooseModel("m-other")).expect("picked");
+        assert_eq!(model(&d), Some("m-other"));
+        assert!(d.act(Action::Download("m-other")).is_err(), "no licence");
+        d.act(Action::Accept(true)).expect("ticked");
+        d.act(Action::Download("m-other")).expect("started");
+        wait_until(&d, |s| s.setup.is_some_and(|s| s.ready));
+        assert_eq!(d.failure(), None);
+        d.act(Action::Next).expect("model");
+        let config = load_config(&d.home.config_file()).expect("valid");
+        assert_eq!(config.model.expect("chosen").as_str(), "m-other");
     }
 
     #[test]

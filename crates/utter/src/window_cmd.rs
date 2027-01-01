@@ -679,9 +679,11 @@ impl<O: Outside> Daemon for RealDaemon<O> {
             Action::SetUp(what) if self.setup.is_some() => self.ask_for(what),
             Action::SetUp(what) => self.set_up(what, self.last.get().1.of(what)),
             Action::Next => self.next_step(),
-            Action::Back | Action::Later(_) | Action::Accept(_) | Action::AtLoginLater(_) => {
-                self.note(action)
-            }
+            Action::Back
+            | Action::Later(_)
+            | Action::ChooseModel(_)
+            | Action::Accept(_)
+            | Action::AtLoginLater(_) => self.note(action),
             Action::Tried => {
                 self.words_arrived();
                 Ok(())

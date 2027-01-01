@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use utter_core::config::{Config, DictationMode, Output};
 use utter_core::models::{self, Entry};
 
-use super::pages::{languages, mb};
+use super::pages::mb;
 use super::*;
 
 /// How often one permission is asked for before setup goes on without it.
@@ -17,8 +17,11 @@ pub const MAX_TRIES: u32 = 3;
 
 /// The file in the state folder; it is there only until setup is done.
 pub const FILE: &str = "window-setup.json";
-/// Read at most this much: the file is below a hundred bytes.
+/// Read at most this much: the file is below two hundred bytes.
 const MAX_BYTES: u64 = 4096;
+
+/// What the buttons beside the models set. It is no setting: setup keeps it until the end.
+pub const CHOOSE: &str = "setup.model";
 
 /// The steps, in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -98,7 +101,9 @@ pub struct Progress {
     pub step: Step,
     /// The permissions, in the order of [`Permission::ALL`].
     asks: [Ask; 3],
-    /// The box about the licences is ticked.
+    /// The speech model picked here, by its ID.
+    pub model: Option<&'static str>,
+    /// The box about that model's licences is ticked.
     pub accepted: bool,
     /// The box about starting at login is ticked.
     pub login: bool,
@@ -111,6 +116,8 @@ pub struct Progress {
 struct Saved {
     step: Step,
     later: Vec<Permission>,
+    #[serde(default)]
+    model: Option<String>,
     #[serde(default = "yes")]
     login: bool,
 }
@@ -125,6 +132,7 @@ impl Default for Progress {
         Progress {
             step: Step::Welcome,
             asks: [Ask::default(); 3],
+            model: None,
             accepted: false,
             login: yes(),
             tried: false,
@@ -143,6 +151,7 @@ impl Progress {
         let saved: Saved = serde_json::from_slice(&bytes).ok()?;
         let mut progress = Progress {
             step: saved.step,
+            model: saved.model.and_then(|id| models::find(&id)).map(|e| e.id),
             login: saved.login,
             ..Progress::default()
         };
@@ -160,6 +169,7 @@ impl Progress {
                 .into_iter()
                 .filter(|what| self.ask(*what).later)
                 .collect(),
+            model: self.model.map(Into::into),
             login: self.login,
         };
         let bytes = serde_json::to_vec(&saved).map_err(std::io::Error::other)?;
@@ -182,6 +192,14 @@ impl Progress {
     /// How far `what` is.
     pub fn ask(&self, what: Permission) -> Ask {
         self.asks[what as usize]
+    }
+
+    /// The user picks a speech model. Its licences are other ones, so they are accepted anew.
+    pub fn choose(&mut self, model: &'static str) {
+        if self.model != Some(model) {
+            self.model = Some(model);
+            self.accepted = false;
+        }
     }
 
     /// `what` is asked for once more; `false` when that was done often enough.
@@ -293,10 +311,13 @@ impl Setup {
     pub fn refuses(&self, action: Action, dictation: bool) -> Option<&'static str> {
         match action {
             Action::Next if !self.may_go_on(dictation) => Some("This step is not finished yet."),
-            Action::Download(_) if self.progress.step != Step::Model => {
+            Action::Download(_) | Action::ChooseModel(_) if self.progress.step != Step::Model => {
                 Some("The model comes after the permissions.")
             }
-            Action::Download(_) if !self.progress.accepted => Some("Accept the licences first."),
+            // What was accepted are the licences of the model on screen.
+            Action::Download(id) if !self.progress.accepted || id != self.model => {
+                Some("Accept the licences first.")
+            }
             _ => None,
         }
     }
@@ -383,6 +404,17 @@ pub enum Line {
         title: &'static str,
         /// It is ticked.
         on: bool,
+    },
+    /// A speech model to pick.
+    Model {
+        /// Picks it.
+        radio: Radio,
+        /// Its name.
+        title: &'static str,
+        /// A word beside it.
+        tag: Option<&'static str>,
+        /// Its size, and what it can and cannot do.
+        text: String,
     },
     /// The box for the first dictation.
     TryBox,
@@ -746,28 +778,29 @@ impl Steps<'_> {
         let setup = self.setup;
         let title = Part::Title(
             "Get the speech model",
-            "The model is what turns your voice into text. It is one large file, downloaded once \
-             and kept on this Mac."
+            "The model is what turns your voice into text. It is downloaded once and kept on \
+             this Mac. You can change it later in Settings."
                 .into(),
         );
         let entry = models::find(setup.model);
         let disk = (self.facts.state.disk.iter())
             .find(|(id, _)| *id == setup.model)
             .map_or(Disk::Missing, |(_, disk)| *disk);
-        let mut parts = vec![
-            title,
-            Part::Card(
+        let mut parts = vec![title];
+        if matches!(disk, Disk::Getting(_) | Disk::Checking) {
+            parts.push(Part::Card(
                 false,
                 vec![Line::Head {
                     tile: ("cpu", Tint::Purple),
-                    title: setup.model.into(),
-                    tag: (models::default_model().id == setup.model)
-                        .then_some(("Recommended", true)),
-                    text: entry.map(|e| about(e, setup.ready)).unwrap_or_default(),
+                    title: entry.map_or(setup.model, |e| e.name).into(),
+                    tag: None,
+                    text: entry.map(|e| e.about.to_owned()).unwrap_or_default(),
                     state: Shown::Nothing,
                 }],
-            ),
-        ];
+            ));
+        } else {
+            parts.push(Part::Card(false, self.choices()));
+        }
         let size = entry.map_or(0, |e| e.size);
         match disk {
             Disk::Getting(done) => {
@@ -811,7 +844,10 @@ impl Steps<'_> {
             .into(),
         )]));
         parts.push(licences(entry, setup.progress.accepted));
-        parts.push(Part::Lines(vec![Line::Fine(space(setup.mac.free_gb))]));
+        parts.push(Part::Lines(vec![Line::Fine(format!(
+            "You have {} GB free.",
+            setup.mac.free_gb
+        ))]));
         let label = match (&self.facts.problem, setup.found) {
             (Some(_), _) => "Try Again",
             (None, true) => "Check the File",
@@ -823,6 +859,33 @@ impl Steps<'_> {
             setup.progress.accepted,
         );
         (parts, "", vec![BACK, get])
+    }
+
+    /// The models to pick from: those that setup offers, and the one in use.
+    fn choices(&self) -> Vec<Line> {
+        let setup = self.setup;
+        super::pages::speech_models()
+            .filter(|e| e.in_setup || e.id == setup.model)
+            .map(|e| {
+                let here = self.facts.state.disk.contains(&(e.id, Disk::Here));
+                let place = if here { "on this Mac" } else { "to download" };
+                Line::Model {
+                    radio: Radio {
+                        key: CHOOSE,
+                        value: e.id.into(),
+                        on: e.id == setup.model,
+                    },
+                    title: e.name,
+                    tag: (e == models::default_model()).then_some("Recommended"),
+                    text: format!(
+                        "{} {place}, about {} of memory while in use.\n{}",
+                        mb(e.size),
+                        mb(u64::from(e.memory_mb) * 1_000_000),
+                        e.about
+                    ),
+                }
+            })
+            .collect()
     }
 
     fn try_it(&self) -> Made {
@@ -1065,17 +1128,6 @@ pub fn paste_steps(facts: &Facts) -> Screen {
     }
 }
 
-/// A model in one line, as the Model page tells it.
-fn about(entry: &'static Entry, here: bool) -> String {
-    let place = if here { "on disk" } else { "to download" };
-    format!(
-        "{} · {} {place} · about {} of memory while in use",
-        languages(entry),
-        mb(entry.size),
-        mb(u64::from(entry.memory_mb) * 1_000_000),
-    )
-}
-
 fn downloading(done: u32, size: u64, minutes: Option<u32>) -> Part {
     let percent = u64::from(done) * 100_000_000 / size.max(1);
     let left = match minutes {
@@ -1100,9 +1152,7 @@ fn downloading(done: u32, size: u64, minutes: Option<u32>) -> Part {
 
 /// The licences to accept.
 fn licences(entry: Option<&'static Entry>, accepted: bool) -> Part {
-    let silence = models::LIST
-        .iter()
-        .find(|e| e.kind == models::Kind::SilenceDetector);
+    let silence = entry.and_then(|e| models::silence_for(models::LIST, e));
     let link = |what, e: &'static Entry| {
         let link = Action::Open(Link::ModelLicence(e.id));
         Line::Link(what, Button::new(e.licence, Press::Act(link), Look::Link))
@@ -1116,16 +1166,4 @@ fn licences(entry: Option<&'static Entry>, accepted: bool) -> Part {
     lines.extend(silence.map(|e| link("The small part that finds silence:", e)));
     // The one thing to do here before the download.
     Part::Card(!accepted, lines)
-}
-
-/// The room on this Mac, and the smaller model.
-fn space(free_gb: u64) -> String {
-    let smallest = super::pages::speech_models().min_by_key(|e| e.size);
-    let smaller = smallest.map(|e| {
-        format!(
-            " A smaller model ({}) can be chosen later in Settings.",
-            mb(e.size)
-        )
-    });
-    format!("You have {free_gb} GB free.{}", smaller.unwrap_or_default())
 }
