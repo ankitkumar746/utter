@@ -1,7 +1,7 @@
 //! utter's window, drawn with AppKit: `crate::window` decides what it shows, this puts
 //! native controls where `crate::window::layout` says and hands clicks back. It runs only
 //! in the short-lived `utter window` process, never in the one that holds the key listener
-//! and the microphone.
+//! and the microphone; that one only sends this one a word (`show_open`, `ask_to_paste`).
 //!
 //! One of the few files allowed unsafe code (see `crates/utter/tests/no_unsafe.rs`):
 //! AppKit reports a click by calling a method of an Objective-C object, which needs
@@ -30,8 +30,8 @@ use objc2_app_kit::{
     NSAccessibility, NSAlert, NSAlertFirstButtonReturn, NSAppearance, NSApplication,
     NSApplicationActivationOptions, NSApplicationActivationPolicy, NSApplicationDelegate,
     NSApplicationOcclusionState, NSApplicationTerminateReply, NSAutoresizingMaskOptions,
-    NSBackingStoreType, NSBezelStyle, NSBezierPath, NSBitmapImageFileType, NSButton, NSButtonType,
-    NSCellImagePosition, NSColor, NSColorSystemEffect, NSControl, NSControlSize,
+    NSBackingStoreType, NSBeep, NSBezelStyle, NSBezierPath, NSBitmapImageFileType, NSButton,
+    NSButtonType, NSCellImagePosition, NSColor, NSColorSystemEffect, NSControl, NSControlSize,
     NSControlStateValueOn, NSControlTextEditingDelegate, NSDragOperation, NSDraggingDestination,
     NSDraggingInfo, NSFloatingWindowLevel, NSFont, NSFontAttributeName,
     NSForegroundColorAttributeName, NSImage, NSImageScaling, NSImageSymbolConfiguration,
@@ -816,10 +816,15 @@ impl Ui {
 
     /// utter's words are on the clipboard, and this window is in front: they go where the
     /// cursor is. If that is in no text, as when the user did not click in the box to try
-    /// utter in, they go to the end of the box.
+    /// utter in, they go to the end of the box. With nowhere to go there is a beep, as for
+    /// ⌘V, and the words stay on the clipboard.
     fn paste_asked_for(&self) {
-        if !self.window.isKeyWindow() {
+        // Too late, or someone else asked: what is there now is not for this window.
+        if !super::pasteboard::typing_now() {
             return;
+        }
+        if !self.window.isKeyWindow() {
+            return NSBeep();
         }
         if text_with_cursor(&self.window).is_none()
             && let Some(field) = self.page().try_box()
@@ -829,8 +834,9 @@ impl Ui {
                 text.setSelectedRange(NSRange::new(text.string().length(), 0));
             }
         }
-        if let Some(text) = text_with_cursor(&self.window) {
-            paste_into(&text);
+        match text_with_cursor(&self.window) {
+            Some(text) => paste_into(&text),
+            None => NSBeep(),
         }
     }
 
@@ -2497,7 +2503,7 @@ pub(super) fn ask_to_paste() {
 fn tell(name: &str, word: Option<&str>) {
     let center = NSDistributedNotificationCenter::defaultCenter();
     let (name, word) = (NSString::from_str(name), word.map(NSString::from_str));
-    // SAFETY: two strings; there is no other information whose type could be wrong.
+    // SAFETY: a string, and a string or none; there is no other information whose type could be wrong.
     unsafe {
         center.postNotificationName_object_userInfo_deliverImmediately(
             &name,
@@ -2529,9 +2535,10 @@ fn hear_requests(target: &Target) {
     }
 }
 
-/// The text in `window` with the cursor in it.
+/// The text in `window` with the cursor in it, if the user can type there.
 fn text_with_cursor(window: &NSWindow) -> Option<Retained<NSText>> {
-    window.firstResponder()?.downcast::<NSText>().ok()
+    let text = window.firstResponder()?.downcast::<NSText>().ok()?;
+    text.isEditable().then_some(text)
 }
 
 fn paste_into(text: &NSText) {

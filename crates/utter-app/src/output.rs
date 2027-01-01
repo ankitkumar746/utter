@@ -135,6 +135,8 @@ pub enum Key {
 pub enum Press {
     /// Sent.
     Sent,
+    /// No key: utter's own window was asked to paste. Whether it did is not known.
+    Asked,
     /// Not sent: the user moved to an app utter may not press keys in.
     NotAllowed,
     /// Not sent: a password field has focus, the screen is locked, or it failed.
@@ -166,6 +168,9 @@ pub enum Reason {
 pub enum Pasted {
     /// Typed; the clipboard is restored after [`RESTORE_DELAY`].
     Typed,
+    /// utter's own window was asked to paste. It may have had nowhere to, so the words stay on
+    /// the clipboard, as a normal copy after [`RESTORE_DELAY`].
+    Asked,
     /// Only on the clipboard.
     OnClipboard(Reason),
     /// Neither typed nor on the clipboard.
@@ -275,6 +280,10 @@ impl Output {
             Press::Sent => {
                 self.pending = Some((written, saved));
                 Pasted::Typed
+            }
+            Press::Asked => {
+                self.pending = Some((written, After::Keep(text.to_owned())));
+                Pasted::Asked
             }
             Press::NotAllowed => {
                 pb.write_text(text, false);
@@ -725,6 +734,24 @@ mod tests {
         assert_eq!(out.restore(&mut pb), Some(Restored::Kept));
         assert_eq!(pb.text(), Some(&b"hello"[..]));
         assert!(!pb.transient, "kept as a normal copy");
+    }
+
+    #[test]
+    fn words_utters_own_window_was_asked_to_paste_stay_on_the_clipboard() {
+        // Nobody says whether it did: its cursor may be in no text.
+        let asks = Keys {
+            press: Press::Asked,
+            ..keys()
+        };
+        let mut pb = Fake::holding(vec![plain("old")]);
+        let mut out = Output::default();
+        assert_eq!(out.paste(&mut pb, &asks, "hello"), Pasted::Asked);
+        assert!(pb.transient, "the window pastes only this");
+        assert_eq!(out.restore(&mut pb), Some(Restored::Kept));
+        assert_eq!(pb.text(), Some(&b"hello"[..]));
+        assert!(!pb.transient);
+        assert_eq!(out.paste_and_keep(&mut pb, &asks, "again"), Pasted::Asked);
+        assert_eq!(out.restore(&mut pb), Some(Restored::Kept));
     }
 
     #[test]

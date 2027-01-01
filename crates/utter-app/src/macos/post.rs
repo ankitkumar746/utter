@@ -116,7 +116,7 @@ impl Poster for Keys {
             Reach::OwnWindow if key == Key::Paste => {
                 super::window::ask_to_paste();
                 self.went.replace(Some(Went::Sent(None)));
-                return Press::Sent;
+                return Press::Asked;
             }
             Reach::OwnWindow => return Press::NotAllowed,
             Reach::No => {

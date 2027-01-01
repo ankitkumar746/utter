@@ -33,6 +33,8 @@ struct Fake {
     queue_full: bool,
     may_post: bool,
     post_fails: bool,
+    /// utter's own window is in front, and no key may be pressed in it.
+    own_window: bool,
     big: bool,
     clip: String,
     count: Cell<i64>,
@@ -68,6 +70,7 @@ impl Default for Fake {
             queue_full: false,
             may_post: true,
             post_fails: false,
+            own_window: false,
             big: false,
             clip: "user's".into(),
             count: Cell::new(1),
@@ -192,6 +195,7 @@ impl Env for Fake {
             (true, false) => &Allowed,
             (true, true) => &Fails,
         };
+        let post = if self.own_window { &Asks } else { post };
         (self, post)
     }
     fn restore_after(&mut self, _delay: Duration, timer: u64) {
@@ -230,6 +234,15 @@ impl Poster for Fails {
     }
     fn press(&self, _key: Key) -> Press {
         Press::Refused
+    }
+}
+struct Asks;
+impl Poster for Asks {
+    fn may_post(&self) -> bool {
+        true
+    }
+    fn press(&self, _key: Key) -> Press {
+        Press::Asked
     }
 }
 struct NotAllowed;
@@ -1244,6 +1257,23 @@ fn control_throws_the_dictation_away() {
     t.dictate_with(false);
     t.typed(1, "the next one works");
     assert_eq!(pressed(), [Key::Paste]);
+}
+
+#[test]
+fn utters_own_window_is_asked_to_paste_and_nothing_counts_as_a_key() {
+    let mut t = quick_on();
+    t.env.own_window = true;
+    t.dictate_with(false);
+    t.typed(1, "hello");
+    assert!(
+        t.env
+            .calls
+            .iter()
+            .any(|c| matches!(c, Call::RestoreAfter(_)))
+    );
+    assert_eq!(t.flow.presses, 0);
+    t.control_tap();
+    assert_eq!(t.told(), Failure::NotUndone(NotUndone::Nothing));
 }
 
 #[test]

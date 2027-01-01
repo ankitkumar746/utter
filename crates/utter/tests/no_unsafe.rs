@@ -16,7 +16,8 @@ const ALLOWED: &[&str] = &[
     // Carbon UCKeyTranslate: which key types "v" with ⌘ in the current layout (user call).
     "crates/utter-app/src/macos/keyboard_layout.rs",
     // AppKit glue of `utter window`: clicks arrive through an Objective-C method. Runs only in
-    // the window's own process, never beside the key listener and the microphone.
+    // the window's own process, never beside the key listener and the microphone, but for one
+    // call: a notification without content that asks the window to paste.
     "crates/utter-app/src/macos/window.rs",
     // AppKit tells the running utter that utter.app was opened: one method that takes nothing
     // from outside and opens the window.

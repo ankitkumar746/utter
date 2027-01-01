@@ -901,7 +901,7 @@ impl Steps<'_> {
         match self.elsewhere() {
             Some(elsewhere) => format!("{here}. {elsewhere}"),
             None if self.facts.state.chosen_apps => {
-                format!("{here}, and in the apps you chose.")
+                format!("{here}, and in the apps you allowed.")
             }
             None => format!("{here}."),
         }

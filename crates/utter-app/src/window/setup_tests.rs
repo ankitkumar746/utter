@@ -352,7 +352,10 @@ fn the_try_step_names_the_key_and_what_will_happen() {
     assert!(s.contains(here) && !s.contains("⌘V"), "{s}");
     f.state.chosen_apps = true;
     let s = words(&shown(&f));
-    assert!(s.contains(here) && s.contains("the apps you chose"), "{s}");
+    assert!(
+        s.contains(here) && s.contains("the apps you allowed"),
+        "{s}"
+    );
     // utter needs no permission for its own window; the user must not think it is so everywhere.
     for grant in [Grant::NotAsked, Grant::Denied] {
         f.state.grants.paste = grant;
